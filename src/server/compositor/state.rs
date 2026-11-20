@@ -8,7 +8,7 @@ use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use crate::protocol::AppId;
 use crate::server::registry::{AppConfig, AppRegistry};
 
-use super::surface::SurfaceState;
+use super::surface::{SurfaceState, publish_pending};
 
 /// 传给 `wayland-server` 请求处理器的全局状态。
 pub(super) struct CompositorState {
@@ -27,25 +27,41 @@ impl CompositorState {
         self.configure_serial.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// 按每个 app 的 fps 给待处理的 frame callback 发送 `done`。
-    pub(super) fn tick_frame_callbacks(&self) {
+    /// 按每个 app 的 fps 发布 pending 帧并发送 frame callback。
+    pub(super) fn tick_surfaces(&self) {
         let surfaces = self.surfaces.lock().expect("surfaces poisoned").clone();
 
         for surface in surfaces {
             let mut state = surface.lock().expect("surface poisoned");
-            if state.pending_callbacks.is_empty() {
-                continue;
-            }
-
-            let fps = state
+            let Some(app) = state
                 .registry
                 .as_ref()
                 .and_then(|registry| registry.get(state.app_id))
-                .map(|app| app.config.lock().expect("app config poisoned").fps)
-                .unwrap_or(30)
-                .max(1);
+            else {
+                state.pending_frame = None;
+                state.pending_callbacks.clear();
+                continue;
+            };
+
+            let fps = app.config.lock().expect("app config poisoned").fps.max(1);
             let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
             let now = Instant::now();
+
+            if let Some(pending) = state.pending_frame.take() {
+                let due = state
+                    .last_publish
+                    .map(|last| now.saturating_duration_since(last) >= interval)
+                    .unwrap_or(true);
+                if due {
+                    publish_pending(&mut state, &app, pending);
+                } else {
+                    state.pending_frame = Some(pending);
+                }
+            }
+
+            if state.pending_callbacks.is_empty() {
+                continue;
+            }
             let due = state
                 .last_frame_callback
                 .map(|last| now.saturating_duration_since(last) >= interval)

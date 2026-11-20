@@ -220,7 +220,7 @@ fn init(
             .insert_source(
                 Timer::from_duration(Duration::from_millis(10)),
                 |_deadline, _, data: &mut LoopData| {
-                    data.state.tick_frame_callbacks();
+                    data.state.tick_surfaces();
                     TimeoutAction::ToDuration(Duration::from_millis(10))
                 },
             )

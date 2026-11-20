@@ -4,13 +4,13 @@
 //! `wl_buffer.release`。主 toplevel 判定与 frame callback 定时在后续 MF 完善。
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use wayland_server::protocol::{wl_buffer, wl_callback, wl_compositor, wl_region, wl_surface};
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
-use crate::protocol::{AppId, FrameMeta};
-use crate::server::registry::{AppRegistry, Frame};
+use crate::protocol::{AppId, FrameMeta, PixelFormat};
+use crate::server::registry::{AppRegistry, AppState, Frame};
 
 use super::shm::BufferData;
 use super::state::{AppClientData, CompositorState};
@@ -33,6 +33,18 @@ pub(super) struct SurfaceState {
     pub scale: u8,
     pub pending_callbacks: Vec<wl_callback::WlCallback>,
     pub last_frame_callback: Option<Instant>,
+    pub pending_frame: Option<PendingFrame>,
+    pub last_publish: Option<Instant>,
+}
+
+/// 已拷贝但尚未到发布时间的帧；新帧会覆盖旧帧。
+pub(super) struct PendingFrame {
+    pub width: usize,
+    pub height: usize,
+    pub format: PixelFormat,
+    pub transform: u8,
+    pub scale: u8,
+    pub pixels: Vec<u8>,
 }
 
 impl SurfaceState {
@@ -46,6 +58,8 @@ impl SurfaceState {
             scale: 1,
             pending_callbacks: Vec::new(),
             last_frame_callback: None,
+            pending_frame: None,
+            last_publish: None,
         }
     }
 }
@@ -210,23 +224,51 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
         return;
     };
 
-    let meta = FrameMeta {
-        app: state.app_id,
-        serial: app.next_serial(),
-        width: layout.width as u32,
-        height: layout.height as u32,
+    let pending = PendingFrame {
+        width: layout.width,
+        height: layout.height,
         format: layout.format,
         transform: 0,
         scale: state.scale.max(1),
-        pixel_len: pixels.len() as u32,
+        pixels,
+    };
+
+    let fps = app.config.lock().expect("app config poisoned").fps.max(1);
+    let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let now = Instant::now();
+    let due = state
+        .last_publish
+        .map(|last| now.saturating_duration_since(last) >= interval)
+        .unwrap_or(true);
+
+    if due {
+        publish_pending(&mut state, &app, pending);
+    } else {
+        // latest-wins：旧 pending 直接被覆盖。
+        state.pending_frame = Some(pending);
+    }
+
+    release_buffer(&buffer);
+}
+
+/// 把 pending 帧写入 app 的最新帧，并推进 serial。
+pub(super) fn publish_pending(state: &mut SurfaceState, app: &AppState, pending: PendingFrame) {
+    let meta = FrameMeta {
+        app: state.app_id,
+        serial: app.next_serial(),
+        width: pending.width as u32,
+        height: pending.height as u32,
+        format: pending.format,
+        transform: pending.transform,
+        scale: pending.scale,
+        pixel_len: pending.pixels.len() as u32,
     };
     let frame = Frame {
         meta,
-        pixels: pixels.into(),
+        pixels: pending.pixels.into(),
     };
     app.latest.store(Some(Arc::new(frame)));
-
-    release_buffer(&buffer);
+    state.last_publish = Some(Instant::now());
 }
 
 fn release_buffer(buffer: &wl_buffer::WlBuffer) {

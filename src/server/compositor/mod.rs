@@ -5,6 +5,7 @@
 //! actual globals (compositor/shm/xdg-shell) are added in later tasks.
 
 mod output;
+mod seat;
 mod shm;
 mod state;
 mod surface;
@@ -178,6 +179,7 @@ fn init(
     surface::create_globals(&display_handle);
     shm::create_globals(&display_handle);
     output::create_globals(&display_handle);
+    seat::create_globals(&display_handle);
     xdg::create_globals(&display_handle);
 
     // Duplicate the fds for calloop; the originals stay owned by `LoopData`.

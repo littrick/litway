@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::client::store::ClientState;
@@ -62,11 +64,14 @@ pub async fn connect(
 }
 
 /// 持续读取 server 推送，更新本地 AppStore；连接关闭时返回 `Ok(())`。
-pub async fn read_loop(
-    mut stream: TcpStream,
+pub async fn read_loop<R>(
+    mut stream: R,
     state: Arc<ClientState>,
     wayland: Arc<WaylandDump>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
     loop {
         let framed = match read_framed(&mut stream, MAX_FRAME_BYTES).await {
             Ok(framed) => framed,
@@ -138,4 +143,17 @@ pub async fn read_loop(
             other => bail!("unexpected message kind {other}"),
         }
     }
+}
+
+/// 把控制命令写入 TCP；接收端关闭时返回 `Ok(())`。
+pub async fn write_loop<W>(mut writer: W, mut rx: mpsc::Receiver<ClientMsg>) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    while let Some(msg) = rx.recv().await {
+        write_control(&mut writer, &msg)
+            .await
+            .context("failed to write control message")?;
+    }
+    Ok(())
 }

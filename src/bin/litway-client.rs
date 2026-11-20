@@ -1,7 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::bail;
 use clap::{Parser, Subcommand};
+
+use litway::client::control::{self, ControlContext};
+use litway::protocol::{CtlReq, CtlRes};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -62,10 +66,44 @@ enum Command {
     },
 }
 
+fn control_path(explicit: &Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.clone();
+    }
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(dir).join("litway-client.sock");
+    }
+    std::env::temp_dir().join("litway-client.sock")
+}
+
+fn print_res(res: CtlRes) -> anyhow::Result<()> {
+    match res {
+        CtlRes::Apps(apps) => {
+            println!("ID  APP_ID  TITLE            SIZE      FPS  FRAME  SERIAL");
+            for app in apps {
+                println!(
+                    "{:<3} {:<7} {:<16} {:<9} {:<4} {:<6} {}",
+                    app.app,
+                    app.app_id.as_deref().unwrap_or("-"),
+                    app.title.as_deref().unwrap_or("-"),
+                    format!("{}x{}", app.width, app.height),
+                    app.fps,
+                    if app.has_frame { "yes" } else { "no" },
+                    app.last_serial,
+                );
+            }
+        }
+        CtlRes::Ok => println!("ok"),
+        CtlRes::Err(error) => bail!("{error}"),
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     litway::logging::init();
     let cli = Cli::parse();
+    let control_path = control_path(&cli.control);
 
     match &cli.command {
         Command::Run {
@@ -81,7 +119,7 @@ async fn main() -> anyhow::Result<()> {
                 ?wayland_dump,
                 no_wayland,
                 max_wayland_bytes,
-                control = ?cli.control,
+                control = %control_path.display(),
                 "litway-client run"
             );
 
@@ -94,19 +132,46 @@ async fn main() -> anyhow::Result<()> {
                 ),
                 None => litway::client::wayland_dump::WaylandDump::new(),
             });
-            let reader = tokio::spawn(litway::client::net::read_loop(stream, state.clone(), dump));
-            tracing::info!("connected; press Ctrl-C to stop");
 
+            let (reader_half, writer_half) = stream.into_split();
+            let (server_tx, server_rx) = tokio::sync::mpsc::channel(16);
+            let control_task = tokio::spawn(control::serve(
+                control_path.clone(),
+                ControlContext {
+                    state: state.clone(),
+                    server_tx,
+                },
+            ));
+            let reader_task = tokio::spawn(litway::client::net::read_loop(
+                reader_half,
+                state.clone(),
+                dump,
+            ));
+            let writer_task = tokio::spawn(litway::client::net::write_loop(writer_half, server_rx));
+
+            tracing::info!("connected; control socket {}", control_path.display());
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
-                result = reader => { result??; }
+                result = reader_task => { result??; }
+                result = writer_task => { result??; }
+                result = control_task => { result??; }
             }
+            let _ = std::fs::remove_file(&control_path);
         }
         Command::List => {
-            tracing::info!(control = ?cli.control, "litway-client list (skeleton)");
+            let res = control::request(&control_path, CtlReq::List).await?;
+            print_res(res)?;
         }
         Command::Screenshot { app, out } => {
-            tracing::info!(control = ?cli.control, %app, ?out, "litway-client screenshot (skeleton)");
+            let res = control::request(
+                &control_path,
+                CtlReq::Screenshot {
+                    app: app.clone(),
+                    path: out.to_string_lossy().into_owned(),
+                },
+            )
+            .await?;
+            print_res(res)?;
         }
         Command::Configure {
             app,
@@ -114,14 +179,17 @@ async fn main() -> anyhow::Result<()> {
             height,
             fps,
         } => {
-            tracing::info!(
-                control = ?cli.control,
-                %app,
-                width,
-                height,
-                fps,
-                "litway-client configure (skeleton)"
-            );
+            let res = control::request(
+                &control_path,
+                CtlReq::Configure {
+                    app: app.clone(),
+                    width: *width,
+                    height: *height,
+                    fps: *fps,
+                },
+            )
+            .await?;
+            print_res(res)?;
         }
     }
 

@@ -3,3 +3,4 @@
 //! 本模块按 SF 逐步补齐；当前只包含连接握手。
 
 pub mod net;
+pub mod store;

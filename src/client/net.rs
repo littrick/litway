@@ -1,15 +1,19 @@
 //! TCP 连接与 Hello/Welcome 握手。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::client::store::ClientState;
 use crate::protocol::codec::{
-    KIND_CONTROL, MAX_FRAME_BYTES, decode_control, read_framed, write_control,
+    CodecError, KIND_CONTROL, KIND_FRAME, KIND_WAYLAND, MAX_FRAME_BYTES, decode_control,
+    read_framed, split_frame, write_control,
 };
 use crate::protocol::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
+use crate::server::registry::{AppConfig, Frame};
 
 /// 连接 server 并完成 Hello/Welcome；返回已握手的 TCP 流。
 pub async fn connect(
@@ -53,5 +57,79 @@ pub async fn connect(
             bail!("server rejected connection: {code:?} {message}")
         }
         other => bail!("unexpected handshake message: {other:?}"),
+    }
+}
+
+/// 持续读取 server 推送，更新本地 AppStore；连接关闭时返回 `Ok(())`。
+pub async fn read_loop(mut stream: TcpStream, state: Arc<ClientState>) -> anyhow::Result<()> {
+    loop {
+        let framed = match read_framed(&mut stream, MAX_FRAME_BYTES).await {
+            Ok(framed) => framed,
+            Err(CodecError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        match framed.kind {
+            KIND_CONTROL => {
+                let msg: ServerMsg = decode_control(&framed.body).context("bad control message")?;
+                match msg {
+                    ServerMsg::AppOpened { app } => {
+                        state.open(app);
+                    }
+                    ServerMsg::AppMeta { app, app_id, title } => {
+                        let slot = state.open(app);
+                        let mut meta = slot.meta.lock().expect("app meta poisoned");
+                        meta.app_id = app_id;
+                        meta.title = title;
+                    }
+                    ServerMsg::AppConfig {
+                        app,
+                        width,
+                        height,
+                        fps,
+                    } => {
+                        let slot = state.open(app);
+                        *slot.config.lock().expect("app config poisoned") =
+                            AppConfig { width, height, fps };
+                    }
+                    ServerMsg::AppClosed { app } => {
+                        state.remove(app);
+                    }
+                    ServerMsg::Apps { apps } => {
+                        for summary in apps {
+                            let slot = state.open(summary.app);
+                            let mut meta = slot.meta.lock().expect("app meta poisoned");
+                            meta.app_id = summary.app_id;
+                            meta.title = summary.title;
+                            drop(meta);
+                            *slot.config.lock().expect("app config poisoned") = AppConfig {
+                                width: summary.width,
+                                height: summary.height,
+                                fps: summary.fps,
+                            };
+                        }
+                    }
+                    ServerMsg::Error { code, message } => {
+                        bail!("server error: {code:?} {message}");
+                    }
+                    ServerMsg::Welcome { .. } | ServerMsg::Pong { .. } => {}
+                }
+            }
+            KIND_FRAME => {
+                let (meta, pixels) = split_frame(&framed.body).context("bad frame")?;
+                let slot = state.open(meta.app);
+                slot.latest.store(Some(Arc::new(Frame {
+                    meta,
+                    pixels: pixels.into(),
+                })));
+            }
+            KIND_WAYLAND => {
+                // 计数/落盘在 SF-3.5 处理。
+                tracing::trace!("忽略 wayland 透传 chunk（尚未实现 dump）");
+            }
+            other => bail!("unexpected message kind {other}"),
+        }
     }
 }

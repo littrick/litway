@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
@@ -84,9 +85,15 @@ async fn main() -> anyhow::Result<()> {
                 "litway-client run"
             );
 
-            let _stream = litway::client::net::connect(connect, token.clone(), !no_wayland).await?;
+            let stream = litway::client::net::connect(connect, token.clone(), !no_wayland).await?;
+            let state = Arc::new(litway::client::store::ClientState::new());
+            let reader = tokio::spawn(litway::client::net::read_loop(stream, state.clone()));
             tracing::info!("connected; press Ctrl-C to stop");
-            tokio::signal::ctrl_c().await?;
+
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                result = reader => { result??; }
+            }
         }
         Command::List => {
             tracing::info!(control = ?cli.control, "litway-client list (skeleton)");

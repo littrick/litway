@@ -1,6 +1,7 @@
 //! Server-side state and Wayland compositor skeleton.
 
 pub mod compositor;
+pub mod net;
 pub mod registry;
 
 pub use compositor::{WaylandHandle, start};

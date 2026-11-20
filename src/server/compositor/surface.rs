@@ -243,6 +243,9 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
 
     if due {
         publish_pending(&mut state, &app, pending);
+        if let Some(registry) = &state.registry {
+            registry.bump();
+        }
     } else {
         // latest-wins：旧 pending 直接被覆盖。
         state.pending_frame = Some(pending);

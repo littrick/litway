@@ -199,9 +199,15 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
         match request {
             xdg_toplevel::Request::SetTitle { title } => {
                 app.meta.lock().expect("app meta poisoned").title = Some(title);
+                if let Some(registry) = &data.registry {
+                    registry.bump();
+                }
             }
             xdg_toplevel::Request::SetAppId { app_id } => {
                 app.meta.lock().expect("app meta poisoned").app_id = Some(app_id);
+                if let Some(registry) = &data.registry {
+                    registry.bump();
+                }
             }
             _ => {}
         }

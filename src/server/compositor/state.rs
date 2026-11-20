@@ -54,6 +54,7 @@ impl CompositorState {
                     .unwrap_or(true);
                 if due {
                     publish_pending(&mut state, &app, pending);
+                    self.registry.bump();
                 } else {
                     state.pending_frame = Some(pending);
                 }
@@ -81,7 +82,6 @@ impl CompositorState {
 }
 
 /// 每个 Wayland client 的数据：记录它属于哪个 app。
-#[derive(Debug)]
 pub(super) struct AppClientData {
     pub app_id: AppId,
     pub registry: Arc<AppRegistry>,

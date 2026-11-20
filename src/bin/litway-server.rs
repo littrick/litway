@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use tokio::net::TcpListener;
 
 use litway::server::{AppConfig, AppRegistry, WaylandHandle, start};
 
@@ -90,7 +91,7 @@ fn bind_wayland(runtime_dir: &Path, name: &str) -> Result<(UnixListener, PathBuf
     Ok((listener, path))
 }
 
-fn start_wayland(cli: &Cli) -> Result<(WaylandHandle, PathBuf, PathBuf)> {
+fn start_wayland(cli: &Cli) -> Result<(WaylandHandle, Arc<AppRegistry>, PathBuf, PathBuf)> {
     let runtime_dir = server_runtime_dir()?;
     let (listener, socket_path) = bind_wayland(&runtime_dir, &cli.socket_name)?;
     let registry = Arc::new(AppRegistry::new());
@@ -99,7 +100,7 @@ fn start_wayland(cli: &Cli) -> Result<(WaylandHandle, PathBuf, PathBuf)> {
         height: cli.height,
         fps: cli.fps,
     };
-    let handle = start(listener, registry, config)?;
+    let handle = start(listener, registry.clone(), config)?;
 
     tracing::info!(
         runtime_dir = %runtime_dir.display(),
@@ -108,7 +109,7 @@ fn start_wayland(cli: &Cli) -> Result<(WaylandHandle, PathBuf, PathBuf)> {
         "wayland socket ready"
     );
 
-    Ok((handle, runtime_dir, socket_path))
+    Ok((handle, registry, runtime_dir, socket_path))
 }
 
 #[tokio::main]
@@ -125,12 +126,23 @@ async fn main() -> Result<()> {
         "litway-server starting"
     );
 
-    let (mut handle, runtime_dir, socket_path) = start_wayland(&cli)?;
+    let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli)?;
+
+    let tcp = TcpListener::bind(&cli.listen)
+        .await
+        .with_context(|| format!("failed to bind {}", cli.listen))?;
+    tracing::info!(listen = %cli.listen, "tcp listening");
+
+    let server = litway::server::net::serve(tcp, registry, cli.token.clone());
+    tokio::pin!(server);
 
     match &cli.command {
         Command::Serve => {
             tracing::info!("serving; press Ctrl-C to stop");
-            tokio::signal::ctrl_c().await?;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                result = &mut server => { result?; }
+            }
         }
         Command::Run { cmd } => {
             tracing::info!(?cmd, "spawning application");
@@ -141,19 +153,26 @@ async fn main() -> Result<()> {
                 .spawn()
                 .with_context(|| format!("failed to spawn {}", cmd[0]))?;
 
-            tokio::select! {
+            let server_error = tokio::select! {
+                result = &mut server => Some(result),
                 result = tokio::signal::ctrl_c() => {
                     result?;
                     tracing::info!("Ctrl-C; stopping application");
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
+                    None
                 }
                 status = child.wait() => {
                     match status {
                         Ok(status) => tracing::info!(?status, "application exited"),
                         Err(error) => tracing::warn!(%error, "failed to wait for application"),
                     }
+                    None
                 }
+            };
+
+            if let Some(result) = server_error {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                result?;
             }
         }
     }

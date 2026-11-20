@@ -9,6 +9,8 @@ arc-swap = "1"
 calloop = "0.14"
 clap = { version = "4", features = ["derive"] }
 memmap2 = "0.9"
+nix = { version = "0.30", features = ["socket", "uio", "fs"] }
+png = "0.18"
 postcard = { version = "1", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

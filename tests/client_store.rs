@@ -89,10 +89,11 @@ async fn client_stores_frames_and_cleans_up_on_app_closed() {
 
     let slot = timeout(Duration::from_secs(3), async {
         loop {
-            if let Some(slot) = state.get(1) {
-                if slot.latest.load_full().is_some() {
-                    return slot;
-                }
+            if let Some(slot) = state
+                .get(1)
+                .filter(|slot| slot.latest.load_full().is_some())
+            {
+                return slot;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

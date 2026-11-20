@@ -8,9 +8,10 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::client::store::ClientState;
+use crate::client::wayland_dump::WaylandDump;
 use crate::protocol::codec::{
     CodecError, KIND_CONTROL, KIND_FRAME, KIND_WAYLAND, MAX_FRAME_BYTES, decode_control,
-    read_framed, split_frame, write_control,
+    read_framed, split_frame, split_wayland, write_control,
 };
 use crate::protocol::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
 use crate::server::registry::{AppConfig, Frame};
@@ -61,7 +62,11 @@ pub async fn connect(
 }
 
 /// 持续读取 server 推送，更新本地 AppStore；连接关闭时返回 `Ok(())`。
-pub async fn read_loop(mut stream: TcpStream, state: Arc<ClientState>) -> anyhow::Result<()> {
+pub async fn read_loop(
+    mut stream: TcpStream,
+    state: Arc<ClientState>,
+    wayland: Arc<WaylandDump>,
+) -> anyhow::Result<()> {
     loop {
         let framed = match read_framed(&mut stream, MAX_FRAME_BYTES).await {
             Ok(framed) => framed,
@@ -126,8 +131,8 @@ pub async fn read_loop(mut stream: TcpStream, state: Arc<ClientState>) -> anyhow
                 })));
             }
             KIND_WAYLAND => {
-                // 计数/落盘在 SF-3.5 处理。
-                tracing::trace!("忽略 wayland 透传 chunk（尚未实现 dump）");
+                let (meta, _bytes) = split_wayland(&framed.body).context("bad wayland chunk")?;
+                wayland.on_chunk(&meta);
             }
             other => bail!("unexpected message kind {other}"),
         }

@@ -87,7 +87,8 @@ async fn main() -> anyhow::Result<()> {
 
             let stream = litway::client::net::connect(connect, token.clone(), !no_wayland).await?;
             let state = Arc::new(litway::client::store::ClientState::new());
-            let reader = tokio::spawn(litway::client::net::read_loop(stream, state.clone()));
+            let dump = Arc::new(litway::client::wayland_dump::WaylandDump::new());
+            let reader = tokio::spawn(litway::client::net::read_loop(stream, state.clone(), dump));
             tracing::info!("connected; press Ctrl-C to stop");
 
             tokio::select! {

@@ -80,7 +80,8 @@ async fn client_stores_frames_and_cleans_up_on_app_closed() {
 
     let stream = connect(&addr.to_string(), None, false).await.unwrap();
     let state = Arc::new(ClientState::new());
-    let reader = tokio::spawn(read_loop(stream, state.clone()));
+    let dump = Arc::new(litway::client::wayland_dump::WaylandDump::new());
+    let reader = tokio::spawn(read_loop(stream, state.clone(), dump));
 
     timeout(Duration::from_secs(3), frame_sent_rx)
         .await

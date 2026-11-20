@@ -5,6 +5,7 @@
 //! actual globals (compositor/shm/xdg-shell) are added in later tasks.
 
 mod output;
+pub mod relay;
 mod seat;
 mod shm;
 mod state;
@@ -76,21 +77,26 @@ impl LoopData {
         loop {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
-                    if let Err(error) = stream.set_nonblocking(true) {
-                        tracing::warn!(%error, "failed to set client socket nonblocking");
-                        continue;
-                    }
-
                     let app_id = self.state.next_app;
                     self.state.next_app = self.state.next_app.wrapping_add(1);
                     self.state.registry.add(app_id, self.state.default_config);
+
+                    let wayland_stream =
+                        match relay::spawn_relay(stream, self.state.registry.clone(), app_id) {
+                            Ok(stream) => stream,
+                            Err(error) => {
+                                self.state.registry.remove(app_id);
+                                tracing::warn!(app = app_id, %error, "relay setup failed");
+                                continue;
+                            }
+                        };
 
                     let data: Arc<dyn ClientData> = Arc::new(AppClientData {
                         app_id,
                         registry: self.state.registry.clone(),
                     });
 
-                    match self.display_handle.insert_client(stream, data) {
+                    match self.display_handle.insert_client(wayland_stream, data) {
                         Ok(_) => tracing::info!(app = app_id, "app connected"),
                         Err(error) => {
                             self.state.registry.remove(app_id);

@@ -1,11 +1,39 @@
-//! `wl_compositor`, `wl_surface`, `wl_region` and `wl_callback` plumbing.
+//! `wl_compositor`、`wl_surface`、`wl_region` 与 `wl_callback` 的基础实现。
 //!
-//! Surface state (buffer attach/commit) is added in later SFs.
+//! SF-2.2.4 在 `commit` 时拷贝当前 buffer、发布到 `AppRegistry` 并发送
+//! `wl_buffer.release`。主 toplevel 判定与 frame callback 定时在后续 MF 完善。
 
-use wayland_server::protocol::{wl_callback, wl_compositor, wl_region, wl_surface};
+use std::sync::{Arc, Mutex};
+
+use wayland_server::protocol::{wl_buffer, wl_callback, wl_compositor, wl_region, wl_surface};
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
-use super::state::CompositorState;
+use crate::protocol::{AppId, FrameMeta};
+use crate::server::registry::{AppRegistry, Frame};
+
+use super::shm::BufferData;
+use super::state::{AppClientData, CompositorState};
+
+/// 每个 surface 的可变状态。
+struct SurfaceState {
+    app_id: AppId,
+    registry: Option<Arc<AppRegistry>>,
+    current_buffer: Option<wl_buffer::WlBuffer>,
+    pending_attach: Option<Option<wl_buffer::WlBuffer>>,
+    scale: u8,
+}
+
+impl SurfaceState {
+    fn new(app_id: AppId, registry: Option<Arc<AppRegistry>>) -> Self {
+        Self {
+            app_id,
+            registry,
+            current_buffer: None,
+            pending_attach: None,
+            scale: 1,
+        }
+    }
+}
 
 pub(super) fn create_globals(handle: &DisplayHandle) {
     handle.create_global::<CompositorState, wl_compositor::WlCompositor, ()>(4, ());
@@ -27,7 +55,7 @@ impl GlobalDispatch<wl_compositor::WlCompositor, ()> for CompositorState {
 impl Dispatch<wl_compositor::WlCompositor, ()> for CompositorState {
     fn request(
         _state: &mut Self,
-        _client: &Client,
+        client: &Client,
         _resource: &wl_compositor::WlCompositor,
         request: wl_compositor::Request,
         _data: &(),
@@ -36,7 +64,17 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for CompositorState {
     ) {
         match request {
             wl_compositor::Request::CreateSurface { id } => {
-                data_init.init(id, ());
+                let (app_id, registry) = match client.get_data::<AppClientData>() {
+                    Some(data) => (data.app_id, Some(data.registry.clone())),
+                    None => {
+                        tracing::warn!("surface 创建时找不到 app client data");
+                        (0, None)
+                    }
+                };
+                data_init.init(
+                    id,
+                    Arc::new(Mutex::new(SurfaceState::new(app_id, registry))),
+                );
             }
             wl_compositor::Request::CreateRegion { id } => {
                 data_init.init(id, ());
@@ -46,20 +84,31 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for CompositorState {
     }
 }
 
-impl Dispatch<wl_surface::WlSurface, ()> for CompositorState {
+impl Dispatch<wl_surface::WlSurface, Arc<Mutex<SurfaceState>>> for CompositorState {
     fn request(
         _state: &mut Self,
         _client: &Client,
         _resource: &wl_surface::WlSurface,
         request: wl_surface::Request,
-        _data: &(),
+        data: &Arc<Mutex<SurfaceState>>,
         _handle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let wl_surface::Request::Frame { callback } = request {
-            // Initialized so the backend does not see an uninitialized new object.
-            // Proper frame-callback scheduling is added in MF-2.4.
-            data_init.init(callback, ());
+        match request {
+            wl_surface::Request::Attach { buffer, .. } => {
+                data.lock().expect("surface poisoned").pending_attach = Some(buffer);
+            }
+            wl_surface::Request::SetBufferScale { scale } => {
+                data.lock().expect("surface poisoned").scale = scale.clamp(1, 4) as u8;
+            }
+            wl_surface::Request::Commit => {
+                commit_surface(data);
+            }
+            wl_surface::Request::Frame { callback } => {
+                // 先初始化，避免后端看到未初始化的新对象；真正的帧回调节流在 MF-2.4。
+                data_init.init(callback, ());
+            }
+            _ => {}
         }
     }
 }
@@ -87,5 +136,64 @@ impl Dispatch<wl_callback::WlCallback, ()> for CompositorState {
         _handle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+    }
+}
+
+/// 应用一次 attach/commit，把像素发布到 app 的最新帧。
+fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
+    let mut state = data.lock().expect("surface poisoned");
+
+    if let Some(attach) = state.pending_attach.take() {
+        state.current_buffer = attach;
+    }
+
+    // 取出后清空：buffer 在本轮拷贝完成后会立即 release，避免后续无 attach 的
+    // commit 再次读取一个客户端可能已经复用的 buffer。
+    let Some(buffer) = state.current_buffer.take() else {
+        return;
+    };
+
+    let Some(app) = state
+        .registry
+        .as_ref()
+        .and_then(|registry| registry.get(state.app_id))
+    else {
+        release_buffer(&buffer);
+        return;
+    };
+
+    let Some(buffer_data) = buffer.data::<Arc<BufferData>>() else {
+        release_buffer(&buffer);
+        return;
+    };
+
+    let Some((layout, pixels)) = buffer_data.copy_pixels() else {
+        tracing::debug!(app = state.app_id, "buffer 布局不可用，跳过发布");
+        release_buffer(&buffer);
+        return;
+    };
+
+    let meta = FrameMeta {
+        app: state.app_id,
+        serial: app.next_serial(),
+        width: layout.width as u32,
+        height: layout.height as u32,
+        format: layout.format,
+        transform: 0,
+        scale: state.scale.max(1),
+        pixel_len: pixels.len() as u32,
+    };
+    let frame = Frame {
+        meta,
+        pixels: pixels.into(),
+    };
+    app.latest.store(Some(Arc::new(frame)));
+
+    release_buffer(&buffer);
+}
+
+fn release_buffer(buffer: &wl_buffer::WlBuffer) {
+    if buffer.is_alive() {
+        buffer.release();
     }
 }

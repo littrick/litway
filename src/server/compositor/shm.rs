@@ -113,6 +113,23 @@ impl BufferData {
             format,
         })
     }
+
+    /// 按行拷贝并去掉 stride padding；布局不可用时返回 `None`。
+    pub(super) fn copy_pixels(&self) -> Option<(Layout, Vec<u8>)> {
+        let layout = self.layout()?;
+        let inner = self.pool.inner.lock().expect("shm pool poisoned");
+        let row = layout.width.checked_mul(layout.format.bytes_per_pixel())?;
+        let total = row.checked_mul(layout.height)?;
+        let mut out = vec![0u8; total];
+
+        for y in 0..layout.height {
+            let src = layout.offset.checked_add(y.checked_mul(layout.stride)?)?;
+            let dst = y.checked_mul(row)?;
+            out[dst..dst + row].copy_from_slice(&inner.map[src..src + row]);
+        }
+
+        Some((layout, out))
+    }
 }
 
 /// 只接受 4 种 32 位格式；其他格式返回 `None`。
@@ -329,6 +346,28 @@ mod tests {
     fn 零尺寸返回_none() {
         let data = buffer(temp_pool(4096), 0, 0, 4, 16, Some(PixelFormat::Argb8888));
         assert!(data.layout().is_none());
+    }
+
+    #[test]
+    fn 拷贝时去除_stride_padding() {
+        let pool = temp_pool(128);
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            for (index, byte) in inner.map.iter_mut().enumerate() {
+                *byte = index as u8;
+            }
+        }
+
+        let data = buffer(pool, 0, 4, 4, 32, Some(PixelFormat::Xrgb8888));
+        let (layout, pixels) = data.copy_pixels().expect("copy should succeed");
+        assert_eq!(layout.width, 4);
+        assert_eq!(layout.height, 4);
+        assert_eq!(pixels.len(), 4 * 4 * 4);
+
+        for y in 0..4 {
+            let src: Vec<u8> = (y * 32..y * 32 + 16).map(|n| n as u8).collect();
+            assert_eq!(&pixels[y * 16..(y + 1) * 16], &src[..]);
+        }
     }
 
     #[test]

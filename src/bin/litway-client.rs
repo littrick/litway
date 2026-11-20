@@ -81,8 +81,12 @@ async fn main() -> anyhow::Result<()> {
                 no_wayland,
                 max_wayland_bytes,
                 control = ?cli.control,
-                "litway-client run (skeleton)"
+                "litway-client run"
             );
+
+            let _stream = litway::client::net::connect(connect, token.clone(), !no_wayland).await?;
+            tracing::info!("connected; press Ctrl-C to stop");
+            tokio::signal::ctrl_c().await?;
         }
         Command::List => {
             tracing::info!(control = ?cli.control, "litway-client list (skeleton)");

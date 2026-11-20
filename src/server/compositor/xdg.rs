@@ -1,0 +1,173 @@
+//! xdg-shell 的最小服务端实现。
+//!
+//! SF-2.3.1 先提供 `xdg_wm_base` / `xdg_surface` / `xdg_positioner` 的对象骨架；
+//! SF-2.3.2 补 `xdg_toplevel` 的 configure 与元信息；SF-2.3.3 补 popup。
+
+use std::sync::{Arc, Mutex};
+
+use wayland_protocols::xdg::shell::server::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
+use wayland_server::protocol::wl_surface;
+use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
+
+use crate::protocol::AppId;
+use crate::server::registry::AppRegistry;
+
+use super::state::{AppClientData, CompositorState};
+
+/// `xdg_wm_base` 全局。
+pub(super) fn create_globals(handle: &DisplayHandle) {
+    handle.create_global::<CompositorState, xdg_wm_base::XdgWmBase, ()>(1, ());
+}
+
+/// xdg_surface 保存的上下文。
+pub(super) struct XdgSurfaceState {
+    pub surface: wl_surface::WlSurface,
+    pub app_id: AppId,
+    pub registry: Option<Arc<AppRegistry>>,
+}
+
+/// positioner 的最小状态；目前只记录 size。
+#[derive(Debug, Default)]
+pub(super) struct PositionerState {
+    pub width: i32,
+    pub height: i32,
+}
+
+impl GlobalDispatch<xdg_wm_base::XdgWmBase, ()> for CompositorState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<xdg_wm_base::XdgWmBase>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CompositorState {
+    fn request(
+        _state: &mut Self,
+        client: &Client,
+        _resource: &xdg_wm_base::XdgWmBase,
+        request: xdg_wm_base::Request,
+        _data: &(),
+        _handle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_wm_base::Request::CreatePositioner { id } => {
+                data_init.init(id, Arc::new(Mutex::new(PositionerState::default())));
+            }
+            xdg_wm_base::Request::GetXdgSurface { id, surface } => {
+                let (app_id, registry) = match client.get_data::<AppClientData>() {
+                    Some(data) => (data.app_id, Some(data.registry.clone())),
+                    None => {
+                        tracing::warn!("xdg_surface 创建时找不到 app client data");
+                        (0, None)
+                    }
+                };
+                data_init.init(
+                    id,
+                    XdgSurfaceState {
+                        surface,
+                        app_id,
+                        registry,
+                    },
+                );
+            }
+            xdg_wm_base::Request::Pong { .. } | xdg_wm_base::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<xdg_positioner::XdgPositioner, Arc<Mutex<PositionerState>>> for CompositorState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &xdg_positioner::XdgPositioner,
+        request: xdg_positioner::Request,
+        data: &Arc<Mutex<PositionerState>>,
+        _handle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let xdg_positioner::Request::SetSize { width, height } = request {
+            let mut state = data.lock().expect("positioner poisoned");
+            state.width = width;
+            state.height = height;
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &xdg_surface::XdgSurface,
+        request: xdg_surface::Request,
+        data: &XdgSurfaceState,
+        _handle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_surface::Request::GetToplevel { id } => {
+                let config = data
+                    .registry
+                    .as_ref()
+                    .and_then(|registry| registry.get(data.app_id))
+                    .map(|app| *app.config.lock().expect("app config poisoned"))
+                    .unwrap_or_default();
+
+                let toplevel = data_init.init(id, ());
+                toplevel.configure(config.width as i32, config.height as i32, Vec::new());
+                resource.configure(state.next_configure_serial());
+
+                tracing::debug!(
+                    app = data.app_id,
+                    surface = ?data.surface.id(),
+                    width = config.width,
+                    height = config.height,
+                    "发送初始 xdg_toplevel.configure"
+                );
+            }
+            // SF-2.3.3 会替换为带 popup configure 的实现。
+            xdg_surface::Request::GetPopup { id, .. } => {
+                data_init.init(id, ());
+            }
+            xdg_surface::Request::SetWindowGeometry { .. }
+            | xdg_surface::Request::AckConfigure { .. }
+            | xdg_surface::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for CompositorState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &xdg_toplevel::XdgToplevel,
+        _request: xdg_toplevel::Request,
+        _data: &(),
+        _handle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, ()> for CompositorState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &xdg_popup::XdgPopup,
+        _request: xdg_popup::Request,
+        _data: &(),
+        _handle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+}

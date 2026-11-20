@@ -7,12 +7,13 @@
 mod shm;
 mod state;
 mod surface;
+mod xdg;
 
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use calloop::generic::Generic;
 use calloop::ping::{Ping, make_ping};
@@ -175,6 +176,7 @@ fn init(
     let display_handle = display.handle();
     surface::create_globals(&display_handle);
     shm::create_globals(&display_handle);
+    xdg::create_globals(&display_handle);
 
     // Duplicate the fds for calloop; the originals stay owned by `LoopData`.
     let listener_fd = listener
@@ -216,6 +218,7 @@ fn init(
             registry,
             next_app: 1,
             default_config,
+            configure_serial: AtomicU32::new(0),
         },
         display_handle,
         listener,

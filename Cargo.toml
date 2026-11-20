@@ -15,6 +15,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+wayland-protocols = { version = "0.32", features = ["client", "server"] }
 wayland-server = "0.31"
 
 [dev-dependencies]

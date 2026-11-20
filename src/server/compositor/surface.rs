@@ -4,6 +4,7 @@
 //! `wl_buffer.release`。主 toplevel 判定与 frame callback 定时在后续 MF 完善。
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use wayland_server::protocol::{wl_buffer, wl_callback, wl_compositor, wl_region, wl_surface};
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
@@ -30,6 +31,8 @@ pub(super) struct SurfaceState {
     pub current_buffer: Option<wl_buffer::WlBuffer>,
     pub pending_attach: Option<Option<wl_buffer::WlBuffer>>,
     pub scale: u8,
+    pub pending_callbacks: Vec<wl_callback::WlCallback>,
+    pub last_frame_callback: Option<Instant>,
 }
 
 impl SurfaceState {
@@ -41,6 +44,8 @@ impl SurfaceState {
             current_buffer: None,
             pending_attach: None,
             scale: 1,
+            pending_callbacks: Vec::new(),
+            last_frame_callback: None,
         }
     }
 }
@@ -71,7 +76,7 @@ impl GlobalDispatch<wl_compositor::WlCompositor, ()> for CompositorState {
 
 impl Dispatch<wl_compositor::WlCompositor, ()> for CompositorState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         client: &Client,
         _resource: &wl_compositor::WlCompositor,
         request: wl_compositor::Request,
@@ -88,10 +93,13 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for CompositorState {
                         (0, None)
                     }
                 };
-                data_init.init(
-                    id,
-                    Arc::new(Mutex::new(SurfaceState::new(app_id, registry))),
-                );
+                let surface = Arc::new(Mutex::new(SurfaceState::new(app_id, registry)));
+                state
+                    .surfaces
+                    .lock()
+                    .expect("surfaces poisoned")
+                    .push(surface.clone());
+                data_init.init(id, surface);
             }
             wl_compositor::Request::CreateRegion { id } => {
                 data_init.init(id, ());
@@ -122,8 +130,11 @@ impl Dispatch<wl_surface::WlSurface, Arc<Mutex<SurfaceState>>> for CompositorSta
                 commit_surface(data);
             }
             wl_surface::Request::Frame { callback } => {
-                // 先初始化，避免后端看到未初始化的新对象；真正的帧回调节流在 MF-2.4。
-                data_init.init(callback, ());
+                let callback = data_init.init(callback, ());
+                data.lock()
+                    .expect("surface poisoned")
+                    .pending_callbacks
+                    .push(callback);
             }
             _ => {}
         }

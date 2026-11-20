@@ -14,11 +14,13 @@ mod xdg;
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use calloop::generic::Generic;
 use calloop::ping::{Ping, make_ping};
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use wayland_server::backend::ClientData;
 use wayland_server::{Display, DisplayHandle};
@@ -214,6 +216,15 @@ fn init(
         handle
             .insert_source(ping_source, |_, _, _data: &mut LoopData| {})
             .map_err(|error| error.to_string())?;
+        handle
+            .insert_source(
+                Timer::from_duration(Duration::from_millis(10)),
+                |_deadline, _, data: &mut LoopData| {
+                    data.state.tick_frame_callbacks();
+                    TimeoutAction::ToDuration(Duration::from_millis(10))
+                },
+            )
+            .map_err(|error| error.to_string())?;
     }
 
     let data = LoopData {
@@ -223,6 +234,7 @@ fn init(
             next_app: 1,
             default_config,
             configure_serial: AtomicU32::new(0),
+            surfaces: Mutex::new(Vec::new()),
         },
         display_handle,
         listener,

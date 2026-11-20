@@ -10,8 +10,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("litway-png-{tag}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("litway-png-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -33,8 +32,7 @@ fn frame(format: PixelFormat, pixels: Vec<u8>) -> Frame {
 }
 
 fn decode(path: &std::path::Path) -> (u32, u32, png::ColorType, Vec<u8>) {
-    let decoder =
-        png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
     let mut reader = decoder.read_info().unwrap();
     let size = reader.output_buffer_size().expect("PNG output size");
     let mut buf = vec![0u8; size];
@@ -54,10 +52,7 @@ fn png_rgb_from_xrgb8888() {
     let (width, height, color, data) = decode(&path);
     assert_eq!((width, height), (2, 2));
     assert_eq!(color, png::ColorType::Rgb);
-    assert_eq!(
-        data,
-        vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]
-    );
+    assert_eq!(data, vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -87,10 +82,28 @@ fn png_rgb_from_xbgr8888() {
 
     let (_, _, color, data) = decode(&path);
     assert_eq!(color, png::ColorType::Rgb);
-    assert_eq!(
-        data,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    );
+    assert_eq!(data, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn png_atomic_overwrite_leaves_no_temp_file() {
+    let dir = temp_dir("overwrite");
+    let path = dir.join("out.png");
+    let first = vec![1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0];
+    let second = vec![2, 2, 2, 0, 2, 2, 2, 0, 2, 2, 2, 0, 2, 2, 2, 0];
+    write_screenshot(&path, &frame(PixelFormat::Xrgb8888, first)).unwrap();
+    write_screenshot(&path, &frame(PixelFormat::Xrgb8888, second)).unwrap();
+
+    let (_, _, _, data) = decode(&path);
+    assert!(data.iter().all(|byte| *byte == 2));
+
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files were not cleaned up");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

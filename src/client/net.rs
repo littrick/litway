@@ -101,6 +101,7 @@ pub async fn read_loop(
                     }
                     ServerMsg::AppClosed { app } => {
                         state.remove(app);
+                        wayland.close_app(app);
                     }
                     ServerMsg::Apps { apps } => {
                         for summary in apps {
@@ -131,8 +132,8 @@ pub async fn read_loop(
                 })));
             }
             KIND_WAYLAND => {
-                let (meta, _bytes) = split_wayland(&framed.body).context("bad wayland chunk")?;
-                wayland.on_chunk(&meta);
+                let (meta, bytes) = split_wayland(&framed.body).context("bad wayland chunk")?;
+                wayland.on_chunk(&meta, bytes);
             }
             other => bail!("unexpected message kind {other}"),
         }

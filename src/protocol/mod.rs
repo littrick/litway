@@ -136,6 +136,31 @@ pub struct FrameMeta {
     pub pixel_len: u32,
 }
 
+/// client 本地控制 socket 的请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CtlReq {
+    List,
+    Screenshot {
+        app: String,
+        path: String,
+    },
+    Configure {
+        app: String,
+        width: u32,
+        height: u32,
+        fps: u16,
+    },
+    Shutdown,
+}
+
+/// client 本地控制 socket 的响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CtlRes {
+    Apps(Vec<AppSummary>),
+    Ok,
+    Err(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaylandMeta {
     pub app: AppId,

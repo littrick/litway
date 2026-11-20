@@ -7,10 +7,13 @@ use litway::server::{AppConfig, AppRegistry, start};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle};
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 
 struct ClientState {
     configure_serial: Option<u32>,
+    popup_size: Option<(i32, i32)>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -92,6 +95,33 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
     }
 }
 
+impl Dispatch<xdg_popup::XdgPopup, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::Configure { width, height, .. } = event {
+            state.popup_size = Some((width, height));
+        }
+    }
+}
+
+impl Dispatch<xdg_positioner::XdgPositioner, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &xdg_positioner::XdgPositioner,
+        _event: xdg_positioner::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -140,6 +170,7 @@ fn client_creates_xdg_surface_and_receives_configure() {
 
     let mut state = ClientState {
         configure_serial: None,
+        popup_size: None,
     };
     for _ in 0..10 {
         queue.roundtrip(&mut state).unwrap();
@@ -186,6 +217,76 @@ fn client_creates_xdg_surface_and_receives_configure() {
     assert!(
         wait_until(|| registry.is_empty(), Duration::from_secs(3)),
         "server did not clean up the xdg client"
+    );
+
+    handle.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn client_creates_popup_and_receives_configure() {
+    let dir = temp_dir("popup");
+    let path = dir.join("litway-0");
+    let listener = UnixListener::bind(&path).unwrap();
+    let registry = Arc::new(AppRegistry::new());
+    let mut handle = start(listener, registry.clone(), AppConfig::default()).unwrap();
+
+    let stream = UnixStream::connect(&path).unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let (globals, mut queue) = registry_queue_init::<ClientState>(&conn).unwrap();
+
+    let compositor: wl_compositor::WlCompositor = globals.bind(&queue.handle(), 1..=4, ()).unwrap();
+    let xdg_wm_base: xdg_wm_base::XdgWmBase = globals.bind(&queue.handle(), 1..=1, ()).unwrap();
+
+    let parent_surface = compositor.create_surface(&queue.handle(), ());
+    let parent_xdg = xdg_wm_base.get_xdg_surface(&parent_surface, &queue.handle(), ());
+    let _parent_toplevel = parent_xdg.get_toplevel(&queue.handle(), ());
+    parent_surface.commit();
+
+    let mut state = ClientState {
+        configure_serial: None,
+        popup_size: None,
+    };
+    queue.roundtrip(&mut state).unwrap();
+
+    let positioner = xdg_wm_base.create_positioner(&queue.handle(), ());
+    positioner.set_size(100, 50);
+    positioner.set_anchor_rect(0, 0, 1, 1);
+
+    let popup_surface = compositor.create_surface(&queue.handle(), ());
+    let popup_xdg = xdg_wm_base.get_xdg_surface(&popup_surface, &queue.handle(), ());
+    let _popup = popup_xdg.get_popup(Some(&parent_xdg), &positioner, &queue.handle(), ());
+    popup_surface.commit();
+    conn.flush().unwrap();
+
+    for _ in 0..10 {
+        queue.roundtrip(&mut state).unwrap();
+        if state.popup_size.is_some() {
+            break;
+        }
+    }
+
+    assert_eq!(
+        state.popup_size,
+        Some((100, 50)),
+        "server did not send xdg_popup.configure with positioner size"
+    );
+
+    drop(_popup);
+    drop(popup_xdg);
+    drop(popup_surface);
+    drop(positioner);
+    drop(_parent_toplevel);
+    drop(parent_xdg);
+    drop(parent_surface);
+    drop(xdg_wm_base);
+    drop(compositor);
+    drop(queue);
+    drop(conn);
+
+    assert!(
+        wait_until(|| registry.is_empty(), Duration::from_secs(3)),
+        "server did not clean up the popup client"
     );
 
     handle.stop();

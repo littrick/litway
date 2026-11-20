@@ -146,9 +146,26 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     "发送初始 xdg_toplevel.configure"
                 );
             }
-            // SF-2.3.3 会替换为带 popup configure 的实现。
-            xdg_surface::Request::GetPopup { id, .. } => {
-                data_init.init(id, ());
+            xdg_surface::Request::GetPopup { id, positioner, .. } => {
+                let (width, height) = positioner
+                    .data::<Arc<Mutex<PositionerState>>>()
+                    .map(|positioner| {
+                        let state = positioner.lock().expect("positioner poisoned");
+                        (state.width.max(1), state.height.max(1))
+                    })
+                    .unwrap_or((1, 1));
+
+                let popup = data_init.init(id, ());
+                popup.configure(0, 0, width, height);
+                resource.configure(state.next_configure_serial());
+
+                tracing::debug!(
+                    app = data.app_id,
+                    surface = ?data.surface.id(),
+                    width,
+                    height,
+                    "发送初始 xdg_popup.configure"
+                );
             }
             xdg_surface::Request::SetWindowGeometry { .. }
             | xdg_surface::Request::AckConfigure { .. }

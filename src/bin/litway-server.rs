@@ -127,13 +127,14 @@ async fn main() -> Result<()> {
     );
 
     let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli)?;
+    let cmd_tx = handle.command_sender();
 
     let tcp = TcpListener::bind(&cli.listen)
         .await
         .with_context(|| format!("failed to bind {}", cli.listen))?;
     tracing::info!(listen = %cli.listen, "tcp listening");
 
-    let server = litway::server::net::serve(tcp, registry, cli.token.clone());
+    let server = litway::server::net::serve(tcp, registry, cli.token.clone(), cmd_tx);
     tokio::pin!(server);
 
     match &cli.command {

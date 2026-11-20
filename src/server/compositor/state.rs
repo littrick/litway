@@ -1,14 +1,27 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel};
 use wayland_server::Resource;
 use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use wayland_server::protocol::wl_output;
 
 use crate::protocol::AppId;
 use crate::server::registry::{AppConfig, AppRegistry};
 
+use super::CompositorCmd;
+use super::output;
 use super::surface::{SurfaceState, publish_pending};
+
+/// 每个 app 需要用于动态配置的资源句柄。
+#[derive(Default, Clone)]
+pub(super) struct AppHandles {
+    pub output: Option<wl_output::WlOutput>,
+    pub xdg_surface: Option<xdg_surface::XdgSurface>,
+    pub toplevel: Option<xdg_toplevel::XdgToplevel>,
+}
 
 /// 传给 `wayland-server` 请求处理器的全局状态。
 pub(super) struct CompositorState {
@@ -19,12 +32,54 @@ pub(super) struct CompositorState {
     pub configure_serial: AtomicU32,
     /// 所有存活 surface，供定时器发送 frame callback。
     pub surfaces: Mutex<Vec<Arc<Mutex<SurfaceState>>>>,
+    /// app → 动态配置需要的资源句柄。
+    pub apps: Mutex<HashMap<AppId, AppHandles>>,
 }
 
 impl CompositorState {
     /// 生成一个非零的 configure serial。
     pub(super) fn next_configure_serial(&self) -> u32 {
         self.configure_serial.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(super) fn apply_cmd(&self, cmd: CompositorCmd) {
+        match cmd {
+            CompositorCmd::ApplyConfig(app) => self.apply_config(app),
+        }
+    }
+
+    /// 把 registry 里的新配置通知到 output/toplevel；fps 由 timer 每 tick 读取。
+    fn apply_config(&self, app: AppId) {
+        let Some(app_state) = self.registry.get(app) else {
+            return;
+        };
+        let config = *app_state.config.lock().expect("app config poisoned");
+        let handles = self
+            .apps
+            .lock()
+            .expect("app handles poisoned")
+            .get(&app)
+            .cloned();
+        let Some(handles) = handles else {
+            return;
+        };
+
+        if let Some(output) = &handles.output {
+            output::send_output_config(output, config);
+        }
+        if let Some(toplevel) = &handles.toplevel {
+            toplevel.configure(config.width as i32, config.height as i32, Vec::new());
+        }
+        if let Some(surface) = &handles.xdg_surface {
+            surface.configure(self.next_configure_serial());
+        }
+        tracing::info!(
+            app,
+            width = config.width,
+            height = config.height,
+            fps = config.fps,
+            "应用动态配置"
+        );
     }
 
     /// 按每个 app 的 fps 发布 pending 帧并发送 frame callback。

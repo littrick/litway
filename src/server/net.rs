@@ -8,6 +8,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use calloop::channel::Sender;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -18,6 +19,7 @@ use crate::protocol::codec::{
     write_frame, write_wayland,
 };
 use crate::protocol::{AppId, AppSummary, ClientMsg, PROTOCOL_VERSION, ServerMsg, WaylandMeta};
+use crate::server::compositor::CompositorCmd;
 use crate::server::registry::{AppConfig, AppMeta, AppRegistry, AppState, Frame, WaylandChunk};
 
 /// 启动 TCP accept 循环。
@@ -25,13 +27,15 @@ pub async fn serve(
     listener: TcpListener,
     registry: Arc<AppRegistry>,
     token: Option<String>,
+    cmd_tx: Sender<CompositorCmd>,
 ) -> io::Result<()> {
     loop {
         let (stream, addr) = listener.accept().await?;
         let registry = registry.clone();
         let token = token.clone();
+        let cmd_tx = cmd_tx.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, registry, token).await {
+            if let Err(error) = handle_connection(stream, registry, token, cmd_tx).await {
                 tracing::info!(%addr, %error, "tcp 连接结束");
             }
         });
@@ -42,6 +46,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     registry: Arc<AppRegistry>,
     token: Option<String>,
+    cmd_tx: Sender<CompositorCmd>,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
 
@@ -128,7 +133,7 @@ async fn handle_connection(
         control_rx,
     ));
 
-    let result = reader_loop(read_half, registry, control_tx).await;
+    let result = reader_loop(read_half, registry, control_tx, cmd_tx).await;
     writer.abort();
     result
 }
@@ -144,6 +149,7 @@ async fn reader_loop(
     mut reader: OwnedReadHalf,
     registry: Arc<AppRegistry>,
     control_tx: mpsc::Sender<ServerMsg>,
+    cmd_tx: Sender<CompositorCmd>,
 ) -> io::Result<()> {
     loop {
         let framed = match read_framed(&mut reader, MAX_FRAME_BYTES).await {
@@ -220,6 +226,7 @@ async fn reader_loop(
                 *app_state.config.lock().expect("app config poisoned") =
                     AppConfig { width, height, fps };
                 registry.bump();
+                let _ = cmd_tx.send(CompositorCmd::ApplyConfig(app));
                 let _ = control_tx
                     .send(ServerMsg::AppConfig {
                         app,

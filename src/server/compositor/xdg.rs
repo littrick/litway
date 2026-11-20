@@ -57,7 +57,7 @@ impl GlobalDispatch<xdg_wm_base::XdgWmBase, ()> for CompositorState {
 
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CompositorState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         client: &Client,
         _resource: &xdg_wm_base::XdgWmBase,
         request: xdg_wm_base::Request,
@@ -77,7 +77,7 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CompositorState {
                         (0, None)
                     }
                 };
-                data_init.init(
+                let xdg_surface = data_init.init(
                     id,
                     XdgSurfaceState {
                         surface,
@@ -85,6 +85,13 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CompositorState {
                         registry,
                     },
                 );
+                state
+                    .apps
+                    .lock()
+                    .expect("app handles poisoned")
+                    .entry(app_id)
+                    .or_default()
+                    .xdg_surface = Some(xdg_surface);
             }
             xdg_wm_base::Request::Pong { .. } | xdg_wm_base::Request::Destroy => {}
             _ => {}
@@ -137,6 +144,14 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                         registry: data.registry.clone(),
                     },
                 );
+                state
+                    .apps
+                    .lock()
+                    .expect("app handles poisoned")
+                    .entry(data.app_id)
+                    .or_default()
+                    .toplevel = Some(toplevel.clone());
+
                 toplevel.configure(config.width as i32, config.height as i32, Vec::new());
                 resource.configure(state.next_configure_serial());
 

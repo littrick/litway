@@ -10,6 +10,7 @@ use litway::protocol::{
     ClientMsg, ErrorCode, FrameMeta, PROTOCOL_VERSION, PixelFormat, ServerMsg, WaylandDir,
     WaylandMeta,
 };
+use litway::server::compositor::CompositorCmd;
 use litway::server::net::serve;
 use litway::server::registry::{AppConfig, AppMeta, AppRegistry, Frame, WaylandChunk};
 use tokio::net::{TcpListener, TcpStream};
@@ -117,7 +118,8 @@ async fn tcp_handshake_snapshot_and_control() {
     let addr = listener.local_addr().unwrap();
     let registry = Arc::new(AppRegistry::new());
     seed_registry(&registry);
-    tokio::spawn(serve(listener, registry.clone(), None));
+    let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
+    tokio::spawn(serve(listener, registry.clone(), None, cmd_tx));
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
     write_control(
@@ -219,7 +221,8 @@ async fn tcp_rejects_bad_version_and_token() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let registry = Arc::new(AppRegistry::new());
-    tokio::spawn(serve(listener, registry, Some("secret".into())));
+    let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
+    tokio::spawn(serve(listener, registry, Some("secret".into()), cmd_tx));
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
     write_control(

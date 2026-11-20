@@ -12,6 +12,7 @@ mod state;
 mod surface;
 mod xdg;
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
@@ -26,14 +27,23 @@ use calloop::{EventLoop, Interest, Mode, PostAction};
 use wayland_server::backend::ClientData;
 use wayland_server::{Display, DisplayHandle};
 
+use crate::protocol::AppId;
 use crate::server::registry::{AppConfig, AppRegistry};
 
 use state::{AppClientData, CompositorState};
+
+/// tokio 侧发给 Wayland 线程的命令。
+#[derive(Debug, Clone, Copy)]
+pub enum CompositorCmd {
+    /// 重新把 registry 中的配置下发到 output / xdg_toplevel。
+    ApplyConfig(AppId),
+}
 
 /// Handle to the Wayland thread. Dropping it stops the event loop and joins.
 pub struct WaylandHandle {
     stop_flag: Arc<AtomicBool>,
     ping: Ping,
+    cmd_tx: calloop::channel::Sender<CompositorCmd>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -44,6 +54,11 @@ impl WaylandHandle {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+
+    /// 供 TCP 侧发送动态配置命令。
+    pub fn command_sender(&self) -> calloop::channel::Sender<CompositorCmd> {
+        self.cmd_tx.clone()
     }
 }
 
@@ -127,29 +142,33 @@ pub fn start(
 ) -> io::Result<WaylandHandle> {
     type Ready = Result<(Ping, Arc<AtomicBool>), String>;
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Ready>(1);
+    let (cmd_tx, cmd_rx) = calloop::channel::channel::<CompositorCmd>();
 
     let join = std::thread::Builder::new()
         .name("litway-wayland".into())
-        .spawn(move || match init(listener, registry, default_config) {
-            Ok((mut event_loop, mut data, ping, stop_flag)) => {
-                let _ = ready_tx.send(Ok((ping, stop_flag.clone())));
-                while !stop_flag.load(Ordering::Acquire) {
-                    if let Err(error) = event_loop.dispatch(None, &mut data) {
-                        tracing::error!(%error, "wayland event loop stopped");
-                        break;
+        .spawn(
+            move || match init(listener, registry, default_config, cmd_rx) {
+                Ok((mut event_loop, mut data, ping, stop_flag)) => {
+                    let _ = ready_tx.send(Ok((ping, stop_flag.clone())));
+                    while !stop_flag.load(Ordering::Acquire) {
+                        if let Err(error) = event_loop.dispatch(None, &mut data) {
+                            tracing::error!(%error, "wayland event loop stopped");
+                            break;
+                        }
                     }
                 }
-            }
-            Err(error) => {
-                tracing::error!(%error, "failed to initialize wayland loop");
-                let _ = ready_tx.send(Err(error));
-            }
-        })?;
+                Err(error) => {
+                    tracing::error!(%error, "failed to initialize wayland loop");
+                    let _ = ready_tx.send(Err(error));
+                }
+            },
+        )?;
 
     match ready_rx.recv() {
         Ok(Ok((ping, stop_flag))) => Ok(WaylandHandle {
             stop_flag,
             ping,
+            cmd_tx,
             join: Some(join),
         }),
         Ok(Err(error)) => {
@@ -177,6 +196,7 @@ fn init(
     listener: UnixListener,
     registry: Arc<AppRegistry>,
     default_config: AppConfig,
+    cmd_rx: calloop::channel::Channel<CompositorCmd>,
 ) -> InitResult {
     listener
         .set_nonblocking(true)
@@ -223,6 +243,13 @@ fn init(
             .insert_source(ping_source, |_, _, _data: &mut LoopData| {})
             .map_err(|error| error.to_string())?;
         handle
+            .insert_source(cmd_rx, |event, _, data: &mut LoopData| {
+                if let calloop::channel::Event::Msg(cmd) = event {
+                    data.state.apply_cmd(cmd);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        handle
             .insert_source(
                 Timer::from_duration(Duration::from_millis(10)),
                 |_deadline, _, data: &mut LoopData| {
@@ -241,6 +268,7 @@ fn init(
             default_config,
             configure_serial: AtomicU32::new(0),
             surfaces: Mutex::new(Vec::new()),
+            apps: Mutex::new(HashMap::new()),
         },
         display_handle,
         listener,

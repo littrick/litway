@@ -4,6 +4,7 @@
 //! `wayland-server` display, client registration and disconnect cleanup. The
 //! actual globals (compositor/shm/xdg-shell) are added in later tasks.
 
+mod shm;
 mod state;
 mod surface;
 
@@ -173,6 +174,7 @@ fn init(
     let display = Display::<CompositorState>::new().map_err(|error| error.to_string())?;
     let display_handle = display.handle();
     surface::create_globals(&display_handle);
+    shm::create_globals(&display_handle);
 
     // Duplicate the fds for calloop; the originals stay owned by `LoopData`.
     let listener_fd = listener

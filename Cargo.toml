@@ -8,6 +8,7 @@ anyhow = "1"
 arc-swap = "1"
 calloop = "0.14"
 clap = { version = "4", features = ["derive"] }
+memmap2 = "0.9"
 postcard = { version = "1", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

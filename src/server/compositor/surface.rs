@@ -145,10 +145,13 @@ impl Dispatch<wl_surface::WlSurface, Arc<Mutex<SurfaceState>>> for CompositorSta
             }
             wl_surface::Request::Frame { callback } => {
                 let callback = data_init.init(callback, ());
-                data.lock()
-                    .expect("surface poisoned")
-                    .pending_callbacks
-                    .push(callback);
+                let mut state = data.lock().expect("surface poisoned");
+                tracing::debug!(
+                    app = state.app_id,
+                    pending = state.pending_callbacks.len() + 1,
+                    "frame callback registered"
+                );
+                state.pending_callbacks.push(callback);
             }
             _ => {}
         }

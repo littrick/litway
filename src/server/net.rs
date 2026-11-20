@@ -119,6 +119,11 @@ async fn handle_connection(
         .await
         .map_err(io_err)?;
 
+    tracing::info!(
+        want_wayland,
+        apps = registry.len(),
+        "tcp client handshake accepted"
+    );
     let epoch_rx = registry.subscribe();
     let wayland_rx = want_wayland.then(|| registry.subscribe_wayland());
 
@@ -279,6 +284,7 @@ async fn writer_loop(
     mut wayland_rx: Option<broadcast::Receiver<Arc<WaylandChunk>>>,
     mut control_rx: mpsc::Receiver<ServerMsg>,
 ) -> io::Result<()> {
+    tracing::info!(wayland = wayland_rx.is_some(), "tcp writer started");
     let mut known: HashMap<AppId, SentState> = HashMap::new();
     scan_and_send(&mut writer, &registry, &mut known).await?;
 
@@ -300,6 +306,13 @@ async fn writer_loop(
             chunk = recv_chunk(&mut wayland_rx) => {
                 match chunk {
                     Ok(Some(chunk)) => {
+                        tracing::debug!(
+                            app = chunk.app,
+                            dir = ?chunk.dir,
+                            seq = chunk.seq,
+                            len = chunk.bytes.len(),
+                            "forward wayland chunk"
+                        );
                         let meta = WaylandMeta {
                             app: chunk.app,
                             dir: chunk.dir,

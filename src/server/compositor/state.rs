@@ -126,11 +126,13 @@ impl CompositorState {
                 continue;
             }
 
+            let count = state.pending_callbacks.len();
             for callback in state.pending_callbacks.drain(..) {
                 if callback.is_alive() {
                     callback.done(0);
                 }
             }
+            tracing::debug!(app = state.app_id, count, "sent frame callbacks");
             state.last_frame_callback = Some(now);
         }
     }

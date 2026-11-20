@@ -246,6 +246,9 @@ fn init(
             .insert_source(cmd_rx, |event, _, data: &mut LoopData| {
                 if let calloop::channel::Event::Msg(cmd) = event {
                     data.state.apply_cmd(cmd);
+                    if let Err(error) = data.display.flush_clients() {
+                        tracing::warn!(%error, "flush after apply_cmd failed");
+                    }
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -254,6 +257,9 @@ fn init(
                 Timer::from_duration(Duration::from_millis(10)),
                 |_deadline, _, data: &mut LoopData| {
                     data.state.tick_surfaces();
+                    if let Err(error) = data.display.flush_clients() {
+                        tracing::warn!(%error, "flush after timer tick failed");
+                    }
                     TimeoutAction::ToDuration(Duration::from_millis(10))
                 },
             )

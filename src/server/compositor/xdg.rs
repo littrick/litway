@@ -15,6 +15,7 @@ use crate::protocol::AppId;
 use crate::server::registry::AppRegistry;
 
 use super::state::{AppClientData, CompositorState};
+use super::surface::{SurfaceRole, set_role};
 
 /// `xdg_wm_base` 全局。
 pub(super) fn create_globals(handle: &DisplayHandle) {
@@ -128,6 +129,7 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     .map(|app| *app.config.lock().expect("app config poisoned"))
                     .unwrap_or_default();
 
+                set_role(&data.surface, SurfaceRole::Toplevel);
                 let toplevel = data_init.init(
                     id,
                     XdgToplevelState {
@@ -155,6 +157,7 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     })
                     .unwrap_or((1, 1));
 
+                set_role(&data.surface, SurfaceRole::Popup);
                 let popup = data_init.init(id, ());
                 popup.configure(0, 0, width, height);
                 resource.configure(state.next_configure_serial());

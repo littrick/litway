@@ -14,13 +14,22 @@ use crate::server::registry::{AppRegistry, Frame};
 use super::shm::BufferData;
 use super::state::{AppClientData, CompositorState};
 
+/// surface 在协议层承担的角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SurfaceRole {
+    None,
+    Toplevel,
+    Popup,
+}
+
 /// 每个 surface 的可变状态。
-struct SurfaceState {
-    app_id: AppId,
-    registry: Option<Arc<AppRegistry>>,
-    current_buffer: Option<wl_buffer::WlBuffer>,
-    pending_attach: Option<Option<wl_buffer::WlBuffer>>,
-    scale: u8,
+pub(super) struct SurfaceState {
+    pub app_id: AppId,
+    pub registry: Option<Arc<AppRegistry>>,
+    pub role: SurfaceRole,
+    pub current_buffer: Option<wl_buffer::WlBuffer>,
+    pub pending_attach: Option<Option<wl_buffer::WlBuffer>>,
+    pub scale: u8,
 }
 
 impl SurfaceState {
@@ -28,10 +37,18 @@ impl SurfaceState {
         Self {
             app_id,
             registry,
+            role: SurfaceRole::None,
             current_buffer: None,
             pending_attach: None,
             scale: 1,
         }
+    }
+}
+
+/// 由 xdg-shell 设置 surface 角色，只有 Toplevel 会发布画面。
+pub(super) fn set_role(surface: &wl_surface::WlSurface, role: SurfaceRole) {
+    if let Some(data) = surface.data::<Arc<Mutex<SurfaceState>>>() {
+        data.lock().expect("surface poisoned").role = role;
     }
 }
 
@@ -145,6 +162,15 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
 
     if let Some(attach) = state.pending_attach.take() {
         state.current_buffer = attach;
+    }
+
+    // 非主 toplevel（popup/subsurface/裸 surface）不发布画面，但仍要 release，
+    // 否则客户端可能因为拿不到 buffer 而卡住。
+    if state.role != SurfaceRole::Toplevel {
+        if let Some(buffer) = state.current_buffer.take() {
+            release_buffer(&buffer);
+        }
+        return;
     }
 
     // 取出后清空：buffer 在本轮拷贝完成后会立即 release，避免后续无 attach 的

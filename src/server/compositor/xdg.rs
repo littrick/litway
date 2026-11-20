@@ -35,6 +35,12 @@ pub(super) struct PositionerState {
     pub height: i32,
 }
 
+/// xdg_toplevel 保存的上下文，用于更新 app 元信息。
+pub(super) struct XdgToplevelState {
+    pub app_id: AppId,
+    pub registry: Option<Arc<AppRegistry>>,
+}
+
 impl GlobalDispatch<xdg_wm_base::XdgWmBase, ()> for CompositorState {
     fn bind(
         _state: &mut Self,
@@ -122,7 +128,13 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     .map(|app| *app.config.lock().expect("app config poisoned"))
                     .unwrap_or_default();
 
-                let toplevel = data_init.init(id, ());
+                let toplevel = data_init.init(
+                    id,
+                    XdgToplevelState {
+                        app_id: data.app_id,
+                        registry: data.registry.clone(),
+                    },
+                );
                 toplevel.configure(config.width as i32, config.height as i32, Vec::new());
                 resource.configure(state.next_configure_serial());
 
@@ -146,16 +158,33 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
     }
 }
 
-impl Dispatch<xdg_toplevel::XdgToplevel, ()> for CompositorState {
+impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
     fn request(
         _state: &mut Self,
         _client: &Client,
         _resource: &xdg_toplevel::XdgToplevel,
-        _request: xdg_toplevel::Request,
-        _data: &(),
+        request: xdg_toplevel::Request,
+        data: &XdgToplevelState,
         _handle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        let Some(app) = data
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.get(data.app_id))
+        else {
+            return;
+        };
+
+        match request {
+            xdg_toplevel::Request::SetTitle { title } => {
+                app.meta.lock().expect("app meta poisoned").title = Some(title);
+            }
+            xdg_toplevel::Request::SetAppId { app_id } => {
+                app.meta.lock().expect("app meta poisoned").app_id = Some(app_id);
+            }
+            _ => {}
+        }
     }
 }
 

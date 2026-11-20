@@ -131,7 +131,9 @@ fn client_creates_xdg_surface_and_receives_configure() {
 
     let surface = compositor.create_surface(&queue.handle(), ());
     let xdg_surface = xdg_wm_base.get_xdg_surface(&surface, &queue.handle(), ());
-    let _toplevel = xdg_surface.get_toplevel(&queue.handle(), ());
+    let toplevel = xdg_surface.get_toplevel(&queue.handle(), ());
+    toplevel.set_title("demo".into());
+    toplevel.set_app_id("demo-app".into());
 
     surface.commit();
     conn.flush().unwrap();
@@ -155,6 +157,25 @@ fn client_creates_xdg_surface_and_receives_configure() {
         "server did not register the xdg client"
     );
 
+    assert!(
+        wait_until(
+            || {
+                registry
+                    .list()
+                    .first()
+                    .map(|app| {
+                        let meta = app.meta.lock().unwrap();
+                        meta.title.as_deref() == Some("demo")
+                            && meta.app_id.as_deref() == Some("demo-app")
+                    })
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(3)
+        ),
+        "server did not record xdg_toplevel title/app_id"
+    );
+
+    drop(toplevel);
     drop(xdg_surface);
     drop(surface);
     drop(xdg_wm_base);

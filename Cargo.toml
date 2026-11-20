@@ -1,0 +1,17 @@
+[package]
+name = "litway"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+calloop = "0.14"
+clap = { version = "4", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+wayland-server = "0.31"

@@ -5,6 +5,7 @@
 //! actual globals (compositor/shm/xdg-shell) are added in later tasks.
 
 mod state;
+mod surface;
 
 use std::io;
 use std::os::fd::AsFd;
@@ -171,6 +172,7 @@ fn init(
 
     let display = Display::<CompositorState>::new().map_err(|error| error.to_string())?;
     let display_handle = display.handle();
+    surface::create_globals(&display_handle);
 
     // Duplicate the fds for calloop; the originals stay owned by `LoopData`.
     let listener_fd = listener

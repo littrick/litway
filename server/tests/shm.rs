@@ -9,7 +9,9 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
-struct ClientState;
+struct ClientState {
+    formats: Vec<wl_shm::Format>,
+}
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
     fn event(
@@ -25,13 +27,18 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
 
 impl Dispatch<wl_shm::WlShm, ()> for ClientState {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &wl_shm::WlShm,
-        _event: wl_shm::Event,
+        event: wl_shm::Event,
         _data: &(),
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
+        if let wl_shm::Event::Format { format } = event
+            && let wayland_client::WEnum::Value(format) = format
+        {
+            state.formats.push(format);
+        }
     }
 }
 
@@ -94,6 +101,21 @@ fn client_creates_shm_pool_buffer_and_resizes() {
     let (globals, mut queue) = registry_queue_init::<ClientState>(&conn).unwrap();
 
     let shm: wl_shm::WlShm = globals.bind(&queue.handle(), 1..=1, ()).unwrap();
+    let mut state = ClientState {
+        formats: Vec::new(),
+    };
+    queue.roundtrip(&mut state).unwrap();
+    for format in [
+        wl_shm::Format::Xrgb8888,
+        wl_shm::Format::Argb8888,
+        wl_shm::Format::Xbgr8888,
+        wl_shm::Format::Abgr8888,
+    ] {
+        assert!(
+            state.formats.contains(&format),
+            "missing shm format {format:?}"
+        );
+    }
 
     let file_path = dir.join("shm-pool");
     let file = std::fs::OpenOptions::new()
@@ -109,12 +131,12 @@ fn client_creates_shm_pool_buffer_and_resizes() {
     let buffer = pool.create_buffer(0, 4, 4, 16, wl_shm::Format::Argb8888, &queue.handle(), ());
 
     conn.flush().unwrap();
-    queue.roundtrip(&mut ClientState).unwrap();
+    queue.roundtrip(&mut state).unwrap();
 
     file.set_len(8192).unwrap();
     pool.resize(8192);
     conn.flush().unwrap();
-    queue.roundtrip(&mut ClientState).unwrap();
+    queue.roundtrip(&mut state).unwrap();
 
     drop(buffer);
     drop(pool);

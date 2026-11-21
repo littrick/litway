@@ -152,7 +152,17 @@ impl GlobalDispatch<wl_shm::WlShm, ()> for CompositorState {
         _global_data: &(),
         data_init: &mut DataInit<'_, Self>,
     ) {
-        data_init.init(resource, ());
+        let shm = data_init.init(resource, ());
+        // wl_shm.format 是客户端选择 buffer 格式的依据；即使服务端只支持
+        // shm，也必须把这些格式显式发给客户端。
+        for format in [
+            wl_shm::Format::Xrgb8888,
+            wl_shm::Format::Argb8888,
+            wl_shm::Format::Xbgr8888,
+            wl_shm::Format::Abgr8888,
+        ] {
+            shm.format(format);
+        }
     }
 }
 

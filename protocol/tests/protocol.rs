@@ -107,6 +107,9 @@ fn server_msgs() -> Vec<ServerMsg> {
                 server_to_client_bps: 40,
             },
         },
+        ServerMsg::Metrics {
+            metrics: Metrics::default(),
+        },
         ServerMsg::Error {
             code: ErrorCode::BadMessage,
             message: "bad".into(),

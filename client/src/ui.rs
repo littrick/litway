@@ -236,6 +236,9 @@ impl WindowView {
         );
         self.serial = frame.meta.serial;
         self.image = Some(image);
+        if let Some(slot) = self.state.window(self.window) {
+            slot.record_rendered();
+        }
     }
 
     fn drop_image(&mut self, window: &mut Window) {

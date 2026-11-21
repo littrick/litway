@@ -23,7 +23,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::compositor::CompositorCmd;
-use crate::registry::{AppConfig, AppMeta, AppRegistry, AppState, Frame, SessionId};
+use crate::metrics;
+use crate::registry::{
+    AppConfig, AppMeta, AppRegistry, AppState, Frame, SessionId, SessionTrafficCounters,
+};
 use crate::session::SessionManager;
 use crate::traffic::TrafficCounters;
 use litway_protocol::codec::{
@@ -204,11 +207,14 @@ async fn handle_connection(
     // stdio 数据与帧共用 writer，避免并发写导致 framing 交错。
     let (stdio_tx, stdio_rx) = mpsc::channel(64);
     let traffic = registry.traffic.clone();
+    let session_traffic = registry.session_traffic(client_id);
+    let registry_cleanup = registry.clone();
 
     let writer = tokio::spawn(writer_loop(
         CountingWriter {
             inner: write_half,
             traffic: traffic.clone(),
+            session: session_traffic.clone(),
         },
         registry.clone(),
         client_id,
@@ -221,6 +227,7 @@ async fn handle_connection(
         CountingReader {
             inner: read_half,
             traffic,
+            session: session_traffic,
         },
         registry,
         client_id,
@@ -234,6 +241,7 @@ async fn handle_connection(
     if let Some(sessions) = &sessions {
         sessions.remove(client_id);
     }
+    registry_cleanup.remove_session_traffic(client_id);
     result
 }
 
@@ -817,6 +825,8 @@ where
     let mut stdio_closed = false;
     let mut previous_traffic = registry.traffic_snapshot();
     let mut previous_at = Instant::now();
+    let mut previous_metrics = registry.metrics_snapshot();
+    let mut previous_metrics_at = Instant::now();
     let mut traffic_tick = interval(Duration::from_secs(2));
     traffic_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     scan_and_send(&mut writer, &registry, client_id, &mut known).await?;
@@ -865,6 +875,49 @@ where
                 write_control(&mut writer, &ServerMsg::Traffic { traffic })
                     .await
                     .map_err(io_err)?;
+
+                let current_metrics = registry.metrics_snapshot();
+                let metrics_now = Instant::now();
+                let metrics = metrics::with_rates(
+                    &previous_metrics,
+                    &current_metrics,
+                    metrics_now.duration_since(previous_metrics_at),
+                );
+                previous_metrics = current_metrics;
+                previous_metrics_at = metrics_now;
+                for session in &metrics.sessions {
+                    tracing::info!(
+                        session = session.session,
+                        apps = session.apps,
+                        windows = session.windows,
+                        a2s_rate = %litway_protocol::format_rate(session.app_to_server_bps),
+                        s2a_rate = %litway_protocol::format_rate(session.server_to_app_bps),
+                        c2s_rate = %litway_protocol::format_rate(session.client_to_server_bps),
+                        s2c_rate = %litway_protocol::format_rate(session.server_to_client_bps),
+                        fps = session.fps_milli as f64 / 1000.0,
+                        "session metrics"
+                    );
+                }
+                for app in &metrics.apps {
+                    for window in &app.windows {
+                        tracing::info!(
+                            session = app.owner.unwrap_or(0),
+                            app = app.app,
+                            window = window.window,
+                            size = %format!("{}x{}", window.width, window.height),
+                            fps = window.fps_milli as f64 / 1000.0,
+                            frame_rate = %litway_protocol::format_rate(window.frame_bytes_bps),
+                            frames = window.frames_published,
+                            bytes = %litway_protocol::format_bytes(window.frame_bytes),
+                            coalesced = window.coalesced,
+                            publish_to_write_us = window.publish_to_write_us,
+                            "window metrics"
+                        );
+                    }
+                }
+                write_control(&mut writer, &ServerMsg::Metrics { metrics })
+                    .await
+                    .map_err(io_err)?;
             }
             changed = epoch_rx.changed() => {
                 if changed.is_err() {
@@ -882,6 +935,7 @@ where
 struct CountingReader<R> {
     inner: R,
     traffic: Arc<TrafficCounters>,
+    session: Arc<SessionTrafficCounters>,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
@@ -895,6 +949,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
         if let Poll::Ready(Ok(())) = &poll {
             let read = buf.filled().len().saturating_sub(before);
             self.traffic.add_client_to_server(read as u64);
+            self.session.add_client_to_server(read as u64);
         }
         poll
     }
@@ -904,6 +959,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
 struct CountingWriter<W> {
     inner: W,
     traffic: Arc<TrafficCounters>,
+    session: Arc<SessionTrafficCounters>,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
@@ -915,6 +971,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
         let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(written)) = &poll {
             self.traffic.add_server_to_client(*written as u64);
+            self.session.add_server_to_client(*written as u64);
         }
         poll
     }
@@ -1071,6 +1128,7 @@ where
                         write_frame(writer, &frame.meta, &frame.pixels)
                             .await
                             .map_err(io_err)?;
+                        window.metrics.record_write();
                     }
                 }
                 Some(previous) => {
@@ -1103,6 +1161,7 @@ where
                         write_frame(writer, &frame.meta, &frame.pixels)
                             .await
                             .map_err(io_err)?;
+                        window.metrics.record_write();
                     }
                 }
             }

@@ -130,7 +130,7 @@ impl LoopData {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
                     let app_id = self.state.registry.alloc_app_id();
-                    self.state.registry.add_owned(
+                    let app_state = self.state.registry.add_owned(
                         app_id,
                         self.state.default_config,
                         self.state.owner,
@@ -140,6 +140,7 @@ impl LoopData {
                     let wayland_stream = match relay::spawn_relay(
                         stream,
                         app_id,
+                        app_state,
                         self.state.registry.traffic.clone(),
                     ) {
                         Ok(stream) => stream,

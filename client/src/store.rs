@@ -5,10 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 
-use litway_protocol::{AppConfig, AppId, AppMeta, ClientMsg, Frame, Traffic, WindowId};
+use litway_protocol::{AppConfig, AppId, AppMeta, ClientMsg, Frame, Metrics, Traffic, WindowId};
 
 #[derive(Debug)]
 pub struct AppSlot {
@@ -36,6 +37,12 @@ pub struct WindowSlot {
     pub height: AtomicU32,
     pub fps: AtomicU16,
     pub latest: ArcSwapOption<Frame>,
+    received: AtomicU64,
+    rendered: AtomicU64,
+    dropped: AtomicU64,
+    last_serial: AtomicU64,
+    received_at: Mutex<Option<Instant>>,
+    render_us: AtomicU64,
 }
 
 impl WindowSlot {
@@ -47,6 +54,12 @@ impl WindowSlot {
             height: AtomicU32::new(height),
             fps: AtomicU16::new(0),
             latest: ArcSwapOption::empty(),
+            received: AtomicU64::new(0),
+            rendered: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            last_serial: AtomicU64::new(0),
+            received_at: Mutex::new(None),
+            render_us: AtomicU64::new(0),
         }
     }
 
@@ -63,6 +76,33 @@ impl WindowSlot {
 
     pub fn fps(&self) -> u16 {
         self.fps.load(Ordering::Relaxed)
+    }
+
+    pub fn record_received(&self, serial: u64) {
+        let previous = self.last_serial.swap(serial, Ordering::Relaxed);
+        if previous > 0 && serial > previous + 1 {
+            self.dropped
+                .fetch_add(serial - previous - 1, Ordering::Relaxed);
+        }
+        self.received.fetch_add(1, Ordering::Relaxed);
+        *self.received_at.lock().expect("received_at poisoned") = Some(Instant::now());
+    }
+
+    pub fn record_rendered(&self) {
+        self.rendered.fetch_add(1, Ordering::Relaxed);
+        if let Some(at) = *self.received_at.lock().expect("received_at poisoned") {
+            self.render_us
+                .store(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn client_metrics(&self) -> (u64, u64, u64, u64) {
+        (
+            self.received.load(Ordering::Relaxed),
+            self.rendered.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
+            self.render_us.load(Ordering::Relaxed),
+        )
     }
 
     pub fn set_config(&self, width: u32, height: u32, fps: u16) {
@@ -88,6 +128,7 @@ pub struct ClientState {
     launch_error: Mutex<Option<String>>,
     traffic: ArcSwap<Traffic>,
     traffic_epoch: AtomicU64,
+    metrics: ArcSwap<Metrics>,
 }
 
 impl Default for ClientState {
@@ -104,6 +145,7 @@ impl Default for ClientState {
             launch_error: Mutex::new(None),
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
+            metrics: ArcSwap::from_pointee(Metrics::default()),
         }
     }
 }
@@ -255,6 +297,14 @@ impl ClientState {
 
     pub fn traffic_epoch(&self) -> u64 {
         self.traffic_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn set_metrics(&self, metrics: Metrics) {
+        self.metrics.store(Arc::new(metrics));
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        (**self.metrics.load()).clone()
     }
 
     /// 返回已有 slot；没有则创建。

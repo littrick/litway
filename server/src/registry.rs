@@ -5,13 +5,14 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use arc_swap::ArcSwapOption;
 use tokio::sync::watch;
 
 use crate::compositor::CompositorCmd;
 use crate::traffic::TrafficCounters;
-use litway_protocol::{AppId, WindowId};
+use litway_protocol::{AppId, AppMetrics, Metrics, SessionMetrics, WindowId, WindowMetrics};
 
 /// server 内部 client 标识；每个 TCP 连接一个。
 pub type SessionId = u64;
@@ -19,6 +20,35 @@ pub type SessionId = u64;
 // 兼容旧调用点：共享类型已经下沉到 protocol，但 server 内部与测试仍可从
 // registry 引用。
 pub use litway_protocol::{AppConfig, AppMeta, Frame};
+
+/// 每窗口累计指标。
+#[derive(Debug, Default)]
+pub struct WindowMetricsCounters {
+    pub frames_published: AtomicU64,
+    pub frame_bytes: AtomicU64,
+    pub coalesced: AtomicU64,
+    pub publish_to_write_us: AtomicU64,
+    published_at: Mutex<Option<Instant>>,
+}
+
+impl WindowMetricsCounters {
+    pub fn record_publish(&self, bytes: u64) {
+        self.frames_published.fetch_add(1, Ordering::Relaxed);
+        self.frame_bytes.fetch_add(bytes, Ordering::Relaxed);
+        *self.published_at.lock().expect("window metrics poisoned") = Some(Instant::now());
+    }
+
+    pub fn record_coalesced(&self) {
+        self.coalesced.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_write(&self) {
+        if let Some(at) = *self.published_at.lock().expect("window metrics poisoned") {
+            self.publish_to_write_us
+                .store(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+}
 
 /// 单个 toplevel 窗口的可变状态。
 #[derive(Debug)]
@@ -28,6 +58,7 @@ pub struct WindowState {
     pub title: Mutex<Option<String>>,
     pub config: Mutex<AppConfig>,
     pub latest: ArcSwapOption<Frame>,
+    pub metrics: WindowMetricsCounters,
     serial: AtomicU64,
 }
 
@@ -39,6 +70,7 @@ impl WindowState {
             title: Mutex::new(None),
             config: Mutex::new(config),
             latest: ArcSwapOption::empty(),
+            metrics: WindowMetricsCounters::default(),
             serial: AtomicU64::new(0),
         }
     }
@@ -60,6 +92,8 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub latest: ArcSwapOption<Frame>,
     pub serial: AtomicU64,
+    pub app_to_server: AtomicU64,
+    pub server_to_app: AtomicU64,
     pub windows: Mutex<BTreeMap<WindowId, Arc<WindowState>>>,
 }
 
@@ -78,6 +112,8 @@ impl AppState {
             config: Mutex::new(config),
             latest: ArcSwapOption::empty(),
             serial: AtomicU64::new(0),
+            app_to_server: AtomicU64::new(0),
+            server_to_app: AtomicU64::new(0),
             windows: Mutex::new(BTreeMap::new()),
         }
     }
@@ -118,6 +154,23 @@ impl AppState {
     }
 }
 
+/// 单个 TCP 会话的字节计数。
+#[derive(Debug, Default)]
+pub struct SessionTrafficCounters {
+    pub client_to_server: AtomicU64,
+    pub server_to_client: AtomicU64,
+}
+
+impl SessionTrafficCounters {
+    pub fn add_client_to_server(&self, bytes: u64) {
+        self.client_to_server.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn add_server_to_client(&self, bytes: u64) {
+        self.server_to_client.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 /// 所有 app 的注册表，同时承载 TCP 侧的变更通知。
 pub struct AppRegistry {
     apps: RwLock<BTreeMap<AppId, Arc<AppState>>>,
@@ -125,6 +178,7 @@ pub struct AppRegistry {
     next_window: AtomicU64,
     epoch: watch::Sender<u64>,
     pub traffic: Arc<TrafficCounters>,
+    sessions: Mutex<BTreeMap<SessionId, Arc<SessionTrafficCounters>>>,
 }
 
 impl AppRegistry {
@@ -136,6 +190,7 @@ impl AppRegistry {
             next_window: AtomicU64::new(1),
             epoch,
             traffic: Arc::new(TrafficCounters::default()),
+            sessions: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -154,6 +209,22 @@ impl AppRegistry {
 
     pub fn traffic_latest(&self) -> Option<litway_protocol::Traffic> {
         self.traffic.latest()
+    }
+
+    pub fn session_traffic(&self, session: SessionId) -> Arc<SessionTrafficCounters> {
+        self.sessions
+            .lock()
+            .expect("session traffic poisoned")
+            .entry(session)
+            .or_default()
+            .clone()
+    }
+
+    pub fn remove_session_traffic(&self, session: SessionId) {
+        self.sessions
+            .lock()
+            .expect("session traffic poisoned")
+            .remove(&session);
     }
 
     /// 标记 app 列表/元信息/配置/帧发生变化。
@@ -222,6 +293,88 @@ impl AppRegistry {
             }
         }
         None
+    }
+
+    /// 生成按 session/app/window 聚合的累计指标；速度字段由 writer 填。
+    pub fn metrics_snapshot(&self) -> Metrics {
+        let mut sessions: BTreeMap<u64, SessionMetrics> = BTreeMap::new();
+        for (session, stats) in self
+            .sessions
+            .lock()
+            .expect("session traffic poisoned")
+            .iter()
+        {
+            sessions.entry(*session).or_default().session = *session;
+            let item = sessions.get_mut(session).expect("session metrics inserted");
+            item.client_to_server = stats.client_to_server.load(Ordering::Relaxed);
+            item.server_to_client = stats.server_to_client.load(Ordering::Relaxed);
+        }
+
+        let mut apps = Vec::new();
+        for app in self.list() {
+            let meta = app.meta.lock().expect("app meta poisoned").clone();
+            let app_to_server = app.app_to_server.load(Ordering::Relaxed);
+            let server_to_app = app.server_to_app.load(Ordering::Relaxed);
+            let mut app_metrics = AppMetrics {
+                app: app.id,
+                owner: app.owner,
+                app_id: meta.app_id,
+                title: meta.title,
+                app_to_server,
+                server_to_app,
+                ..AppMetrics::default()
+            };
+            let session_id = app.owner.unwrap_or(0);
+            let session = sessions.entry(session_id).or_default();
+            session.session = session_id;
+            session.apps = session.apps.saturating_add(1);
+            session.app_to_server = session.app_to_server.saturating_add(app_to_server);
+            session.server_to_app = session.server_to_app.saturating_add(server_to_app);
+
+            for window in app.windows() {
+                let config = *window.config.lock().expect("window config poisoned");
+                let latest = window.latest.load_full();
+                let last_serial = latest.as_ref().map(|frame| frame.meta.serial).unwrap_or(0);
+                let frames_published = window.metrics.frames_published.load(Ordering::Relaxed);
+                let frame_bytes = window.metrics.frame_bytes.load(Ordering::Relaxed);
+                let coalesced = window.metrics.coalesced.load(Ordering::Relaxed);
+                app_metrics.frames_published = app_metrics
+                    .frames_published
+                    .saturating_add(frames_published);
+                app_metrics.frame_bytes = app_metrics.frame_bytes.saturating_add(frame_bytes);
+                app_metrics.coalesced = app_metrics.coalesced.saturating_add(coalesced);
+                session.windows = session.windows.saturating_add(1);
+                session.frames_published =
+                    session.frames_published.saturating_add(frames_published);
+                session.frame_bytes = session.frame_bytes.saturating_add(frame_bytes);
+                session.coalesced = session.coalesced.saturating_add(coalesced);
+                app_metrics.windows.push(WindowMetrics {
+                    window: window.id,
+                    app: app.id,
+                    width: latest
+                        .as_ref()
+                        .map(|frame| frame.meta.width)
+                        .unwrap_or(config.width),
+                    height: latest
+                        .as_ref()
+                        .map(|frame| frame.meta.height)
+                        .unwrap_or(config.height),
+                    fps: config.fps,
+                    last_serial,
+                    frames_published,
+                    frame_bytes,
+                    coalesced,
+                    publish_to_write_us: window.metrics.publish_to_write_us.load(Ordering::Relaxed),
+                    ..WindowMetrics::default()
+                });
+            }
+            apps.push(app_metrics);
+        }
+
+        Metrics {
+            sessions: sessions.into_values().collect(),
+            apps,
+        }
     }
 
     pub fn remove_owner(&self, owner: SessionId) {

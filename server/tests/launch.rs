@@ -32,7 +32,7 @@ async fn next_msg(stream: &mut TcpStream) -> ServerMsg {
             .expect("timed out")
             .expect("read");
         let msg = decode_control(&framed.body).expect("control");
-        if !matches!(msg, ServerMsg::Traffic { .. }) {
+        if !matches!(msg, ServerMsg::Traffic { .. } | ServerMsg::Metrics { .. }) {
             return msg;
         }
     }

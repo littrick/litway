@@ -16,6 +16,7 @@ use nix::sys::socket::{
     ControlMessage, ControlMessageOwned, MsgFlags, Shutdown, recvmsg, sendmsg, shutdown,
 };
 
+use crate::registry::AppState;
 use crate::traffic::TrafficCounters;
 use litway_protocol::AppId;
 
@@ -51,6 +52,7 @@ impl Direction {
 pub fn spawn_relay(
     app: UnixStream,
     app_id: AppId,
+    app_state: Arc<AppState>,
     traffic: Arc<TrafficCounters>,
 ) -> io::Result<UnixStream> {
     let (relay_end, wayland_end) = UnixStream::pair()?;
@@ -66,10 +68,11 @@ pub fn spawn_relay(
         relay_end.try_clone()?,
         app_id,
         Direction::C2s,
+        app_state.clone(),
         traffic.clone(),
     )?;
     // S2C：读 relay 端，写 app socket。
-    spawn_direction(relay_end, app, app_id, Direction::S2c, traffic)?;
+    spawn_direction(relay_end, app, app_id, Direction::S2c, app_state, traffic)?;
 
     Ok(wayland_end)
 }
@@ -81,12 +84,13 @@ fn spawn_direction(
     writer: UnixStream,
     app_id: AppId,
     dir: Direction,
+    app_state: Arc<AppState>,
     traffic: Arc<TrafficCounters>,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name(dir.name().into())
         .spawn(move || {
-            match relay_direction(&reader, &writer, dir, &traffic) {
+            match relay_direction(&reader, &writer, dir, &app_state, &traffic) {
                 Ok(()) => tracing::debug!(app = app_id, ?dir, "relay 方向关闭"),
                 Err(error) => {
                     tracing::debug!(app = app_id, ?dir, %error, "relay 方向失败");
@@ -104,6 +108,7 @@ fn relay_direction(
     reader: &UnixStream,
     writer: &UnixStream,
     dir: Direction,
+    app_state: &AppState,
     traffic: &TrafficCounters,
 ) -> io::Result<()> {
     let mut buffer = vec![0u8; CHUNK_SIZE];
@@ -121,8 +126,18 @@ fn relay_direction(
         }
 
         match dir {
-            Direction::C2s => traffic.add_app_to_server(len as u64),
-            Direction::S2c => traffic.add_server_to_app(len as u64),
+            Direction::C2s => {
+                traffic.add_app_to_server(len as u64);
+                app_state
+                    .app_to_server
+                    .fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            Direction::S2c => {
+                traffic.add_server_to_app(len as u64);
+                app_state
+                    .server_to_app
+                    .fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         send_chunk(writer, &buffer[..len], &fds)?;
         // `fds` 在这里 drop：内核在 sendmsg 时已经复制过它们。

@@ -265,6 +265,12 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
         }
     } else {
         // latest-wins：旧 pending 直接被覆盖。
+        if state.pending_frame.is_some()
+            && let Some(id) = state.window
+            && let Some(window) = app.window(id)
+        {
+            window.metrics.record_coalesced();
+        }
         state.pending_frame = Some(pending);
     }
 
@@ -304,6 +310,7 @@ pub(super) fn publish_pending(
         bytes = meta.pixel_len,
         "frame published"
     );
+    window.metrics.record_publish(meta.pixel_len as u64);
     let frame = Arc::new(Frame {
         meta,
         pixels: pending.pixels.into(),

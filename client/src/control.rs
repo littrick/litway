@@ -341,6 +341,21 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
                 Err(error) => CtlRes::Err(format!("failed to forward close: {error}")),
             }
         }
+        CtlReq::Metrics => {
+            let mut metrics = ctx.state.metrics();
+            for app in &mut metrics.apps {
+                for window in &mut app.windows {
+                    if let Some(slot) = ctx.state.window(window.window) {
+                        let (received, rendered, dropped, render_us) = slot.client_metrics();
+                        window.client_received = received;
+                        window.client_rendered = rendered;
+                        window.client_dropped = dropped;
+                        window.client_render_us = render_us;
+                    }
+                }
+            }
+            CtlRes::Metrics(metrics)
+        }
         CtlReq::Traffic => {
             let before = ctx.state.traffic_epoch();
             if ctx.server_tx.send(ClientMsg::GetTraffic).await.is_err() {

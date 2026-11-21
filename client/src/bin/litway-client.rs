@@ -49,6 +49,9 @@ enum Command {
     /// List known applications.
     List,
 
+    /// Show per-session/app/window frame and traffic metrics.
+    Metrics,
+
     /// Show the latest traffic snapshot pushed by the server.
     Traffic,
 
@@ -166,6 +169,57 @@ fn print_res(res: CtlRes) -> anyhow::Result<()> {
                 format_bytes(traffic.client_to_server),
                 format_rate(traffic.client_to_server_bps)
             );
+        }
+        CtlRes::Metrics(metrics) => {
+            for session in &metrics.sessions {
+                println!(
+                    "SESSION {:<4} apps={} windows={} A2S={} S2A={} C2S={} S2C={} frames={} bytes={} coalesced={} fps={:.1}",
+                    session.session,
+                    session.apps,
+                    session.windows,
+                    format_rate(session.app_to_server_bps),
+                    format_rate(session.server_to_app_bps),
+                    format_rate(session.client_to_server_bps),
+                    format_rate(session.server_to_client_bps),
+                    session.frames_published,
+                    format_bytes(session.frame_bytes),
+                    session.coalesced,
+                    session.fps_milli as f64 / 1000.0
+                );
+            }
+            for app in &metrics.apps {
+                println!(
+                    "  APP {:<4} owner={:?} title={:?} A2S={} S2A={} frames={} bytes={} coalesced={} fps={:.1}",
+                    app.app,
+                    app.owner,
+                    app.title,
+                    format_rate(app.app_to_server_bps),
+                    format_rate(app.server_to_app_bps),
+                    app.frames_published,
+                    format_bytes(app.frame_bytes),
+                    app.coalesced,
+                    app.fps_milli as f64 / 1000.0
+                );
+                for window in &app.windows {
+                    println!(
+                        "    WIN {:<4} {}x{}@{} frames={} bytes={} rate={} fps={:.1} coalesced={} pub→tcp={}us recv={} draw={} drop={} recv→draw={}us",
+                        window.window,
+                        window.width,
+                        window.height,
+                        window.fps,
+                        window.frames_published,
+                        format_bytes(window.frame_bytes),
+                        format_rate(window.frame_bytes_bps),
+                        window.fps_milli as f64 / 1000.0,
+                        window.coalesced,
+                        window.publish_to_write_us,
+                        window.client_received,
+                        window.client_rendered,
+                        window.client_dropped,
+                        window.client_render_us
+                    );
+                }
+            }
         }
         CtlRes::Ok => println!("ok"),
         CtlRes::Err(error) => bail!("{error}"),
@@ -517,6 +571,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Traffic => {
             let res = control::request(&control_path, CtlReq::Traffic).await?;
+            print_res(res)?;
+        }
+        Command::Metrics => {
+            let res = control::request(&control_path, CtlReq::Metrics).await?;
             print_res(res)?;
         }
         Command::ConfigureWindow {

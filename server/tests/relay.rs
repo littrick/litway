@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use litway_server::compositor::relay::spawn_relay;
 use litway_server::traffic::TrafficCounters;
+use litway_server::{AppConfig, AppRegistry};
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,7 +24,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 fn make_relay() -> (UnixStream, UnixStream, Arc<TrafficCounters>) {
     let (app_relay, app) = UnixStream::pair().unwrap();
     let traffic = Arc::new(TrafficCounters::default());
-    let wayland = spawn_relay(app_relay, 1, traffic.clone()).unwrap();
+    let registry = Arc::new(AppRegistry::new());
+    let app_state = registry.add(1, AppConfig::default());
+    let wayland = spawn_relay(app_relay, 1, app_state, traffic.clone()).unwrap();
     (app, wayland, traffic)
 }
 

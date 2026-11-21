@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
-/// v9：移除 system IO 指标。
-pub const PROTOCOL_VERSION: u16 = 9;
+/// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
+pub const PROTOCOL_VERSION: u16 = 10;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -210,6 +210,10 @@ pub enum ServerMsg {
     Traffic {
         traffic: Traffic,
     },
+    /// 按 session/app/window 拆分的帧与流量指标。
+    Metrics {
+        metrics: Metrics,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -237,6 +241,80 @@ pub fn format_bytes(bytes: u64) -> String {
 /// 以自适应单位格式化速度（bytes/s）。
 pub fn format_rate(bytes_per_sec: u64) -> String {
     format!("{}/s", format_bytes(bytes_per_sec))
+}
+
+/// 按 session / app / window 拆分的指标快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metrics {
+    pub sessions: Vec<SessionMetrics>,
+    pub apps: Vec<AppMetrics>,
+}
+
+/// 单个 server 会话（TCP 连接）的聚合指标。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetrics {
+    pub session: u64,
+    pub apps: u32,
+    pub windows: u32,
+    pub app_to_server: u64,
+    pub server_to_app: u64,
+    pub client_to_server: u64,
+    pub server_to_client: u64,
+    pub frames_published: u64,
+    pub frame_bytes: u64,
+    pub coalesced: u64,
+    pub app_to_server_bps: u64,
+    pub server_to_app_bps: u64,
+    pub client_to_server_bps: u64,
+    pub server_to_client_bps: u64,
+    pub frame_bytes_bps: u64,
+    /// 采样窗口内的实际发布 fps × 1000。
+    pub fps_milli: u32,
+}
+
+/// 单个 APP 的指标。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppMetrics {
+    pub app: AppId,
+    pub owner: Option<u64>,
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub app_to_server: u64,
+    pub server_to_app: u64,
+    pub frames_published: u64,
+    pub frame_bytes: u64,
+    pub coalesced: u64,
+    pub app_to_server_bps: u64,
+    pub server_to_app_bps: u64,
+    pub frame_bytes_bps: u64,
+    pub fps_milli: u32,
+    pub windows: Vec<WindowMetrics>,
+}
+
+/// 单个窗口的指标。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowMetrics {
+    pub window: WindowId,
+    pub app: AppId,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u16,
+    pub last_serial: u64,
+    pub frames_published: u64,
+    pub frame_bytes: u64,
+    pub coalesced: u64,
+    pub frame_bytes_bps: u64,
+    pub fps_milli: u32,
+    /// 最近一帧从 publish 到写出 TCP 的耗时。
+    pub publish_to_write_us: u64,
+    /// client 已接收的帧数。
+    pub client_received: u64,
+    /// client 已创建 RenderImage 的帧数。
+    pub client_rendered: u64,
+    /// client 检测到的 serial 跳号数量。
+    pub client_dropped: u64,
+    /// client 最近一帧 receive → RenderImage 的耗时。
+    pub client_render_us: u64,
 }
 
 /// 流量统计，单位字节。
@@ -359,6 +437,8 @@ pub enum CtlReq {
     },
     /// 返回 client 最近一次从 server 收到的流量快照。
     Traffic,
+    /// 返回 client 最近一次收到的 per-session/app/window 指标。
+    Metrics,
     Shutdown,
 }
 
@@ -367,6 +447,7 @@ pub enum CtlReq {
 pub enum CtlRes {
     Apps(Vec<AppSummary>),
     Traffic(Traffic),
+    Metrics(Metrics),
     Ok,
     Err(String),
 }

@@ -2,6 +2,7 @@
 
 pub mod compositor;
 pub mod launch;
+pub mod metrics;
 pub mod net;
 pub mod reaper;
 pub mod registry;

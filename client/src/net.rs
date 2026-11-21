@@ -161,6 +161,9 @@ where
                     ServerMsg::Traffic { traffic } => {
                         state.set_traffic(traffic);
                     }
+                    ServerMsg::Metrics { metrics } => {
+                        state.set_metrics(metrics);
+                    }
                     ServerMsg::Error { code, message } => {
                         bail!("server error: {code:?} {message}");
                     }
@@ -194,6 +197,7 @@ where
                             frame.meta.height,
                         )
                     });
+                    window.record_received(frame.meta.serial);
                     window.latest.store(Some(frame));
                 }
             }

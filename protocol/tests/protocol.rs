@@ -1,6 +1,6 @@
 use litway_protocol::codec::{
     self, CodecError, KIND_FRAME, MAX_FRAME_BYTES, decode_control, read_framed, split_frame,
-    write_control, write_frame, write_framed,
+    validate_frame_meta, write_control, write_frame, write_framed,
 };
 use litway_protocol::*;
 use tokio::io::{AsyncWriteExt, duplex};
@@ -214,6 +214,23 @@ fn frame_pixel_len_mismatch_is_rejected() {
             ..
         }
     ));
+}
+
+#[test]
+fn eight_k_frame_meta_is_accepted() {
+    let meta = frame_meta(7680, 4320);
+    assert_eq!(
+        validate_frame_meta(&meta).unwrap(),
+        7680u64 * 4320 * 4,
+        "8K RGBA should fit under the wire limit"
+    );
+}
+
+#[test]
+fn gigantic_frame_meta_is_rejected_before_writing() {
+    let meta = frame_meta(16384, 16384);
+    let error = validate_frame_meta(&meta).unwrap_err();
+    assert!(matches!(error, CodecError::FrameTooLarge { .. }));
 }
 
 #[test]

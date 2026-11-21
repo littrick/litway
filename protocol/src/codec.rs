@@ -19,8 +19,13 @@ use super::FrameMeta;
 pub const KIND_CONTROL: u8 = 0;
 pub const KIND_FRAME: u8 = 1;
 
-/// Upper bound for a single framed message (4K RGBA is ~33 MiB).
-pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound for a single framed message.
+///
+/// 与 server 的 256 MiB shm pool 上限对齐；8K RGBA（约 127 MiB）可传输，
+/// 更大的帧在 `validate_frame_meta` 阶段返回错误，而不是写到一半断开连接。
+pub const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
+/// 给 postcard 元数据和 framing 预留的空间。
+const FRAME_HEADER_SLACK: usize = 4096;
 /// Maximum accepted frame width/height.
 pub const MAX_DIMENSION: u32 = 16384;
 
@@ -44,6 +49,8 @@ pub enum CodecError {
         expected: u64,
         actual: usize,
     },
+    #[error("frame too large: pixel_len={pixel_len}, max_frame={max}")]
+    FrameTooLarge { pixel_len: u64, max: usize },
     #[error("message length does not fit u32: {0}")]
     LengthOverflow(usize),
 }
@@ -154,6 +161,13 @@ pub fn validate_frame_meta(meta: &FrameMeta) -> Result<u64, CodecError> {
             declared: meta.pixel_len,
             expected,
             actual: meta.pixel_len as usize,
+        });
+    }
+
+    if expected > (MAX_FRAME_BYTES - FRAME_HEADER_SLACK) as u64 {
+        return Err(CodecError::FrameTooLarge {
+            pixel_len: expected,
+            max: MAX_FRAME_BYTES,
         });
     }
 

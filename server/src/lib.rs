@@ -1,6 +1,7 @@
 //! Server-side state and Wayland compositor skeleton.
 
 pub mod compositor;
+pub mod launch;
 pub mod net;
 pub mod registry;
 pub mod sandbox;

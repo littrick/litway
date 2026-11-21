@@ -5,10 +5,27 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 
+use litway_server::launch::LaunchContext;
+use litway_server::sandbox::SandboxKind;
 use litway_server::{AppConfig, AppRegistry, WaylandHandle, start};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SandboxArg {
+    None,
+    Unshare,
+}
+
+impl From<SandboxArg> for SandboxKind {
+    fn from(value: SandboxArg) -> Self {
+        match value {
+            SandboxArg::None => Self::None,
+            SandboxArg::Unshare => Self::Unshare,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,6 +57,10 @@ struct Cli {
     /// Wayland socket name under $XDG_RUNTIME_DIR.
     #[arg(long, default_value = "litway-0")]
     socket_name: String,
+
+    /// 沙盒实现；none 仅用于无 user namespace 的开发/测试环境。
+    #[arg(long, value_enum, default_value = "none")]
+    sandbox: SandboxArg,
 
     #[command(subcommand)]
     command: Command,
@@ -137,12 +158,21 @@ async fn main() -> Result<()> {
     let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli)?;
     let cmd_tx = handle.command_sender();
 
+    let launch = Arc::new(LaunchContext {
+        runtime_dir: runtime_dir.clone(),
+        wayland_display: cli.socket_name.clone(),
+        sandbox: cli.sandbox.into(),
+        ro_binds: Vec::new(),
+        allow_net: false,
+        allow_dri: false,
+    });
+
     let tcp = TcpListener::bind(&cli.listen)
         .await
         .with_context(|| format!("failed to bind {}", cli.listen))?;
     tracing::info!(listen = %cli.listen, "tcp listening");
 
-    let server = litway_server::net::serve(tcp, registry, cli.token.clone(), cmd_tx);
+    let server = litway_server::net::serve(tcp, registry, cli.token.clone(), cmd_tx, Some(launch));
     tokio::pin!(server);
 
     match &cli.command {

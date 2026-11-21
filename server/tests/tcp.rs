@@ -99,7 +99,7 @@ async fn tcp_handshake_snapshot_and_control() {
     let registry = Arc::new(AppRegistry::new());
     seed_registry(&registry);
     let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
-    tokio::spawn(serve(listener, registry.clone(), None, cmd_tx));
+    tokio::spawn(serve(listener, registry.clone(), None, cmd_tx, None));
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
     write_control(
@@ -201,7 +201,13 @@ async fn tcp_rejects_bad_version_and_token() {
     let addr = listener.local_addr().unwrap();
     let registry = Arc::new(AppRegistry::new());
     let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
-    tokio::spawn(serve(listener, registry, Some("secret".into()), cmd_tx));
+    tokio::spawn(serve(
+        listener,
+        registry,
+        Some("secret".into()),
+        cmd_tx,
+        None,
+    ));
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
     write_control(

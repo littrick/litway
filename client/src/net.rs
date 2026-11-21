@@ -110,6 +110,9 @@ where
                             };
                         }
                     }
+                    ServerMsg::LaunchAccepted { session } => {
+                        tracing::info!(session, "server accepted Launch");
+                    }
                     ServerMsg::Traffic { traffic } => {
                         state.set_traffic(traffic);
                     }

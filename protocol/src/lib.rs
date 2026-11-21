@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible wire change.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -58,6 +58,10 @@ pub enum ClientMsg {
         version: u16,
         token: Option<String>,
     },
+    /// 在 server 的 client 沙盒里启动一个 APP。
+    Launch {
+        command: Vec<String>,
+    },
     /// Suggest a size/fps for an app. The app may ignore it.
     Configure {
         app: AppId,
@@ -77,6 +81,10 @@ pub enum ClientMsg {
 pub enum ServerMsg {
     Welcome {
         version: u16,
+    },
+    /// Launch 已被 server 接受并 spawn；session 当前为 0（会话隔离后续接入）。
+    LaunchAccepted {
+        session: u64,
     },
     AppOpened {
         app: AppId,

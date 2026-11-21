@@ -118,7 +118,7 @@ async fn bench_case(width: u32, height: u32, fps: u16, seconds: f64) -> anyhow::
     let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let server = tokio::spawn(serve(listener, registry.clone(), None, cmd_tx));
+    let server = tokio::spawn(serve(listener, registry.clone(), None, cmd_tx, None));
 
     let mut stream = TcpStream::connect(addr).await?;
     stream.set_nodelay(true)?;

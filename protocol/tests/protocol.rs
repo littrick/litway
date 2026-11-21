@@ -17,6 +17,9 @@ fn client_msgs() -> Vec<ClientMsg> {
             height: 720,
             fps: 30,
         },
+        ClientMsg::Launch {
+            command: vec!["/bin/demo".into(), "--mode".into(), "blocks".into()],
+        },
         ClientMsg::ListApps,
         ClientMsg::GetTraffic,
         ClientMsg::Ping { nonce: 42 },
@@ -28,6 +31,7 @@ fn server_msgs() -> Vec<ServerMsg> {
         ServerMsg::Welcome {
             version: PROTOCOL_VERSION,
         },
+        ServerMsg::LaunchAccepted { session: 1 },
         ServerMsg::AppOpened { app: 1 },
         ServerMsg::AppMeta {
             app: 1,

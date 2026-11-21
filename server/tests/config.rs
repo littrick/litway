@@ -164,7 +164,7 @@ async fn configure_reaches_output_and_toplevel() {
 
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
-    let net = tokio::spawn(serve(tcp, registry.clone(), None, cmd_tx));
+    let net = tokio::spawn(serve(tcp, registry.clone(), None, cmd_tx, None));
 
     let wayland_stream = UnixStream::connect(&socket_path).unwrap();
     let conn = Connection::from_socket(wayland_stream).unwrap();

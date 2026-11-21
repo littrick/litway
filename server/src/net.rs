@@ -17,13 +17,14 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::compositor::CompositorCmd;
+use crate::launch::SharedLaunchContext;
 use crate::registry::{AppConfig, AppMeta, AppRegistry, AppState, Frame};
 use crate::traffic::TrafficCounters;
 use litway_protocol::codec::{
     CodecError, KIND_CONTROL, MAX_FRAME_BYTES, decode_control, read_framed, write_control,
     write_frame,
 };
-use litway_protocol::{AppId, AppSummary, ClientMsg, PROTOCOL_VERSION, ServerMsg};
+use litway_protocol::{AppId, AppSummary, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg};
 
 /// 启动 TCP accept 循环。
 pub async fn serve(
@@ -31,14 +32,16 @@ pub async fn serve(
     registry: Arc<AppRegistry>,
     token: Option<String>,
     cmd_tx: Sender<CompositorCmd>,
+    launch: Option<SharedLaunchContext>,
 ) -> io::Result<()> {
     loop {
         let (stream, addr) = listener.accept().await?;
         let registry = registry.clone();
         let token = token.clone();
         let cmd_tx = cmd_tx.clone();
+        let launch = launch.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, registry, token, cmd_tx).await {
+            if let Err(error) = handle_connection(stream, registry, token, cmd_tx, launch).await {
                 tracing::info!(%addr, %error, "tcp 连接结束");
             }
         });
@@ -50,6 +53,7 @@ async fn handle_connection(
     registry: Arc<AppRegistry>,
     token: Option<String>,
     cmd_tx: Sender<CompositorCmd>,
+    launch: Option<SharedLaunchContext>,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
 
@@ -146,6 +150,7 @@ async fn handle_connection(
         registry,
         control_tx,
         cmd_tx,
+        launch,
     )
     .await;
     writer.abort();
@@ -164,10 +169,13 @@ async fn reader_loop<R>(
     registry: Arc<AppRegistry>,
     control_tx: mpsc::Sender<ServerMsg>,
     cmd_tx: Sender<CompositorCmd>,
+    launch: Option<SharedLaunchContext>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
 {
+    let mut children: Vec<tokio::process::Child> = Vec::new();
+
     loop {
         let framed = match read_framed(&mut reader, MAX_FRAME_BYTES).await {
             Ok(framed) => framed,
@@ -207,6 +215,35 @@ where
                     })
                     .await;
                 break;
+            }
+            ClientMsg::Launch { command } => {
+                let Some(launch) = &launch else {
+                    let _ = control_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::BadMessage,
+                            message: "launch is not enabled on this server".into(),
+                        })
+                        .await;
+                    continue;
+                };
+                match launch.launch(command).await {
+                    Ok(child) => {
+                        tracing::info!(pid = child.id(), "sandbox app spawned");
+                        children.push(child);
+                        let _ = control_tx
+                            .send(ServerMsg::LaunchAccepted { session: 0 })
+                            .await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to launch sandbox app");
+                        let _ = control_tx
+                            .send(ServerMsg::Error {
+                                code: ErrorCode::Internal,
+                                message: format!("launch failed: {error}"),
+                            })
+                            .await;
+                    }
+                }
             }
             ClientMsg::Configure {
                 app,
@@ -267,6 +304,9 @@ where
         }
     }
 
+    for child in &mut children {
+        let _ = child.start_kill();
+    }
     Ok(())
 }
 

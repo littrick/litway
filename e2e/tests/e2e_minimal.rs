@@ -190,7 +190,7 @@ async fn app_frame_reaches_client_and_png() {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
     let cmd_tx = handle.command_sender();
-    let net = tokio::spawn(serve(tcp, registry.clone(), None, cmd_tx));
+    let net = tokio::spawn(serve(tcp, registry.clone(), None, cmd_tx, None));
 
     let stream = connect(&addr.to_string(), None).await.unwrap();
     let client_state = Arc::new(ClientState::new());

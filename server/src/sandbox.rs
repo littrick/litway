@@ -195,7 +195,12 @@ pub async fn spawn(spec: &SandboxSpec, tty: Option<TerminalSize>) -> io::Result<
     }
 
     tracing::info!(?spec.env, kind = ?spec.kind, pty = pty_master.is_some(), "spawn sandbox command");
+    // spawn 与 track 必须原子，避免 reaper 把刚退出/刚 spawn 的直接子进程
+    // 当成孤儿回收，导致 tokio 的 wait 拿不到退出码。
+    let guard = crate::reaper::spawn_guard();
     let child = command.spawn()?;
+    crate::reaper::track(child.id());
+    drop(guard);
     Ok(Spawned { child, pty_master })
 }
 

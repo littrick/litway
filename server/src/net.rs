@@ -402,6 +402,9 @@ where
                             Err(error) => {
                                 tracing::warn!(client = client_id, %error, "failed to set up pty");
                                 let _ = child.start_kill();
+                                if let Some(pid) = child.id() {
+                                    crate::reaper::untrack(pid as i32);
+                                }
                                 let _ = control_tx
                                     .send(ServerMsg::Error {
                                         code: ErrorCode::Internal,
@@ -426,6 +429,7 @@ where
                         let exited_tx = stdio_tx.clone();
                         tokio::spawn(async move {
                             let status = child.wait().await;
+                            crate::reaper::untrack(pid);
                             // 先尽量排空 stdout/stderr，避免 LaunchExited 抢在
                             // 最后一段输出之前到达 client；孙进程长期占用管道时
                             // 最多等 1 秒，不阻塞会话退出。

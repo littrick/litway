@@ -3,6 +3,7 @@
 pub mod compositor;
 pub mod launch;
 pub mod net;
+pub mod reaper;
 pub mod registry;
 pub mod sandbox;
 pub mod session;

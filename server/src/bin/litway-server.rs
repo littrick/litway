@@ -166,6 +166,10 @@ fn default_shell() -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging();
+    // 容器里 server 常是 PID 1；orphan 孙进程会 reparent 到这里，
+    // 必须有人回收，否则留下 <defunct>。
+    litway_server::reaper::enable_subreaper();
+    litway_server::reaper::start();
     let cli = Cli::parse();
 
     tracing::info!(

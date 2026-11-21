@@ -443,6 +443,12 @@ impl WindowView {
         if self.user_resizing {
             return false;
         }
+        // 最大化/全屏时窗口尺寸由本地合成器控制；此时再调用
+        // window.resize 会让 GPUI 把 set_window_geometry 设成旧尺寸，
+        // Weston 等合成器会以 invalid_surface_state 断开连接。
+        if window.is_maximized() || window.is_fullscreen() {
+            return false;
+        }
         let (width, height) = self.size;
         if width > 0 && height > 0 && self.applied_size != self.size {
             // server 可能下发 1x1 等极小尺寸；GPUI/Blade 在极小 surface 上
@@ -466,6 +472,15 @@ impl WindowView {
             .round()
             .max(0.0) as u32;
         if width == 0 || height == 0 {
+            return;
+        }
+        // 最大化/全屏造成的 bounds 变化由本地合成器处理，不当成用户拖动，
+        // 也不要向 server 回写尺寸。
+        if window.is_maximized() || window.is_fullscreen() {
+            self.last_bounds = (width, height);
+            self.last_user_activity = now;
+            self.user_resizing = false;
+            self.last_requested = None;
             return;
         }
         if (width, height) != self.last_bounds {
@@ -929,6 +944,11 @@ fn set_maximized(window: &mut Window, maximized: bool) {
 
 /// 最大化/还原切换。Windows 的 `zoom_window` 只会最大化，不会还原。
 fn toggle_maximize(window: &mut Window) {
+    tracing::debug!(
+        maximized = window.is_maximized(),
+        fullscreen = window.is_fullscreen(),
+        "toggle maximize"
+    );
     if window.is_fullscreen() {
         window.toggle_fullscreen();
     } else if window.is_maximized() {

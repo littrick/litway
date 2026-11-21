@@ -45,6 +45,10 @@ pub(super) struct CompositorState {
     pub window_surfaces: Mutex<HashMap<litway_protocol::WindowId, (AppId, wl_surface::WlSurface)>>,
     /// window → xdg_toplevel，用于发送 close。
     pub window_toplevels: Mutex<HashMap<litway_protocol::WindowId, xdg_toplevel::XdgToplevel>>,
+    /// window → xdg_surface，用于给指定窗口发 configure。
+    pub window_xdg_surfaces: Mutex<HashMap<litway_protocol::WindowId, xdg_surface::XdgSurface>>,
+    /// 当前处于最大化状态的窗口。
+    pub window_maximized: Mutex<HashMap<litway_protocol::WindowId, bool>>,
     /// 全局 pointer focus；切换窗口/APP 前必须先给旧 surface 发 leave。
     pub pointer_focus: Mutex<Option<(AppId, litway_protocol::WindowId)>>,
     /// 全局 keyboard focus，处理方式同 pointer。
@@ -55,6 +59,58 @@ impl CompositorState {
     /// 生成一个非零的 configure serial。
     pub(super) fn next_configure_serial(&self) -> u32 {
         self.configure_serial.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 给指定窗口发送 xdg_toplevel/xdg_surface configure。
+    pub(super) fn configure_toplevel(
+        &self,
+        window: litway_protocol::WindowId,
+        width: i32,
+        height: i32,
+        maximized: bool,
+    ) {
+        // xdg_toplevel.configure 的 states 是 native-endian u32 数组。
+        let states = if maximized {
+            (xdg_toplevel::State::Maximized as u32)
+                .to_ne_bytes()
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        let toplevel = self
+            .window_toplevels
+            .lock()
+            .expect("window toplevels poisoned")
+            .get(&window)
+            .cloned();
+        if let Some(toplevel) = toplevel {
+            toplevel.configure(width, height, states);
+        }
+        let surface = self
+            .window_xdg_surfaces
+            .lock()
+            .expect("window surfaces poisoned")
+            .get(&window)
+            .cloned();
+        if let Some(surface) = surface {
+            surface.configure(self.next_configure_serial());
+        }
+    }
+
+    pub(super) fn set_window_maximized(&self, window: litway_protocol::WindowId, maximized: bool) {
+        self.window_maximized
+            .lock()
+            .expect("window maximized poisoned")
+            .insert(window, maximized);
+    }
+
+    pub(super) fn window_is_maximized(&self, window: litway_protocol::WindowId) -> bool {
+        *self
+            .window_maximized
+            .lock()
+            .expect("window maximized poisoned")
+            .get(&window)
+            .unwrap_or(&false)
     }
 
     pub(super) fn apply_cmd(&self, cmd: CompositorCmd) {
@@ -191,20 +247,8 @@ impl CompositorState {
         };
         *window_state.config.lock().expect("window config poisoned") =
             AppConfig { width, height, fps };
-        let handles = self
-            .apps
-            .lock()
-            .expect("app handles poisoned")
-            .get(&app.id)
-            .cloned();
-        if let Some(handles) = handles {
-            if let Some(toplevel) = &handles.toplevel {
-                toplevel.configure(width as i32, height as i32, Vec::new());
-            }
-            if let Some(surface) = &handles.xdg_surface {
-                surface.configure(self.next_configure_serial());
-            }
-        }
+        let maximized = self.window_is_maximized(window);
+        self.configure_toplevel(window, width as i32, height as i32, maximized);
         tracing::info!(window, app = app.id, width, height, fps, "应用窗口配置");
     }
 
@@ -442,6 +486,8 @@ mod tests {
             apps: Mutex::new(HashMap::from([(1, AppHandles::default())])),
             window_surfaces: Mutex::new(HashMap::new()),
             window_toplevels: Mutex::new(HashMap::new()),
+            window_xdg_surfaces: Mutex::new(HashMap::new()),
+            window_maximized: Mutex::new(HashMap::new()),
             pointer_focus: Mutex::new(None),
             keyboard_focus: Mutex::new(None),
         };

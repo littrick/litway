@@ -343,6 +343,8 @@ fn init(
             apps: Mutex::new(HashMap::new()),
             window_surfaces: Mutex::new(HashMap::new()),
             window_toplevels: Mutex::new(HashMap::new()),
+            window_xdg_surfaces: Mutex::new(HashMap::new()),
+            window_maximized: Mutex::new(HashMap::new()),
             pointer_focus: Mutex::new(None),
             keyboard_focus: Mutex::new(None),
         },

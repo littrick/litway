@@ -174,6 +174,12 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     .lock()
                     .expect("window toplevels poisoned")
                     .insert(window, toplevel.clone());
+                state
+                    .window_xdg_surfaces
+                    .lock()
+                    .expect("window surfaces poisoned")
+                    .insert(window, resource.clone());
+                state.set_window_maximized(window, false);
 
                 toplevel.configure(config.width as i32, config.height as i32, Vec::new());
                 resource.configure(state.next_configure_serial());
@@ -261,7 +267,17 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
                 }
             }
             xdg_toplevel::Request::SetMaximized => {
+                state.set_window_maximized(data.window, true);
                 if let Some(window) = app.window(data.window) {
+                    let config = *window.config.lock().expect("window config poisoned");
+                    // 先让 APP 知道它已经最大化，否则自己的最大化按钮会
+                    // 一直重复 set_maximized，无法切换回还原。
+                    state.configure_toplevel(
+                        data.window,
+                        config.width as i32,
+                        config.height as i32,
+                        true,
+                    );
                     window.push_request(WindowRequest::Maximize(true));
                     if let Some(registry) = &data.registry {
                         registry.bump();
@@ -269,7 +285,15 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
                 }
             }
             xdg_toplevel::Request::UnsetMaximized => {
+                state.set_window_maximized(data.window, false);
                 if let Some(window) = app.window(data.window) {
+                    let config = *window.config.lock().expect("window config poisoned");
+                    state.configure_toplevel(
+                        data.window,
+                        config.width as i32,
+                        config.height as i32,
+                        false,
+                    );
                     window.push_request(WindowRequest::Maximize(false));
                     if let Some(registry) = &data.registry {
                         registry.bump();
@@ -286,6 +310,16 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
                     .window_surfaces
                     .lock()
                     .expect("window surfaces poisoned")
+                    .remove(&data.window);
+                state
+                    .window_xdg_surfaces
+                    .lock()
+                    .expect("window surfaces poisoned")
+                    .remove(&data.window);
+                state
+                    .window_maximized
+                    .lock()
+                    .expect("window maximized poisoned")
                     .remove(&data.window);
                 // surface 即将失效，清掉 focus，避免后续 leave 打到已销毁对象。
                 if state

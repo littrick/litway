@@ -14,7 +14,8 @@ use litway_protocol::{
 #[command(
     name = "litway-client",
     version,
-    about = "Frame client + local screenshot control"
+    about = "Frame client + local screenshot control",
+    subcommand_precedence_over_arg = true
 )]
 struct Cli {
     /// Local control socket. Omit to disable; pass without a value (or empty)

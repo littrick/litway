@@ -117,6 +117,7 @@ impl SessionManager {
         client_id: SessionId,
         command: Vec<String>,
         tty: Option<TerminalSize>,
+        term: Option<String>,
     ) -> io::Result<Spawned> {
         self.ensure(client_id)?;
         let launch = {
@@ -126,7 +127,7 @@ impl SessionManager {
                 .map(|session| session.launch.clone())
                 .ok_or_else(|| io::Error::other("session missing"))?
         };
-        launch.launch(command, tty).await
+        launch.launch(command, tty, term).await
     }
 
     pub fn remove(&self, client_id: SessionId) {

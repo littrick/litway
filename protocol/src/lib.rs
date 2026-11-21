@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 /// Bump on any incompatible wire change.
 ///
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
-/// v6：新增 CloseWindow。
-pub const PROTOCOL_VERSION: u16 = 6;
+/// v6：新增 CloseWindow；v7：Launch 转发 TERM。
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -84,6 +84,8 @@ pub enum ClientMsg {
     Launch {
         command: Vec<String>,
         tty: Option<TerminalSize>,
+        /// client 的 TERM；PTY 下用于远程 readline/全屏程序。
+        term: Option<String>,
     },
     /// 本地终端窗口变化；server 更新 PTY winsize 并触发 SIGWINCH。
     TerminalResize {

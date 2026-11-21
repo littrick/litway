@@ -24,6 +24,7 @@ fn client_msgs() -> Vec<ClientMsg> {
                 rows: 40,
                 cols: 120,
             }),
+            term: Some("xterm-256color".into()),
         },
         ClientMsg::TerminalResize {
             rows: 50,

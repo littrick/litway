@@ -342,7 +342,7 @@ where
                     .await;
                 break;
             }
-            ClientMsg::Launch { command, tty } => {
+            ClientMsg::Launch { command, tty, term } => {
                 if launched {
                     let _ = control_tx
                         .send(ServerMsg::Error {
@@ -361,7 +361,7 @@ where
                         .await;
                     continue;
                 };
-                match sessions.launch(client_id, command, tty).await {
+                match sessions.launch(client_id, command, tty, term).await {
                     Ok(spawned) => {
                         let mut child = spawned.child;
                         let pty_ready = match spawned.pty_master {

@@ -75,13 +75,22 @@ impl LaunchContext {
         &self,
         command: Vec<String>,
         tty: Option<TerminalSize>,
+        term: Option<String>,
     ) -> io::Result<Spawned> {
         let command = if command.is_empty() {
             self.default_command.clone()
         } else {
             command
         };
-        let spec = self.spec(command)?;
+        let mut spec = self.spec(command)?;
+        if tty.is_some() {
+            // readline/全屏程序依赖 TERM；client 没传时用通用兜底。
+            spec.env.push((
+                "TERM".into(),
+                term.filter(|term| !term.is_empty())
+                    .unwrap_or_else(|| "xterm-256color".into()),
+            ));
+        }
         spawn(&spec, tty).await
     }
 }

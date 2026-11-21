@@ -143,6 +143,9 @@ pub async fn spawn(spec: &SandboxSpec, tty: Option<TerminalSize>) -> io::Result<
                 .env("HOME", "/tmp")
                 .env("TMPDIR", "/tmp")
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+            for (key, value) in &spec.env {
+                command.env(key, value);
+            }
             command
         }
         SandboxKind::Unshare => {

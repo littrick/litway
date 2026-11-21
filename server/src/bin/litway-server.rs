@@ -63,9 +63,10 @@ struct Cli {
     #[arg(long, value_enum, default_value = "none")]
     sandbox: SandboxArg,
 
-    /// client 没有携带命令时启动的默认 shell。
-    #[arg(long, default_value = "/bin/sh")]
-    default_command: String,
+    /// client 没有携带命令时启动的默认 shell；缺省为 $SHELL，
+    /// 再回退到 /bin/bash、/bin/sh。
+    #[arg(long)]
+    default_command: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -146,6 +147,22 @@ fn init_logging() {
     let _ = fmt().with_env_filter(filter).try_init();
 }
 
+/// 默认 shell：优先用户 SHELL，其次 bash，最后 POSIX sh。
+fn default_shell() -> String {
+    if let Ok(shell) = std::env::var("SHELL")
+        && !shell.is_empty()
+        && Path::new(&shell).exists()
+    {
+        return shell;
+    }
+    for candidate in ["/bin/bash", "/bin/sh"] {
+        if Path::new(candidate).exists() {
+            return candidate.to_string();
+        }
+    }
+    "/bin/sh".to_string()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging();
@@ -188,7 +205,7 @@ async fn main() -> Result<()> {
         false,
         false,
         gpu_env,
-        vec![cli.default_command.clone()],
+        vec![cli.default_command.clone().unwrap_or_else(default_shell)],
     ));
 
     let tcp = TcpListener::bind(&cli.listen)

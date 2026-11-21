@@ -189,6 +189,10 @@ async fn run_network(
     // 交互式终端才启用 PTY；管道/重定向/--no-launch 保持原样。
     let terminal = if launch { RawTerminal::enable() } else { None };
     let tty = terminal.as_ref().map(RawTerminal::size);
+    let term = tty
+        .as_ref()
+        .and_then(|_| std::env::var("TERM").ok())
+        .filter(|term| !term.is_empty());
 
     let (reader_half, writer_half) = stream.into_split();
     let (server_tx, server_rx) = tokio::sync::mpsc::channel(16);
@@ -218,7 +222,7 @@ async fn run_network(
             spawn_resize_relay(resize_tx);
         }
         launch_tx
-            .send(ClientMsg::Launch { command, tty })
+            .send(ClientMsg::Launch { command, tty, term })
             .await
             .map_err(|_| anyhow::anyhow!("failed to send Launch to server"))?;
     } else {

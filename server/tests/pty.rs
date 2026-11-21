@@ -93,9 +93,10 @@ async fn ctrl_c_is_delivered_to_app_process_group() {
             command: vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "trap 'printf caught; exit 42' INT; trap 'printf resized' WINCH; printf ready; while :; do sleep 1; done".into(),
+                "trap 'printf caught; exit 42' INT; trap 'printf resized' WINCH; printf 'term:%s;' \"$TERM\"; printf ready; while :; do sleep 1; done".into(),
             ],
             tty: Some(TerminalSize { rows: 24, cols: 80 }),
+            term: Some("xterm-256color".into()),
         },
     )
     .await
@@ -118,6 +119,12 @@ async fn ctrl_c_is_delivered_to_app_process_group() {
             Incoming::Msg(_) => {}
         }
     }
+
+    assert!(
+        String::from_utf8_lossy(&stdout).contains("term:xterm-256color"),
+        "TERM was not forwarded: {:?}",
+        String::from_utf8_lossy(&stdout)
+    );
 
     // 窗口变化应更新 winsize 并触发 SIGWINCH。
     write_control(

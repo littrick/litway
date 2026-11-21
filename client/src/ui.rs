@@ -39,6 +39,7 @@ pub fn run(state: Arc<ClientState>) -> anyhow::Result<()> {
                                 window.set_window_title(&view.title());
                             });
                             windows.insert(id, handle);
+                            tracing::info!(app = id, "opened GPUI window");
                         }
                         Err(error) => {
                             tracing::warn!(app = id, %error, "打开 GPUI 窗口失败");

@@ -1,0 +1,233 @@
+//! GPUI 客户端窗口。
+//!
+//! 每个 app 一个窗口；窗口内容来自 `ClientState` 中该 app 的最新帧，
+//! 不做合成，也不依赖 Wayland。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    App, Application, Context, ImageSource, IntoElement, Render, RenderImage, SharedString, Window,
+    WindowHandle, WindowOptions, div, img, prelude::*, rgb,
+};
+use litway_protocol::{AppId, Frame, PixelFormat};
+
+use crate::store::{AppSlot, ClientState};
+
+/// 启动 GPUI 主循环。调用方应在主线程调用，tokio 网络任务在后台运行。
+pub fn run(state: Arc<ClientState>) -> anyhow::Result<()> {
+    Application::new().run(move |cx: &mut App| {
+        let state = state.clone();
+        cx.spawn(async move |cx| {
+            let mut windows: HashMap<AppId, WindowHandle<AppView>> = HashMap::new();
+            loop {
+                let apps = state.list();
+
+                for (id, slot) in &apps {
+                    if windows.contains_key(id) {
+                        continue;
+                    }
+                    let id = *id;
+                    let slot = slot.clone();
+                    let view_state = state.clone();
+                    match cx.open_window(WindowOptions::default(), move |_, cx| {
+                        cx.new(|_| AppView::new(view_state, id, slot))
+                    }) {
+                        Ok(handle) => {
+                            let _ = handle.update(cx, |view, window, _| {
+                                window.set_window_title(&view.title());
+                            });
+                            windows.insert(id, handle);
+                        }
+                        Err(error) => {
+                            tracing::warn!(app = id, %error, "打开 GPUI 窗口失败");
+                        }
+                    }
+                }
+
+                for handle in windows.values() {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        view.refresh();
+                        cx.notify();
+                    });
+                }
+
+                let removed: Vec<AppId> = windows
+                    .keys()
+                    .copied()
+                    .filter(|id| !apps.iter().any(|(app, _)| app == id))
+                    .collect();
+                for id in removed {
+                    if let Some(handle) = windows.remove(&id) {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                }
+
+                gpui::Timer::after(Duration::from_millis(100)).await;
+            }
+        })
+        .detach();
+
+        cx.activate(true);
+    });
+    Ok(())
+}
+
+struct AppView {
+    state: Arc<ClientState>,
+    app: AppId,
+    image: Option<Arc<RenderImage>>,
+    serial: u64,
+    title: SharedString,
+}
+
+impl AppView {
+    fn new(state: Arc<ClientState>, app: AppId, slot: Arc<AppSlot>) -> Self {
+        let title = slot_title(app, &slot);
+        let mut view = Self {
+            state,
+            app,
+            image: None,
+            serial: 0,
+            title,
+        };
+        view.refresh();
+        view
+    }
+
+    fn refresh(&mut self) {
+        let Some(slot) = self.state.get(self.app) else {
+            return;
+        };
+        self.title = slot_title(self.app, &slot);
+        let Some(frame) = slot.latest.load_full() else {
+            return;
+        };
+        if frame.meta.serial == self.serial {
+            return;
+        }
+        self.serial = frame.meta.serial;
+        self.image = frame_image(&frame);
+    }
+
+    fn title(&self) -> String {
+        self.title.to_string()
+    }
+
+    fn meta_text(&self) -> String {
+        let Some(slot) = self.state.get(self.app) else {
+            return String::new();
+        };
+        let config = *slot.config.lock().expect("app config poisoned");
+        let traffic = self.state.traffic();
+        format!(
+            "{}x{} @ {}fps  |  APP→S {}  S→APP {}  CLIENT→S {}  S→CLIENT {}",
+            config.width,
+            config.height,
+            config.fps,
+            traffic.app_to_server,
+            traffic.server_to_app,
+            traffic.client_to_server,
+            traffic.server_to_client
+        )
+    }
+}
+
+impl Render for AppView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let image = self.image.clone();
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(0x181818))
+            .text_color(rgb(0xeeeeee))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .child(div().text_lg().child(self.title.clone()))
+                    .child(div().text_xs().child(self.meta_text())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(match image {
+                        Some(image) => img(ImageSource::Render(image))
+                            .max_w_full()
+                            .max_h_full()
+                            .into_any_element(),
+                        None => div()
+                            .text_sm()
+                            .child("waiting for the first frame")
+                            .into_any_element(),
+                    }),
+            )
+    }
+}
+
+fn slot_title(app: AppId, slot: &AppSlot) -> SharedString {
+    let meta = slot.meta.lock().expect("app meta poisoned").clone();
+    let name = meta
+        .title
+        .or(meta.app_id)
+        .unwrap_or_else(|| format!("app {app}"));
+    format!("litway · {name}").into()
+}
+
+/// 把私有协议的紧凑像素转换成 GPUI 需要的 BGRA `RenderImage`。
+fn frame_image(frame: &Frame) -> Option<Arc<RenderImage>> {
+    let width = frame.meta.width;
+    let height = frame.meta.height;
+    let expected = width as usize * height as usize * 4;
+    if width == 0 || height == 0 || frame.pixels.len() != expected {
+        return None;
+    }
+
+    let mut bgra = Vec::with_capacity(expected);
+    for pixel in frame.pixels.as_chunks::<4>().0 {
+        match frame.meta.format {
+            PixelFormat::Xrgb8888 => bgra.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]),
+            PixelFormat::Argb8888 => bgra.extend_from_slice(&pixel[0..4]),
+            PixelFormat::Xbgr8888 => bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]),
+            PixelFormat::Abgr8888 => {
+                bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]])
+            }
+        }
+    }
+
+    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_xrgb_to_bgra_with_opaque_alpha() {
+        let frame = Frame {
+            meta: litway_protocol::FrameMeta {
+                app: 1,
+                serial: 1,
+                width: 1,
+                height: 1,
+                format: PixelFormat::Xrgb8888,
+                transform: 0,
+                scale: 1,
+                pixel_len: 4,
+            },
+            pixels: vec![1, 2, 3, 0].into(),
+        };
+        let image = frame_image(&frame).expect("image");
+        let bytes = image.as_bytes(0).expect("frame bytes");
+        assert_eq!(bytes, &[1, 2, 3, 255]);
+    }
+}

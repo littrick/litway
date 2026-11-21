@@ -169,6 +169,15 @@ where
             }
             KIND_FRAME => {
                 let (meta, pixels) = split_frame(&framed.body).context("bad frame")?;
+                tracing::debug!(
+                    app = meta.app,
+                    window = meta.window,
+                    serial = meta.serial,
+                    width = meta.width,
+                    height = meta.height,
+                    bytes = meta.pixel_len,
+                    "frame received"
+                );
                 let frame = Arc::new(Frame {
                     meta,
                     pixels: pixels.into(),

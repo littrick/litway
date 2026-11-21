@@ -295,6 +295,15 @@ pub(super) fn publish_pending(
         scale: pending.scale,
         pixel_len: pending.pixels.len() as u32,
     };
+    tracing::debug!(
+        app = state.app_id,
+        window = window_id,
+        serial = meta.serial,
+        width = meta.width,
+        height = meta.height,
+        bytes = meta.pixel_len,
+        "frame published"
+    );
     let frame = Arc::new(Frame {
         meta,
         pixels: pending.pixels.into(),

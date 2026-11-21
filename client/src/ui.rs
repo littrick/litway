@@ -227,6 +227,13 @@ impl WindowView {
             // 否则每帧都会累积 GPU 纹理。
             let _ = window.drop_image(old);
         }
+        tracing::debug!(
+            window = self.window,
+            serial = frame.meta.serial,
+            width = frame.meta.width,
+            height = frame.meta.height,
+            "created RenderImage"
+        );
         self.serial = frame.meta.serial;
         self.image = Some(image);
     }

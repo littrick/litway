@@ -121,11 +121,13 @@ async fn run_network(
 
     let (reader_half, writer_half) = stream.into_split();
     let (server_tx, server_rx) = tokio::sync::mpsc::channel(16);
+    let shutdown = Arc::new(tokio::sync::Notify::new());
     let control_task = tokio::spawn(control::serve(
         control_path.clone(),
         ControlContext {
             state: state.clone(),
             server_tx,
+            shutdown: shutdown.clone(),
         },
     ));
     let reader_task = tokio::spawn(litway_client::net::read_loop(reader_half, state.clone()));
@@ -134,6 +136,7 @@ async fn run_network(
     tracing::info!("connected; control socket {}", control_path.display());
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
+        _ = shutdown.notified() => {}
         result = reader_task => { result??; }
         result = writer_task => { result??; }
         result = control_task => { result??; }

@@ -66,6 +66,7 @@ async fn cli_list_and_screenshot() {
         ControlContext {
             state: state.clone(),
             server_tx: tx,
+            shutdown: Arc::new(tokio::sync::Notify::new()),
         },
     ));
 
@@ -107,6 +108,7 @@ async fn cli_configure_forwards_to_server() {
         ControlContext {
             state,
             server_tx: tx,
+            shutdown: Arc::new(tokio::sync::Notify::new()),
         },
     ));
 

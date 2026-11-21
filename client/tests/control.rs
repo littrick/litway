@@ -72,6 +72,7 @@ struct Harness {
     dir: PathBuf,
     path: PathBuf,
     state: Arc<ClientState>,
+    shutdown: Arc<tokio::sync::Notify>,
     rx: Option<mpsc::Receiver<ClientMsg>>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -81,10 +82,12 @@ impl Harness {
         let dir = temp_dir();
         let path = dir.join("control.sock");
         let state = Arc::new(ClientState::new());
+        let shutdown = Arc::new(tokio::sync::Notify::new());
         let (server_tx, rx) = mpsc::channel(8);
         let ctx = ControlContext {
             state: state.clone(),
             server_tx,
+            shutdown: shutdown.clone(),
         };
         let server_path = path.clone();
         let server = tokio::spawn(async move {
@@ -95,6 +98,7 @@ impl Harness {
             dir,
             path,
             state,
+            shutdown,
             rx: Some(rx),
             server,
         }
@@ -123,6 +127,13 @@ impl Harness {
             .expect("control request failed")
     }
 
+    async fn shutdown(&self) {
+        assert_eq!(self.request(CtlReq::Shutdown).await, CtlRes::Ok);
+        timeout(Duration::from_secs(1), self.shutdown.notified())
+            .await
+            .expect("shutdown notify timeout");
+    }
+
     fn take_rx(&mut self) -> mpsc::Receiver<ClientMsg> {
         self.rx.take().expect("receiver already taken")
     }
@@ -133,6 +144,12 @@ impl Drop for Harness {
         self.server.abort();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[tokio::test]
+async fn shutdown_notifies_daemon() {
+    let h = Harness::start().await;
+    h.shutdown().await;
 }
 
 #[tokio::test]

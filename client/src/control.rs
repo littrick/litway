@@ -31,6 +31,8 @@ const MAX_FPS: u16 = 240;
 pub struct ControlContext {
     pub state: Arc<ClientState>,
     pub server_tx: mpsc::Sender<ClientMsg>,
+    /// daemon 退出信号；`CtlReq::Shutdown` 触发。
+    pub shutdown: Arc<tokio::sync::Notify>,
 }
 
 /// 启动控制 socket 并持续接受连接。
@@ -199,7 +201,10 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
             }
             CtlRes::Traffic(ctx.state.traffic())
         }
-        CtlReq::Shutdown => CtlRes::Ok,
+        CtlReq::Shutdown => {
+            ctx.shutdown.notify_one();
+            CtlRes::Ok
+        }
     }
 }
 

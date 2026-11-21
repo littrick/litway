@@ -866,17 +866,6 @@ where
                 previous_traffic = current;
                 previous_at = now;
                 registry.traffic.store_latest(traffic);
-                tracing::info!(
-                    a2s = %litway_protocol::format_bytes(traffic.app_to_server),
-                    a2s_rate = %litway_protocol::format_rate(traffic.app_to_server_bps),
-                    s2a = %litway_protocol::format_bytes(traffic.server_to_app),
-                    s2a_rate = %litway_protocol::format_rate(traffic.server_to_app_bps),
-                    s2c = %litway_protocol::format_bytes(traffic.server_to_client),
-                    s2c_rate = %litway_protocol::format_rate(traffic.server_to_client_bps),
-                    c2s = %litway_protocol::format_bytes(traffic.client_to_server),
-                    c2s_rate = %litway_protocol::format_rate(traffic.client_to_server_bps),
-                    "流量统计"
-                );
                 write_control(&mut writer, &ServerMsg::Traffic { traffic })
                     .await
                     .map_err(io_err)?;
@@ -890,36 +879,6 @@ where
                 );
                 previous_metrics = current_metrics;
                 previous_metrics_at = metrics_now;
-                for session in &metrics.sessions {
-                    tracing::info!(
-                        session = session.session,
-                        apps = session.apps,
-                        windows = session.windows,
-                        a2s_rate = %litway_protocol::format_rate(session.app_to_server_bps),
-                        s2a_rate = %litway_protocol::format_rate(session.server_to_app_bps),
-                        c2s_rate = %litway_protocol::format_rate(session.client_to_server_bps),
-                        s2c_rate = %litway_protocol::format_rate(session.server_to_client_bps),
-                        fps = session.fps_milli as f64 / 1000.0,
-                        "session metrics"
-                    );
-                }
-                for app in &metrics.apps {
-                    for window in &app.windows {
-                        tracing::info!(
-                            session = app.owner.unwrap_or(0),
-                            app = app.app,
-                            window = window.window,
-                            size = %format!("{}x{}", window.width, window.height),
-                            fps = window.fps_milli as f64 / 1000.0,
-                            frame_rate = %litway_protocol::format_rate(window.frame_bytes_bps),
-                            frames = window.frames_published,
-                            bytes = %litway_protocol::format_bytes(window.frame_bytes),
-                            coalesced = window.coalesced,
-                            publish_to_write_us = window.publish_to_write_us,
-                            "window metrics"
-                        );
-                    }
-                }
                 write_control(&mut writer, &ServerMsg::Metrics { metrics })
                     .await
                     .map_err(io_err)?;

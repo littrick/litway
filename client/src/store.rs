@@ -2,7 +2,7 @@
 //!
 //! reader 整帧替换 `ArcSwapOption`，截图/控制读取同一份 `Arc`，不会看到半帧。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -78,6 +78,8 @@ pub struct ClientState {
     apps: RwLock<BTreeMap<AppId, Arc<AppSlot>>>,
     windows: RwLock<BTreeMap<WindowId, Arc<WindowSlot>>>,
     input_tx: Mutex<Option<tokio::sync::mpsc::Sender<ClientMsg>>>,
+    /// 用户已点击关闭的窗口；UI 会停放最后一个窗口以保持 GPUI 事件循环。
+    user_closed: Mutex<BTreeSet<WindowId>>,
     launch_exited: AtomicBool,
     launch_code: AtomicI32,
     launch_notify: tokio::sync::Notify,
@@ -92,6 +94,7 @@ impl Default for ClientState {
             apps: RwLock::new(BTreeMap::new()),
             windows: RwLock::new(BTreeMap::new()),
             input_tx: Mutex::new(None),
+            user_closed: Mutex::new(BTreeSet::new()),
             launch_exited: AtomicBool::new(false),
             launch_code: AtomicI32::new(0),
             launch_notify: tokio::sync::Notify::new(),
@@ -145,10 +148,28 @@ impl ClientState {
     }
 
     pub fn remove_window(&self, window: WindowId) -> Option<Arc<WindowSlot>> {
+        self.user_closed
+            .lock()
+            .expect("user closed poisoned")
+            .remove(&window);
         self.windows
             .write()
             .expect("client state poisoned")
             .remove(&window)
+    }
+
+    pub fn mark_user_closed(&self, window: WindowId) {
+        self.user_closed
+            .lock()
+            .expect("user closed poisoned")
+            .insert(window);
+    }
+
+    pub fn is_user_closed(&self, window: WindowId) -> bool {
+        self.user_closed
+            .lock()
+            .expect("user closed poisoned")
+            .contains(&window)
     }
 
     pub fn remove_app_windows(&self, app: AppId) {

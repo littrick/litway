@@ -28,6 +28,9 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
         cx.spawn(async move |cx| {
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
             let mut closed: HashSet<WindowId> = HashSet::new();
+            // GPUI 在最后一个窗口移除后会停止事件循环。保留一个最小化的
+            // 窗口作为“停放”窗口，等新窗口出现后再移除。
+            let mut parked: Vec<WindowHandle<WindowView>> = Vec::new();
             loop {
                 let current = state.windows();
                 if exit_when_empty && let Some(error) = state.launch_error() {
@@ -45,6 +48,25 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                 }
                 // 窗口关闭不等于 Launch 的进程退出：默认 shell 下关闭一个
                 // GUI 子进程的窗口后应该回到 shell，client 继续运行。
+                let user_closed: Vec<WindowId> = windows
+                    .keys()
+                    .copied()
+                    .filter(|id| state.is_user_closed(*id))
+                    .collect();
+                for id in user_closed {
+                    if let Some(handle) = windows.remove(&id) {
+                        closed.insert(id);
+                        if windows.is_empty() {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.set_window_title("litway (idle)");
+                                window.minimize_window();
+                            });
+                            parked.push(handle);
+                        } else {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                    }
+                }
 
                 for (id, slot) in &current {
                     if windows.contains_key(id) || closed.contains(id) {
@@ -86,6 +108,13 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                     }
                 }
 
+                if !windows.is_empty() && !parked.is_empty() {
+                    // 新窗口已经建立，可以安全关闭停放窗口。
+                    for handle in parked.drain(..) {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                }
+
                 for (id, handle) in &windows {
                     if handle
                         .update(cx, |view, window, cx| {
@@ -108,7 +137,15 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                     .collect();
                 for id in removed {
                     if let Some(handle) = windows.remove(&id) {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        if windows.is_empty() && parked.is_empty() {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.set_window_title("litway (idle)");
+                                window.minimize_window();
+                            });
+                            parked.push(handle);
+                        } else {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
                     }
                 }
 
@@ -326,12 +363,15 @@ impl Render for WindowView {
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().text_sm().child(self.title.clone()))
-                            .child(div().text_xs().child(self.meta_text())),
+                            .flex_1()
+                            .w(px(0.))
+                            .child(div().text_sm().truncate().child(self.title.clone()))
+                            .child(div().text_xs().truncate().child(self.meta_text())),
                     )
                     .child(
                         div()
                             .id("close")
+                            .flex_shrink_0()
                             .size(px(22.))
                             .flex()
                             .items_center()
@@ -341,12 +381,13 @@ impl Render for WindowView {
                                 cx.stop_propagation();
                             })
                             .on_click(cx.listener(|this, _, window, _| {
-                                // 把关闭请求转给远端 APP；只关本地窗口会让
-                                // APP 继续运行并占住 shell 前台。
+                                // 把关闭请求转给远端 APP；本地窗口先最小化，
+                                // 由 UI 循环决定移除还是作为 keepalive 停放。
                                 this.state.send_input(ClientMsg::CloseWindow {
                                     window: this.window,
                                 });
-                                window.remove_window();
+                                this.state.mark_user_closed(this.window);
+                                window.minimize_window();
                             })),
                     ),
             )

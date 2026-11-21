@@ -336,6 +336,8 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
             Err(error) => CtlRes::Err(format!("failed to forward key: {error}")),
         },
         CtlReq::CloseWindow { window } => {
+            // 与 UI 关闭按钮一致：标记本地用户关闭，UI 会停放最后窗口。
+            ctx.state.mark_user_closed(window);
             match ctx.server_tx.send(ClientMsg::CloseWindow { window }).await {
                 Ok(()) => CtlRes::Ok,
                 Err(error) => CtlRes::Err(format!("failed to forward close: {error}")),

@@ -5,16 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 
 use litway_server::session::SessionManager;
 use litway_server::{AppConfig, AppRegistry, WaylandHandle, start};
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum SandboxArg {
-    None,
-}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,10 +41,6 @@ struct Cli {
     /// Wayland socket name under $XDG_RUNTIME_DIR.
     #[arg(long, default_value = "litway-0")]
     socket_name: String,
-
-    /// 兼容参数；当前只支持 none（直接 exec，不做 OS 隔离）。
-    #[arg(long = "sandbox", value_enum, default_value = "none")]
-    _sandbox: SandboxArg,
 
     /// client 没有携带命令时启动的默认 shell；缺省为 $SHELL，
     /// 再回退到 /bin/bash、/bin/sh。

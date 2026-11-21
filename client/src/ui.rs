@@ -20,6 +20,20 @@ use crate::store::{ClientState, WindowSlot};
 /// 自绘 titlebar 高度；窗口内容区仍保持 APP framebuffer 尺寸。
 const HEADER_HEIGHT: f32 = 40.0;
 
+/// 单个窗口两次上传图像的最小间隔。
+const MIN_UPLOAD_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 所有窗口共享的 GPU 上传预算：约 60 次/秒。
+///
+/// 每个 RenderImage 都会在 GPUI atlas 里分配纹理；窗口很多时如果仍按
+/// 每个窗口 10fps 上传，纹理创建速率会线性增长并拖垮 GPU。
+/// 用 `窗口数 × 16.7ms` 作为单窗口间隔，使总上传速率保持在 60/s 左右。
+const UPLOAD_BUDGET_INTERVAL: Duration = Duration::from_micros(16_667);
+
+fn upload_interval(window_count: usize) -> Duration {
+    MIN_UPLOAD_INTERVAL.max(UPLOAD_BUDGET_INTERVAL * window_count.max(1) as u32)
+}
+
 /// 启动 GPUI 主循环。调用方应在主线程调用，tokio 网络任务在后台运行。
 pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()> {
     loop {
@@ -110,13 +124,16 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                     }
                 }
 
+                let upload_interval = upload_interval(windows.len());
                 for (id, handle) in &windows {
                     if handle
                         .update(cx, |view, window, cx| {
-                            view.refresh(Some(window));
-                            view.apply_size(window);
+                            let mut changed = view.refresh(Some(window), upload_interval);
+                            changed |= view.apply_size(window);
                             view.detect_user_resize(window);
-                            cx.notify();
+                            if changed {
+                                cx.notify();
+                            }
                         })
                         .is_err()
                     {
@@ -181,6 +198,7 @@ struct WindowView {
     last_bounds: (u32, u32),
     last_user_activity: Instant,
     user_resizing: bool,
+    last_upload: Instant,
     focus_handle: FocusHandle,
 }
 
@@ -205,26 +223,37 @@ impl WindowView {
             last_bounds: slot.size(),
             last_user_activity: Instant::now(),
             user_resizing: false,
+            last_upload: Instant::now(),
             focus_handle: cx.focus_handle(),
         };
-        view.refresh(None);
+        // 首帧不受预算限制；否则窗口打开后会先空白 100ms。
+        view.refresh(None, Duration::ZERO);
         view
     }
 
-    fn refresh(&mut self, window: Option<&mut Window>) {
+    /// 把最新帧上传为 GPUI 图像；返回 true 表示界面需要重绘。
+    fn refresh(&mut self, window: Option<&mut Window>, min_interval: Duration) -> bool {
         let Some(slot) = self.state.window(self.window) else {
-            return;
+            return false;
         };
-        self.title = window_title(self.window, &slot);
+        let title = window_title(self.window, &slot);
+        let title_changed = title != self.title;
+        self.title = title;
         self.size = slot.size();
         let Some(frame) = slot.latest.load_full() else {
-            return;
+            return title_changed;
         };
         if frame.meta.serial == self.serial {
-            return;
+            return title_changed;
         }
+        // 多窗口时按共享预算降低上传频率，避免 GPUI atlas 纹理创建风暴。
+        let now = Instant::now();
+        if window.is_some() && now.duration_since(self.last_upload) < min_interval {
+            return title_changed;
+        }
+        self.last_upload = now;
         let Some(image) = frame_image(&frame) else {
-            return;
+            return title_changed;
         };
         if let Some(window) = window
             && let Some(old) = self.image.take()
@@ -245,6 +274,7 @@ impl WindowView {
         if let Some(slot) = self.state.window(self.window) {
             slot.record_rendered();
         }
+        true
     }
 
     fn drop_image(&mut self, window: &mut Window) {
@@ -253,21 +283,23 @@ impl WindowView {
         }
     }
 
-    fn apply_size(&mut self, window: &mut Window) {
+    fn apply_size(&mut self, window: &mut Window) -> bool {
         // 用户拖动期间不要用 server 回传的（可能滞后的）尺寸回写窗口，
         // 否则窗口会被拉回旧尺寸，表现为跳变/卡死。
         if self.user_resizing {
             if self.last_requested == Some(self.size) {
                 self.applied_size = self.size;
             }
-            return;
+            return false;
         }
         let (width, height) = self.size;
         if width > 0 && height > 0 && self.applied_size != self.size {
             window.resize(size(px(width as f32), px(height as f32 + HEADER_HEIGHT)));
             self.applied_size = self.size;
             self.resize_grace = Instant::now() + Duration::from_millis(300);
+            return true;
         }
+        false
     }
 
     fn detect_user_resize(&mut self, window: &Window) {
@@ -281,6 +313,12 @@ impl WindowView {
         if (width, height) != self.last_bounds {
             self.last_bounds = (width, height);
             self.last_user_activity = now;
+            // 一旦窗口尺寸被用户拖动改变，立即进入 resize 状态，
+            // 不能等 120ms 去抖后才设置；否则拖动过程中 server 回传的
+            // 旧尺寸仍会通过 apply_size 把窗口拉回去（跳变）。
+            if now >= self.resize_grace && (width, height) != self.size {
+                self.user_resizing = true;
+            }
         }
         if now < self.resize_grace {
             return;
@@ -652,6 +690,14 @@ fn frame_image(frame: &Frame) -> Option<Arc<RenderImage>> {
 mod tests {
     use super::*;
     use litway_protocol::AppId;
+
+    #[test]
+    fn upload_budget_scales_with_window_count() {
+        // 单窗口仍保持 10fps；窗口变多后总上传速率封顶在约 60/s。
+        assert_eq!(upload_interval(0), MIN_UPLOAD_INTERVAL);
+        assert_eq!(upload_interval(1), MIN_UPLOAD_INTERVAL);
+        assert_eq!(upload_interval(10), UPLOAD_BUDGET_INTERVAL * 10);
+    }
 
     #[test]
     fn converts_xrgb_to_bgra_with_opaque_alpha() {

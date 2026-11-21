@@ -178,6 +178,9 @@ struct WindowView {
     applied_size: (u32, u32),
     resize_grace: Instant,
     last_requested: Option<(u32, u32)>,
+    last_bounds: (u32, u32),
+    last_user_activity: Instant,
+    user_resizing: bool,
     focus_handle: FocusHandle,
 }
 
@@ -199,6 +202,9 @@ impl WindowView {
             applied_size: slot.size(),
             resize_grace: Instant::now() + Duration::from_millis(300),
             last_requested: None,
+            last_bounds: slot.size(),
+            last_user_activity: Instant::now(),
+            user_resizing: false,
             focus_handle: cx.focus_handle(),
         };
         view.refresh(None);
@@ -248,6 +254,14 @@ impl WindowView {
     }
 
     fn apply_size(&mut self, window: &mut Window) {
+        // 用户拖动期间不要用 server 回传的（可能滞后的）尺寸回写窗口，
+        // 否则窗口会被拉回旧尺寸，表现为跳变/卡死。
+        if self.user_resizing {
+            if self.last_requested == Some(self.size) {
+                self.applied_size = self.size;
+            }
+            return;
+        }
         let (width, height) = self.size;
         if width > 0 && height > 0 && self.applied_size != self.size {
             window.resize(size(px(width as f32), px(height as f32 + HEADER_HEIGHT)));
@@ -257,22 +271,39 @@ impl WindowView {
     }
 
     fn detect_user_resize(&mut self, window: &Window) {
-        if Instant::now() < self.resize_grace {
-            return;
-        }
+        let now = Instant::now();
         let bounds = window.bounds().size;
         let width = f32::from(bounds.width).round() as u32;
         let height = (f32::from(bounds.height) - HEADER_HEIGHT).round().max(0.0) as u32;
         if width == 0 || height == 0 {
             return;
         }
+        if (width, height) != self.last_bounds {
+            self.last_bounds = (width, height);
+            self.last_user_activity = now;
+        }
+        if now < self.resize_grace {
+            return;
+        }
         if (width, height) == self.size {
-            self.last_requested = None;
+            // server 已接受尺寸，且用户停止拖动一段时间后结束本次 resize。
+            if self.user_resizing
+                && now.duration_since(self.last_user_activity) >= Duration::from_millis(150)
+            {
+                self.user_resizing = false;
+                self.last_requested = None;
+                self.applied_size = self.size;
+            }
+            return;
+        }
+        // 等拖动暂停再提交，避免拖动过程中不断 configure/回写。
+        if now.duration_since(self.last_user_activity) < Duration::from_millis(120) {
             return;
         }
         if self.last_requested != Some((width, height)) {
             tracing::debug!(width, height, "user resize detected");
             self.last_requested = Some((width, height));
+            self.user_resizing = true;
             self.state.send_input(ClientMsg::WindowResize {
                 window: self.window,
                 width,
@@ -405,8 +436,15 @@ impl Render for WindowView {
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             // 子元素 hitbox 在 Wayland 下可能未命中；右上角兜底。
                             let width = f32::from(window.bounds().size.width);
-                            if f32::from(event.position.x) >= width - 34.0 {
+                            let x = f32::from(event.position.x);
+                            if x >= width - 34.0 {
                                 this.request_close(window);
+                                cx.stop_propagation();
+                            } else if x >= width - 12.0 {
+                                window.start_window_resize(ResizeEdge::Right);
+                                cx.stop_propagation();
+                            } else if x <= 12.0 {
+                                window.start_window_resize(ResizeEdge::Left);
                                 cx.stop_propagation();
                             }
                         }),
@@ -470,12 +508,23 @@ impl Render for WindowView {
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, window, _| {
                                     let size = window.bounds().size;
+                                    let width = f32::from(size.width);
+                                    let height = f32::from(size.height);
                                     let x = f32::from(event.position.x);
                                     let y = f32::from(event.position.y);
-                                    if x >= f32::from(size.width) - 16.0
-                                        && y >= f32::from(size.height) - 16.0
-                                    {
-                                        window.start_window_resize(ResizeEdge::BottomRight);
+                                    let left = x <= 12.0;
+                                    let right = x >= width - 12.0;
+                                    let bottom = y >= height - 12.0;
+                                    let edge = match (left, right, bottom) {
+                                        (true, _, true) => Some(ResizeEdge::BottomLeft),
+                                        (_, true, true) => Some(ResizeEdge::BottomRight),
+                                        (_, _, true) => Some(ResizeEdge::Bottom),
+                                        (true, _, _) => Some(ResizeEdge::Left),
+                                        (_, true, _) => Some(ResizeEdge::Right),
+                                        _ => None,
+                                    };
+                                    if let Some(edge) = edge {
+                                        window.start_window_resize(edge);
                                     } else {
                                         this.pointer(event.position, Some(MouseButton::Left), true);
                                     }

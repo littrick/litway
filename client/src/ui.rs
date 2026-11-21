@@ -60,9 +60,13 @@ fn upload_interval(window_count: usize) -> Duration {
 }
 
 /// 启动 GPUI 主循环。调用方应在主线程调用，tokio 网络任务在后台运行。
-pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()> {
+pub fn run(
+    state: Arc<ClientState>,
+    exit_when_empty: bool,
+    show_titlebar: bool,
+) -> anyhow::Result<()> {
     loop {
-        run_gui(state.clone(), exit_when_empty);
+        run_gui(state.clone(), exit_when_empty, show_titlebar);
         // GPUI 在最后一个窗口移除后会返回；若 Launch 仍存活，等待新窗口
         // 出现后重新启动 Application。
         std::thread::sleep(Duration::from_millis(50));
@@ -83,7 +87,7 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
 }
 
 /// 运行一轮 GPUI 事件循环；窗口为空时 GPUI 会自行返回。
-fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
+fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) {
     Application::new().run(move |cx: &mut App| {
         let state = state.clone();
         cx.spawn(async move |cx| {
@@ -126,6 +130,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                     } else {
                         point(px(80.), px(80.))
                     };
+                    let header = if show_titlebar { HEADER_HEIGHT } else { 0.0 };
                     let bounds = Bounds::new(
                         origin,
                         size(
@@ -135,9 +140,9 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                                 800.
                             }),
                             px(if height > 0 {
-                                height.max(MIN_CONTENT_HEIGHT) as f32 + HEADER_HEIGHT
+                                height.max(MIN_CONTENT_HEIGHT) as f32 + header
                             } else {
-                                600. + HEADER_HEIGHT
+                                600. + header
                             }),
                         ),
                     );
@@ -145,20 +150,23 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         window_min_size: Some(size(
                             px(MIN_CONTENT_WIDTH as f32),
-                            px((MIN_CONTENT_HEIGHT as f32) + HEADER_HEIGHT),
+                            px((MIN_CONTENT_HEIGHT as f32) + header),
                         )),
-                        // 去掉平台默认标题栏/系统菜单，统一用自绘标题栏。
-                        titlebar: Some(TitlebarOptions {
+                        // 显示自绘标题栏时隐藏平台默认标题栏；关闭自绘
+                        // 标题栏时交回系统装饰，窗口仍可拖动/关闭。
+                        titlebar: show_titlebar.then(|| TitlebarOptions {
                             appears_transparent: true,
                             ..Default::default()
                         }),
-                        // Wayland 下请求 client-side decoration，避免合成器
-                        // 在自绘标题栏外再画一份默认装饰。
-                        window_decorations: Some(WindowDecorations::Client),
+                        window_decorations: Some(if show_titlebar {
+                            WindowDecorations::Client
+                        } else {
+                            WindowDecorations::Server
+                        }),
                         ..Default::default()
                     };
                     match cx.open_window(options, move |_, cx| {
-                        cx.new(|cx| WindowView::new(view_state, id, slot, cx))
+                        cx.new(|cx| WindowView::new(view_state, id, slot, show_titlebar, cx))
                     }) {
                         Ok(handle) => {
                             let close_state = state.clone();
@@ -302,6 +310,8 @@ struct WindowView {
     /// 上次重绘时看到的流量 epoch / RTT，用于静态画面下也更新标题栏。
     last_traffic_epoch: u64,
     last_rtt_us: u64,
+    /// 是否绘制 client 自绘标题栏/菜单栏。
+    show_titlebar: bool,
     focus_handle: FocusHandle,
 }
 
@@ -310,12 +320,14 @@ impl WindowView {
         state: Arc<ClientState>,
         window: WindowId,
         slot: Arc<WindowSlot>,
+        show_titlebar: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let title = window_title(window, &slot);
         let mut view = Self {
             state,
             window,
+            show_titlebar,
             image: None,
             retired_images: Vec::new(),
             serial: 0,
@@ -423,7 +435,7 @@ impl WindowView {
             // 可能触发 GPU device lost，这里兜底到最小可绘制尺寸。
             window.resize(size(
                 px(width.max(MIN_CONTENT_WIDTH) as f32),
-                px(height.max(MIN_CONTENT_HEIGHT) as f32 + HEADER_HEIGHT),
+                px(height.max(MIN_CONTENT_HEIGHT) as f32 + self.header_height()),
             ));
             self.applied_size = self.size;
             self.resize_grace = Instant::now() + Duration::from_millis(300);
@@ -436,7 +448,9 @@ impl WindowView {
         let now = Instant::now();
         let bounds = window.bounds().size;
         let width = f32::from(bounds.width).round() as u32;
-        let height = (f32::from(bounds.height) - HEADER_HEIGHT).round().max(0.0) as u32;
+        let height = (f32::from(bounds.height) - self.header_height())
+            .round()
+            .max(0.0) as u32;
         if width == 0 || height == 0 {
             return;
         }
@@ -519,7 +533,7 @@ impl WindowView {
 
     fn pointer(&self, position: Point<Pixels>, button: Option<MouseButton>, pressed: bool) {
         let x = f32::from(position.x);
-        let y = (f32::from(position.y) - HEADER_HEIGHT).max(0.0);
+        let y = (f32::from(position.y) - self.header_height()).max(0.0);
         let msg = if let Some(button) = button {
             ClientMsg::PointerButton {
                 window: self.window,
@@ -553,6 +567,14 @@ impl WindowView {
         // 不显式 drop_image：交给 renderer destroy 先等待 GPU 完成，
         // 避免销毁仍在队列中的纹理导致 Intel GPU hung。
         window.remove_window();
+    }
+
+    fn header_height(&self) -> f32 {
+        if self.show_titlebar {
+            HEADER_HEIGHT
+        } else {
+            0.0
+        }
     }
 
     fn meta_text(&self) -> String {
@@ -618,97 +640,99 @@ impl Render for WindowView {
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 this.key(&event.keystroke.key, false, event.keystroke.modifiers);
             }))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(px(HEADER_HEIGHT))
-                    .pl(px(HEADER_PADDING))
-                    .pr(px(right_padding))
-                    .bg(rgb(0x2a2a2a))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            // 子元素 hitbox 在 Wayland 下可能未命中；右侧按钮区兜底。
-                            // 从右到左：关闭、真全屏、最大化、最小化，每格 22px。
-                            let width = f32::from(window.bounds().size.width);
-                            let x = f32::from(event.position.x);
-                            let right = width - header_right_padding(window);
-                            if x >= right - TITLE_BUTTON_SIZE {
-                                this.request_close(window);
-                                cx.stop_propagation();
-                            } else if x >= right - 2.0 * TITLE_BUTTON_SIZE {
+            .when(self.show_titlebar, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .h(px(HEADER_HEIGHT))
+                        .pl(px(HEADER_PADDING))
+                        .pr(px(right_padding))
+                        .bg(rgb(0x2a2a2a))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                // 子元素 hitbox 在 Wayland 下可能未命中；右侧按钮区兜底。
+                                // 从右到左：关闭、真全屏、最大化、最小化，每格 22px。
+                                let width = f32::from(window.bounds().size.width);
+                                let x = f32::from(event.position.x);
+                                let right = width - header_right_padding(window);
+                                if x >= right - TITLE_BUTTON_SIZE {
+                                    this.request_close(window);
+                                    cx.stop_propagation();
+                                } else if x >= right - 2.0 * TITLE_BUTTON_SIZE {
+                                    window.toggle_fullscreen();
+                                    cx.stop_propagation();
+                                } else if x >= right - 3.0 * TITLE_BUTTON_SIZE {
+                                    toggle_maximize(window);
+                                    cx.stop_propagation();
+                                } else if x >= right - 4.0 * TITLE_BUTTON_SIZE {
+                                    window.minimize_window();
+                                    cx.stop_propagation();
+                                } else if x <= HEADER_PADDING {
+                                    window.start_window_resize(ResizeEdge::Left);
+                                    cx.stop_propagation();
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("title-drag")
+                                // 隐藏系统标题栏后，Windows 靠这个标记把该区域
+                                // 当作 HTCAPTION 交给系统拖拽。
+                                .window_control_area(WindowControlArea::Drag)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .flex_1()
+                                .w(px(0.))
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    begin_window_drag(window, cx);
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(HEADER_FONT_SIZE))
+                                        .truncate()
+                                        .child(self.title.clone()),
+                                )
+                                .child(div().flex_1().text_xs().truncate().child(self.meta_text())),
+                        )
+                        .child(title_button("minimize", WindowIcon::Minimize, |window| {
+                            window.minimize_window();
+                        }))
+                        .child(title_button("maximize", WindowIcon::Maximize, |window| {
+                            toggle_maximize(window);
+                        }))
+                        .child(title_button(
+                            "fullscreen",
+                            WindowIcon::Fullscreen,
+                            |window| {
+                                // 真全屏：覆盖桌面面板/菜单栏。
                                 window.toggle_fullscreen();
-                                cx.stop_propagation();
-                            } else if x >= right - 3.0 * TITLE_BUTTON_SIZE {
-                                toggle_maximize(window);
-                                cx.stop_propagation();
-                            } else if x >= right - 4.0 * TITLE_BUTTON_SIZE {
-                                window.minimize_window();
-                                cx.stop_propagation();
-                            } else if x <= HEADER_PADDING {
-                                window.start_window_resize(ResizeEdge::Left);
-                                cx.stop_propagation();
-                            }
-                        }),
-                    )
-                    .child(
-                        div()
-                            .id("title-drag")
-                            // 隐藏系统标题栏后，Windows 靠这个标记把该区域
-                            // 当作 HTCAPTION 交给系统拖拽。
-                            .window_control_area(WindowControlArea::Drag)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .flex_1()
-                            .w(px(0.))
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                begin_window_drag(window, cx);
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(HEADER_FONT_SIZE))
-                                    .truncate()
-                                    .child(self.title.clone()),
-                            )
-                            .child(div().flex_1().text_xs().truncate().child(self.meta_text())),
-                    )
-                    .child(title_button("minimize", WindowIcon::Minimize, |window| {
-                        window.minimize_window();
-                    }))
-                    .child(title_button("maximize", WindowIcon::Maximize, |window| {
-                        toggle_maximize(window);
-                    }))
-                    .child(title_button(
-                        "fullscreen",
-                        WindowIcon::Fullscreen,
-                        |window| {
-                            // 真全屏：覆盖桌面面板/菜单栏。
-                            window.toggle_fullscreen();
-                        },
-                    ))
-                    .child(
-                        div()
-                            .id("close")
-                            .flex_shrink_0()
-                            .size(px(TITLE_BUTTON_SIZE))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(window_icon(WindowIcon::Close))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|this, _, window, _| {
-                                this.request_close(window);
-                            })),
-                    ),
-            )
+                            },
+                        ))
+                        .child(
+                            div()
+                                .id("close")
+                                .flex_shrink_0()
+                                .size(px(TITLE_BUTTON_SIZE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(window_icon(WindowIcon::Close))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, window, _| {
+                                    this.request_close(window);
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()

@@ -47,6 +47,10 @@ enum Command {
         #[arg(long)]
         no_launch: bool,
 
+        /// 显示 client 自绘标题栏/菜单栏。默认不显示；APP 没有自带菜单时加上。
+        #[arg(long)]
+        titlebar: bool,
+
         /// 在 server 沙盒内启动的命令；放在 `--` 之后。
         #[arg(last = true, num_args = 0..)]
         command: Vec<String>,
@@ -699,6 +703,7 @@ async fn async_main() -> anyhow::Result<()> {
             token,
             headless,
             no_launch,
+            titlebar,
             command,
         } => {
             let gui = !*headless;
@@ -706,6 +711,7 @@ async fn async_main() -> anyhow::Result<()> {
                 connect = %connect,
                 token = token.is_some(),
                 gui,
+                titlebar = *titlebar,
                 command = ?command,
                 control = ?run_control,
                 "litway-client run"
@@ -721,7 +727,7 @@ async fn async_main() -> anyhow::Result<()> {
                     command.clone(),
                     !*no_launch,
                 )?;
-                return litway_client::ui::run(state, !*no_launch);
+                return litway_client::ui::run(state, !*no_launch, *titlebar);
             }
 
             let state = Arc::new(litway_client::store::ClientState::new());

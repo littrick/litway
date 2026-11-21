@@ -117,8 +117,17 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                     let slot = slot.clone();
                     let view_state = state.clone();
                     let (width, height) = slot.size();
+                    // Wayland 下窗口位置由合成器决定。GPUI 会把这里的
+                    // origin 带进 xdg_surface.set_window_geometry；如果保留
+                    // (80,80)，合成器会把内容偏移 80px，拖动缩放时表现为
+                    // 窗口位置跳变。X11/Windows 仍用 80,80 作为初始位置。
+                    let origin = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                        point(px(0.), px(0.))
+                    } else {
+                        point(px(80.), px(80.))
+                    };
                     let bounds = Bounds::new(
-                        point(px(80.), px(80.)),
+                        origin,
                         size(
                             px(if width > 0 {
                                 width.max(MIN_CONTENT_WIDTH) as f32

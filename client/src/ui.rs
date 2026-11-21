@@ -518,14 +518,21 @@ impl Render for WindowView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            // 子元素 hitbox 在 Wayland 下可能未命中；右上角兜底。
+                            // 子元素 hitbox 在 Wayland 下可能未命中；右侧按钮区兜底。
+                            // 从右到左：关闭、真全屏、最大化、最小化，每格 22px。
                             let width = f32::from(window.bounds().size.width);
                             let x = f32::from(event.position.x);
                             if x >= width - 34.0 {
                                 this.request_close(window);
                                 cx.stop_propagation();
-                            } else if x >= width - 12.0 {
-                                window.start_window_resize(ResizeEdge::Right);
+                            } else if x >= width - 56.0 {
+                                window.toggle_fullscreen();
+                                cx.stop_propagation();
+                            } else if x >= width - 78.0 {
+                                window.zoom_window();
+                                cx.stop_propagation();
+                            } else if x >= width - 100.0 {
+                                window.minimize_window();
                                 cx.stop_propagation();
                             } else if x <= 12.0 {
                                 window.start_window_resize(ResizeEdge::Left);
@@ -554,6 +561,17 @@ impl Render for WindowView {
                             )
                             .child(div().flex_1().text_xs().truncate().child(self.meta_text())),
                     )
+                    .child(title_button("minimize", "–", |window| {
+                        window.minimize_window();
+                    }))
+                    .child(title_button("maximize", "□", |window| {
+                        // 最大化：占满工作区，保留桌面面板/菜单栏。
+                        window.zoom_window();
+                    }))
+                    .child(title_button("fullscreen", "⛶", |window| {
+                        // 真全屏：覆盖桌面面板/菜单栏。
+                        window.toggle_fullscreen();
+                    }))
                     .child(
                         div()
                             .id("close")
@@ -642,6 +660,26 @@ impl Render for WindowView {
                     ),
             )
     }
+}
+
+/// 标题栏窗口控制按钮；点击时阻止事件冒泡到标题栏父级。
+fn title_button(
+    id: &'static str,
+    label: &'static str,
+    on_press: impl Fn(&mut Window) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(label)
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_press(window);
+        })
 }
 
 fn keycode_for_key(key: &str) -> Option<u32> {

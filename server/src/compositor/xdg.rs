@@ -11,7 +11,7 @@ use wayland_protocols::xdg::shell::server::{
 use wayland_server::protocol::wl_surface;
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
-use crate::registry::AppRegistry;
+use crate::registry::{AppRegistry, WindowRequest};
 use litway_protocol::{AppId, WindowId};
 
 use super::state::{AppClientData, CompositorState};
@@ -248,6 +248,32 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
                 app.meta.lock().expect("app meta poisoned").app_id = Some(app_id);
                 if let Some(registry) = &data.registry {
                     registry.bump();
+                }
+            }
+            // headless compositor 没有自己的窗口管理 UI；把 APP 的
+            // 最小化/最大化请求转发给 client 的本地窗口。
+            xdg_toplevel::Request::SetMinimized => {
+                if let Some(window) = app.window(data.window) {
+                    window.push_request(WindowRequest::Minimize);
+                    if let Some(registry) = &data.registry {
+                        registry.bump();
+                    }
+                }
+            }
+            xdg_toplevel::Request::SetMaximized => {
+                if let Some(window) = app.window(data.window) {
+                    window.push_request(WindowRequest::Maximize(true));
+                    if let Some(registry) = &data.registry {
+                        registry.bump();
+                    }
+                }
+            }
+            xdg_toplevel::Request::UnsetMaximized => {
+                if let Some(window) = app.window(data.window) {
+                    window.push_request(WindowRequest::Maximize(false));
+                    if let Some(registry) = &data.registry {
+                        registry.bump();
+                    }
                 }
             }
             xdg_toplevel::Request::Destroy => {

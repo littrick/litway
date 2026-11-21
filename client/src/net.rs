@@ -9,7 +9,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::store::ClientState;
+use crate::store::{ClientState, WindowRequest};
 use litway_protocol::codec::{
     CodecError, KIND_CONTROL, KIND_FRAME, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR, STDIO_STDIN,
     STDIO_STDOUT, decode_control, read_framed, split_frame, split_stdio, write_control,
@@ -132,6 +132,16 @@ where
                     }
                     ServerMsg::WindowClosed { window } => {
                         state.remove_window(window);
+                    }
+                    ServerMsg::WindowMinimize { window } => {
+                        if let Some(slot) = state.window(window) {
+                            slot.push_request(WindowRequest::Minimize);
+                        }
+                    }
+                    ServerMsg::WindowMaximize { window, maximized } => {
+                        if let Some(slot) = state.window(window) {
+                            slot.push_request(WindowRequest::Maximize(maximized));
+                        }
                     }
                     ServerMsg::AppClosed { app } => {
                         state.remove(app);

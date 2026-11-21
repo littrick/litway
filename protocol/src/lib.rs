@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -202,6 +202,15 @@ pub enum ServerMsg {
     },
     WindowClosed {
         window: WindowId,
+    },
+    /// APP 通过 xdg_toplevel.set_minimized 请求最小化。
+    WindowMinimize {
+        window: WindowId,
+    },
+    /// APP 请求最大化/还原。
+    WindowMaximize {
+        window: WindowId,
+        maximized: bool,
     },
     Apps {
         apps: Vec<AppSummary>,

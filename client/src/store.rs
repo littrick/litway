@@ -28,6 +28,13 @@ impl AppSlot {
     }
 }
 
+/// server 转发的 APP 窗口状态请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowRequest {
+    Minimize,
+    Maximize(bool),
+}
+
 /// 单个 toplevel 窗口在 client 侧的状态。
 #[derive(Debug)]
 pub struct WindowSlot {
@@ -43,6 +50,7 @@ pub struct WindowSlot {
     last_serial: AtomicU64,
     received_at: Mutex<Option<Instant>>,
     render_us: AtomicU64,
+    requests: Mutex<Vec<WindowRequest>>,
 }
 
 impl WindowSlot {
@@ -60,7 +68,19 @@ impl WindowSlot {
             last_serial: AtomicU64::new(0),
             received_at: Mutex::new(None),
             render_us: AtomicU64::new(0),
+            requests: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn push_request(&self, request: WindowRequest) {
+        self.requests
+            .lock()
+            .expect("window requests poisoned")
+            .push(request);
+    }
+
+    pub fn take_requests(&self) -> Vec<WindowRequest> {
+        std::mem::take(&mut *self.requests.lock().expect("window requests poisoned"))
     }
 
     pub fn title(&self) -> Option<String> {

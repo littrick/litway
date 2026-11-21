@@ -83,6 +83,11 @@ fn server_msgs() -> Vec<ServerMsg> {
             fps: 30,
         },
         ServerMsg::AppClosed { app: 1 },
+        ServerMsg::WindowMinimize { window: 1 },
+        ServerMsg::WindowMaximize {
+            window: 1,
+            maximized: true,
+        },
         ServerMsg::Apps {
             apps: vec![AppSummary {
                 app: 1,

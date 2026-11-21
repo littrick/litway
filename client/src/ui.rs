@@ -16,7 +16,7 @@ use gpui::{
 };
 use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId, format_latency, format_rate};
 
-use crate::store::{ClientState, WindowSlot};
+use crate::store::{ClientState, WindowRequest, WindowSlot};
 
 /// 标题栏字号；标题栏高度以它为基准，改字号时整体等比变化。
 const HEADER_FONT_SIZE: f32 = 14.0;
@@ -228,6 +228,20 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                     }
                     if handle
                         .update(cx, |view, window, cx| {
+                            // 应用 APP 通过 xdg_toplevel 请求的最小化/最大化。
+                            for request in view
+                                .state
+                                .window(view.window)
+                                .map(|slot| slot.take_requests())
+                                .unwrap_or_default()
+                            {
+                                match request {
+                                    WindowRequest::Minimize => window.minimize_window(),
+                                    WindowRequest::Maximize(maximized) => {
+                                        set_maximized(window, maximized)
+                                    }
+                                }
+                            }
                             let mut changed = view.refresh(Some(window), upload_interval);
                             changed |= view.apply_size(window);
                             changed |= view.refresh_meta();
@@ -895,6 +909,21 @@ fn header_right_padding(window: &Window) -> f32 {
         HEADER_FULLSCREEN_RIGHT_PADDING
     } else {
         HEADER_PADDING
+    }
+}
+
+/// 按 APP 的 xdg_toplevel.set_maximized/unset_maximized 请求设置状态。
+fn set_maximized(window: &mut Window, maximized: bool) {
+    if window.is_maximized() == maximized {
+        return;
+    }
+    if window.is_fullscreen() {
+        window.toggle_fullscreen();
+    }
+    if maximized {
+        window.zoom_window();
+    } else {
+        restore_window(window);
     }
 }
 

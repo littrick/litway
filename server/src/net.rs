@@ -26,6 +26,7 @@ use crate::compositor::CompositorCmd;
 use crate::metrics;
 use crate::registry::{
     AppConfig, AppMeta, AppRegistry, AppState, Frame, SessionId, SessionTrafficCounters,
+    WindowRequest,
 };
 use crate::session::SessionManager;
 use crate::traffic::TrafficCounters;
@@ -1128,6 +1129,18 @@ where
                         window.metrics.record_write();
                     }
                 }
+            }
+            // 放在 WindowOpened 之后发送，避免 client 还没建立 WindowSlot
+            // 就收到最小化/最大化请求。
+            for request in window.take_requests() {
+                let message = match request {
+                    WindowRequest::Minimize => ServerMsg::WindowMinimize { window: window.id },
+                    WindowRequest::Maximize(maximized) => ServerMsg::WindowMaximize {
+                        window: window.id,
+                        maximized,
+                    },
+                };
+                write_control(writer, &message).await.map_err(io_err)?;
             }
             window_state.insert(
                 window.id,

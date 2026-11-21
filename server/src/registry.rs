@@ -50,6 +50,13 @@ impl WindowMetricsCounters {
     }
 }
 
+/// APP 通过 xdg_toplevel 请求的窗口状态变更，由 net writer 转发给 client。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowRequest {
+    Minimize,
+    Maximize(bool),
+}
+
 /// 单个 toplevel 窗口的可变状态。
 #[derive(Debug)]
 pub struct WindowState {
@@ -60,6 +67,7 @@ pub struct WindowState {
     pub latest: ArcSwapOption<Frame>,
     pub metrics: WindowMetricsCounters,
     serial: AtomicU64,
+    requests: Mutex<Vec<WindowRequest>>,
 }
 
 impl WindowState {
@@ -72,7 +80,19 @@ impl WindowState {
             latest: ArcSwapOption::empty(),
             metrics: WindowMetricsCounters::default(),
             serial: AtomicU64::new(0),
+            requests: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn push_request(&self, request: WindowRequest) {
+        self.requests
+            .lock()
+            .expect("window requests poisoned")
+            .push(request);
+    }
+
+    pub fn take_requests(&self) -> Vec<WindowRequest> {
+        std::mem::take(&mut *self.requests.lock().expect("window requests poisoned"))
     }
 
     pub fn next_serial(&self) -> u64 {

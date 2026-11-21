@@ -157,16 +157,6 @@ fn print_res(res: CtlRes) -> anyhow::Result<()> {
                 format_rate(traffic.server_to_app_bps)
             );
             println!(
-                "S2D SERVER→SYS    {:>10}  {:>12}",
-                format_bytes(traffic.system_write),
-                format_rate(traffic.system_write_bps)
-            );
-            println!(
-                "D2S SYS→SERVER    {:>10}  {:>12}",
-                format_bytes(traffic.system_read),
-                format_rate(traffic.system_read_bps)
-            );
-            println!(
                 "S2C SERVER→CLIENT {:>10}  {:>12}",
                 format_bytes(traffic.server_to_client),
                 format_rate(traffic.server_to_client_bps)

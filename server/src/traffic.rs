@@ -2,7 +2,6 @@
 //!
 //! - app ↔ server：relay 在本地 Wayland socket 上累计收到的字节；
 //! - client ↔ server：TCP reader/writer 累计私有协议字节；
-//! - server ↔ 系统/硬件：读取 Linux `/proc/self/io` 的 read_bytes/write_bytes。
 //!
 //! 计数器是进程级累计值；调用方按需做差分。
 
@@ -40,14 +39,11 @@ impl TrafficCounters {
     }
 
     pub fn snapshot(&self) -> Traffic {
-        let (system_read, system_write) = system_io();
         Traffic {
             app_to_server: self.app_to_server.load(Ordering::Relaxed),
             server_to_app: self.server_to_app.load(Ordering::Relaxed),
             client_to_server: self.client_to_server.load(Ordering::Relaxed),
             server_to_client: self.server_to_client.load(Ordering::Relaxed),
-            system_read,
-            system_write,
             ..Traffic::default()
         }
     }
@@ -65,8 +61,6 @@ impl TrafficCounters {
             bps(current.client_to_server, previous.client_to_server, seconds);
         out.server_to_client_bps =
             bps(current.server_to_client, previous.server_to_client, seconds);
-        out.system_read_bps = bps(current.system_read, previous.system_read, seconds);
-        out.system_write_bps = bps(current.system_write, previous.system_write, seconds);
         out
     }
 
@@ -82,30 +76,6 @@ impl TrafficCounters {
 fn bps(current: u64, previous: u64, seconds: f64) -> u64 {
     let delta = current.saturating_sub(previous) as f64;
     (delta / seconds) as u64
-}
-
-/// Linux 进程 I/O 计数；非 Linux 返回 0。
-fn system_io() -> (u64, u64) {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(text) = std::fs::read_to_string("/proc/self/io") else {
-            return (0, 0);
-        };
-        let mut read = 0;
-        let mut write = 0;
-        for line in text.lines() {
-            if let Some(value) = line.strip_prefix("read_bytes:") {
-                read = value.trim().parse().unwrap_or(0);
-            } else if let Some(value) = line.strip_prefix("write_bytes:") {
-                write = value.trim().parse().unwrap_or(0);
-            }
-        }
-        (read, write)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        (0, 0)
-    }
 }
 
 #[cfg(test)]
@@ -136,8 +106,6 @@ mod tests {
             server_to_app: 200,
             client_to_server: 300,
             server_to_client: 400,
-            system_read: 500,
-            system_write: 600,
             ..Traffic::default()
         };
         let rates = TrafficCounters::rates(&previous, &current, Duration::from_secs(2));
@@ -145,7 +113,5 @@ mod tests {
         assert_eq!(rates.server_to_app_bps, 100);
         assert_eq!(rates.client_to_server_bps, 150);
         assert_eq!(rates.server_to_client_bps, 200);
-        assert_eq!(rates.system_read_bps, 250);
-        assert_eq!(rates.system_write_bps, 300);
     }
 }

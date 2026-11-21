@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 /// Bump on any incompatible wire change.
 ///
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
-/// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度。
-pub const PROTOCOL_VERSION: u16 = 8;
+/// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
+/// v9：移除 system IO 指标。
+pub const PROTOCOL_VERSION: u16 = 9;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -249,10 +250,6 @@ pub struct Traffic {
     pub client_to_server: u64,
     /// S2C：server → client（私有协议 TCP 发出的字节）。
     pub server_to_client: u64,
-    /// D2S：server 从系统/硬件读取的字节（`/proc/self/io` read_bytes）。
-    pub system_read: u64,
-    /// S2D：server 写入系统/硬件的字节（`/proc/self/io` write_bytes）。
-    pub system_write: u64,
     /// 最近一个采样窗口内的 A2S 速度（bytes/s）。
     pub app_to_server_bps: u64,
     /// 最近一个采样窗口内的 S2A 速度（bytes/s）。
@@ -261,10 +258,6 @@ pub struct Traffic {
     pub client_to_server_bps: u64,
     /// 最近一个采样窗口内的 S2C 速度（bytes/s）。
     pub server_to_client_bps: u64,
-    /// 最近一个采样窗口内的 D2S 速度（bytes/s）。
-    pub system_read_bps: u64,
-    /// 最近一个采样窗口内的 S2D 速度（bytes/s）。
-    pub system_write_bps: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

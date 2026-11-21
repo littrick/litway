@@ -1,8 +1,9 @@
 //! Wire protocol shared by `litway-server` and `litway-client`.
 //!
-//! 私有协议只承载两类消息：
+//! 私有协议只承载三类消息：
 //! - `kind=0`：控制消息（postcard 编码的枚举）
 //! - `kind=1`：帧元数据（postcard）后跟裸像素
+//! - `kind=2`：stdio 字节流（1 字节 stream + 原始数据）
 //!
 //! 协议不传输 Wayland 字节，client 也不依赖 Wayland 类型。
 
@@ -13,7 +14,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible wire change.
-pub const PROTOCOL_VERSION: u16 = 3;
+///
+/// v4：新增 `kind=2` stdio 字节流。
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;

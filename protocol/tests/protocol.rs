@@ -1,6 +1,7 @@
 use litway_protocol::codec::{
-    self, CodecError, KIND_FRAME, MAX_FRAME_BYTES, decode_control, read_framed, split_frame,
-    validate_frame_meta, write_control, write_frame, write_framed,
+    self, CodecError, KIND_FRAME, KIND_STDIO, MAX_FRAME_BYTES, MAX_STDIO_CHUNK, STDIO_STDERR,
+    STDIO_STDIN, decode_control, read_framed, split_frame, split_stdio, validate_frame_meta,
+    write_control, write_frame, write_framed, write_stdio,
 };
 use litway_protocol::*;
 use tokio::io::{AsyncWriteExt, duplex};
@@ -180,6 +181,45 @@ async fn frame_roundtrip_over_framing() {
     let (got, rest) = split_frame(&framed.body).unwrap();
     assert_eq!(got, meta);
     assert_eq!(rest, pixels.as_slice());
+}
+
+#[tokio::test]
+async fn stdio_roundtrip_over_framing() {
+    let (mut tx, mut rx) = duplex(4096);
+    let data = b"hello stdio\n";
+
+    write_stdio(&mut tx, STDIO_STDERR, data).await.unwrap();
+
+    let framed = read_framed(&mut rx, MAX_FRAME_BYTES).await.unwrap();
+    assert_eq!(framed.kind, KIND_STDIO);
+    let (stream, got) = split_stdio(&framed.body).unwrap();
+    assert_eq!(stream, STDIO_STDERR);
+    assert_eq!(got, data);
+}
+
+#[tokio::test]
+async fn empty_stdio_chunk_is_stdin_eof() {
+    let (mut tx, mut rx) = duplex(128);
+    write_stdio(&mut tx, STDIO_STDIN, &[]).await.unwrap();
+
+    let framed = read_framed(&mut rx, MAX_FRAME_BYTES).await.unwrap();
+    let (stream, got) = split_stdio(&framed.body).unwrap();
+    assert_eq!(stream, STDIO_STDIN);
+    assert!(got.is_empty());
+}
+
+#[tokio::test]
+async fn oversized_stdio_chunk_is_rejected() {
+    let (mut tx, _rx) = duplex(MAX_STDIO_CHUNK * 2);
+    let data = vec![0u8; MAX_STDIO_CHUNK + 1];
+    let err = write_stdio(&mut tx, STDIO_STDIN, &data).await.unwrap_err();
+    assert!(matches!(err, CodecError::MessageTooLarge { .. }));
+
+    let body = [9u8];
+    assert!(matches!(
+        split_stdio(&body),
+        Err(CodecError::BadStdioStream(9))
+    ));
 }
 
 #[tokio::test]

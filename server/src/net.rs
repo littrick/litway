@@ -14,7 +14,7 @@ use std::time::Duration;
 use calloop::channel::Sender;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
@@ -24,14 +24,20 @@ use crate::registry::{AppConfig, AppMeta, AppRegistry, AppState, Frame, SessionI
 use crate::session::SessionManager;
 use crate::traffic::TrafficCounters;
 use litway_protocol::codec::{
-    CodecError, KIND_CONTROL, MAX_FRAME_BYTES, decode_control, read_framed, write_control,
-    write_frame,
+    CodecError, KIND_CONTROL, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR, STDIO_STDIN, STDIO_STDOUT,
+    decode_control, read_framed, split_stdio, write_control, write_frame, write_stdio,
 };
 use litway_protocol::{
     AppId, AppSummary, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg, WindowId,
 };
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// writer 的串行输出事件；LaunchExited 也走这里，保证排在 stdio 之后。
+enum WriterEvent {
+    Stdio { stream: u8, data: Vec<u8> },
+    Control(ServerMsg),
+}
 
 /// 启动 TCP accept 循环。
 pub async fn serve(
@@ -141,6 +147,8 @@ async fn handle_connection(
 
     let (read_half, write_half) = stream.into_split();
     let (control_tx, control_rx) = mpsc::channel(64);
+    // stdio 数据与帧共用 writer，避免并发写导致 framing 交错。
+    let (stdio_tx, stdio_rx) = mpsc::channel(64);
     let traffic = registry.traffic.clone();
 
     let writer = tokio::spawn(writer_loop(
@@ -152,6 +160,7 @@ async fn handle_connection(
         client_id,
         epoch_rx,
         control_rx,
+        stdio_rx,
     ));
 
     let result = reader_loop(
@@ -162,6 +171,7 @@ async fn handle_connection(
         registry,
         client_id,
         control_tx,
+        stdio_tx,
         cmd_tx,
         sessions.clone(),
     )
@@ -185,6 +195,7 @@ async fn reader_loop<R>(
     registry: Arc<AppRegistry>,
     client_id: SessionId,
     control_tx: mpsc::Sender<ServerMsg>,
+    stdio_tx: mpsc::Sender<WriterEvent>,
     cmd_tx: Sender<CompositorCmd>,
     sessions: Option<Arc<SessionManager>>,
 ) -> io::Result<()>
@@ -192,6 +203,8 @@ where
     R: AsyncRead + Unpin,
 {
     let mut pids: Vec<i32> = Vec::new();
+    let mut launched = false;
+    let mut child_stdin: Option<tokio::process::ChildStdin> = None;
 
     loop {
         let framed = match read_framed(&mut reader, MAX_FRAME_BYTES).await {
@@ -202,6 +215,44 @@ where
                 break;
             }
         };
+
+        if framed.kind == KIND_STDIO {
+            let Ok((stream, data)) = split_stdio(&framed.body) else {
+                let _ = control_tx
+                    .send(ServerMsg::Error {
+                        code: litway_protocol::ErrorCode::BadMessage,
+                        message: "bad stdio message".into(),
+                    })
+                    .await;
+                break;
+            };
+            if stream != STDIO_STDIN {
+                let _ = control_tx
+                    .send(ServerMsg::Error {
+                        code: litway_protocol::ErrorCode::BadMessage,
+                        message: "client may only send stdin".into(),
+                    })
+                    .await;
+                break;
+            }
+            if !data.is_empty() {
+                match child_stdin.as_mut() {
+                    Some(stdin) => {
+                        if let Err(error) = stdin.write_all(data).await {
+                            tracing::debug!(%error, "failed to write app stdin");
+                            child_stdin = None;
+                        }
+                    }
+                    None => {
+                        tracing::debug!("app stdin is closed; dropping input");
+                    }
+                }
+            } else {
+                // 空 stdin chunk 表示 client 侧 EOF。
+                child_stdin = None;
+            }
+            continue;
+        }
 
         if framed.kind != KIND_CONTROL {
             let _ = control_tx
@@ -234,6 +285,15 @@ where
                 break;
             }
             ClientMsg::Launch { command } => {
+                if launched {
+                    let _ = control_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::BadMessage,
+                            message: "session already launched".into(),
+                        })
+                        .await;
+                    continue;
+                }
                 let Some(sessions) = &sessions else {
                     let _ = control_tx
                         .send(ServerMsg::Error {
@@ -245,18 +305,47 @@ where
                 };
                 match sessions.launch(client_id, command).await {
                     Ok(mut child) => {
+                        launched = true;
                         let pid = child.id().map(|pid| pid as i32).unwrap_or(0);
                         tracing::info!(client = client_id, pid, "sandbox app spawned");
                         pids.push(pid);
-                        let control = control_tx.clone();
+
+                        child_stdin = child.stdin.take();
+                        let mut relays = Vec::new();
+                        if let Some(stdout) = child.stdout.take() {
+                            relays.push(tokio::spawn(relay_stdio(
+                                stdout,
+                                STDIO_STDOUT,
+                                stdio_tx.clone(),
+                            )));
+                        }
+                        if let Some(stderr) = child.stderr.take() {
+                            relays.push(tokio::spawn(relay_stdio(
+                                stderr,
+                                STDIO_STDERR,
+                                stdio_tx.clone(),
+                            )));
+                        }
+
+                        let exited_tx = stdio_tx.clone();
                         tokio::spawn(async move {
                             let status = child.wait().await;
+                            // 先尽量排空 stdout/stderr，避免 LaunchExited 抢在
+                            // 最后一段输出之前到达 client；孙进程长期占用管道时
+                            // 最多等 1 秒，不阻塞会话退出。
+                            let _ = timeout(Duration::from_secs(1), async {
+                                for relay in relays {
+                                    let _ = relay.await;
+                                }
+                            })
+                            .await;
                             let code = status.ok().and_then(|status| status.code());
-                            let _ = control
-                                .send(ServerMsg::LaunchExited {
+                            // 与 stdio 同队列，writer 按 FIFO 写出。
+                            let _ = exited_tx
+                                .send(WriterEvent::Control(ServerMsg::LaunchExited {
                                     session: client_id,
                                     code,
-                                })
+                                }))
                                 .await;
                         });
                         let _ = control_tx
@@ -482,6 +571,29 @@ where
     Ok(())
 }
 
+/// 把 APP 的 stdout/stderr 读出来，交给 writer 统一写入 TCP。
+async fn relay_stdio<R>(mut reader: R, stream: u8, tx: mpsc::Sender<WriterEvent>)
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let data = buf[..n].to_vec();
+                if tx.send(WriterEvent::Stdio { stream, data }).await.is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, stream, "app stdio read ended");
+                break;
+            }
+        }
+    }
+}
+
 fn summary(app: Arc<AppState>) -> AppSummary {
     let meta = app.meta.lock().expect("app meta poisoned").clone();
     let config = *app.config.lock().expect("app config poisoned");
@@ -520,19 +632,31 @@ async fn writer_loop<W>(
     client_id: SessionId,
     mut epoch_rx: watch::Receiver<u64>,
     mut control_rx: mpsc::Receiver<ServerMsg>,
+    mut stdio_rx: mpsc::Receiver<WriterEvent>,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
     tracing::info!("tcp writer started");
     let mut known: HashMap<AppId, SentState> = HashMap::new();
+    let mut stdio_closed = false;
     let mut traffic_tick = interval(Duration::from_secs(2));
     traffic_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     scan_and_send(&mut writer, &registry, client_id, &mut known).await?;
 
     loop {
         tokio::select! {
-            biased;
+            event = stdio_rx.recv(), if !stdio_closed => {
+                match event {
+                    Some(WriterEvent::Stdio { stream, data }) => {
+                        write_stdio(&mut writer, stream, &data).await.map_err(io_err)?;
+                    }
+                    Some(WriterEvent::Control(msg)) => {
+                        write_control(&mut writer, &msg).await.map_err(io_err)?;
+                    }
+                    None => stdio_closed = true,
+                }
+            }
             msg = control_rx.recv() => {
                 match msg {
                     Some(msg) => write_control(&mut writer, &msg).await.map_err(io_err)?,

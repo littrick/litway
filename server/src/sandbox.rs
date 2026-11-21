@@ -142,10 +142,11 @@ pub async fn spawn(spec: &SandboxSpec) -> io::Result<tokio::process::Child> {
     };
 
     tracing::info!(?spec.env, kind = ?spec.kind, "spawn sandbox command");
+    // stdio 由 server 通过私有协议转发到 client，不能继承 server 的终端。
     command
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
 }
 

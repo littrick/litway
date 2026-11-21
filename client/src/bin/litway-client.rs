@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -164,7 +165,11 @@ fn init_logging() {
     use tracing_subscriber::{EnvFilter, fmt};
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = fmt().with_env_filter(filter).try_init();
+    // stdout 要留给 APP 的直通输出，日志统一写 stderr。
+    let _ = fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 /// TCP 连接 + 本地控制 socket 的常驻逻辑。
@@ -192,13 +197,21 @@ async fn run_network(
         },
     ));
     let reader_task = tokio::spawn(litway_client::net::read_loop(reader_half, state.clone()));
-    let writer_task = tokio::spawn(litway_client::net::write_loop(writer_half, server_rx));
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let writer_task = tokio::spawn(litway_client::net::write_loop(
+        writer_half,
+        server_rx,
+        stdin_rx,
+    ));
 
     if launch {
+        spawn_stdin_relay(stdin_tx);
         launch_tx
             .send(litway_protocol::ClientMsg::Launch { command })
             .await
             .map_err(|_| anyhow::anyhow!("failed to send Launch to server"))?;
+    } else {
+        drop(stdin_tx);
     }
 
     tracing::info!("connected; control socket {}", control_path.display());
@@ -214,6 +227,39 @@ async fn run_network(
     }
     let _ = std::fs::remove_file(&control_path);
     Ok(())
+}
+
+/// 用独立线程读本地 stdin，避免 Tokio blocking 池阻塞进程退出。
+fn spawn_stdin_relay(tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
+    let spawned = std::thread::Builder::new()
+        .name("litway-client-stdin".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut stdin = stdin.lock();
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => {
+                        // 空 chunk 表示 EOF。
+                        let _ = tx.blocking_send(Vec::new());
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        tracing::debug!(%error, "stdin read ended");
+                        break;
+                    }
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "failed to start stdin relay");
+    }
 }
 
 fn spawn_network_thread(

@@ -4,15 +4,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::store::ClientState;
 use litway_protocol::codec::{
-    CodecError, KIND_CONTROL, KIND_FRAME, MAX_FRAME_BYTES, decode_control, read_framed,
-    split_frame, write_control,
+    CodecError, KIND_CONTROL, KIND_FRAME, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR, STDIO_STDIN,
+    STDIO_STDOUT, decode_control, read_framed, split_frame, split_stdio, write_control,
+    write_stdio,
 };
 use litway_protocol::{AppConfig, ClientMsg, Frame, PROTOCOL_VERSION, ServerMsg};
 
@@ -187,20 +188,60 @@ where
                     window.latest.store(Some(frame));
                 }
             }
+            KIND_STDIO => {
+                let (stream, data) = split_stdio(&framed.body).context("bad stdio message")?;
+                match stream {
+                    STDIO_STDOUT => {
+                        let mut out = tokio::io::stdout();
+                        out.write_all(data).await.context("write app stdout")?;
+                        out.flush().await.context("flush app stdout")?;
+                    }
+                    STDIO_STDERR => {
+                        let mut err = tokio::io::stderr();
+                        err.write_all(data).await.context("write app stderr")?;
+                        err.flush().await.context("flush app stderr")?;
+                    }
+                    other => bail!("unexpected stdio stream {other}"),
+                }
+            }
             other => bail!("unexpected message kind {other}"),
         }
     }
 }
 
-/// 把控制命令写入 TCP；接收端关闭时返回 `Ok(())`。
-pub async fn write_loop<W>(mut writer: W, mut rx: mpsc::Receiver<ClientMsg>) -> anyhow::Result<()>
+/// 把控制命令和本地 stdin 写入 TCP；接收端关闭时返回 `Ok(())`。
+pub async fn write_loop<W>(
+    mut writer: W,
+    mut rx: mpsc::Receiver<ClientMsg>,
+    mut stdin_rx: mpsc::Receiver<Vec<u8>>,
+) -> anyhow::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    while let Some(msg) = rx.recv().await {
-        write_control(&mut writer, &msg)
-            .await
-            .context("failed to write control message")?;
+    let mut stdin_open = true;
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some(msg) = msg else { break };
+                write_control(&mut writer, &msg)
+                    .await
+                    .context("failed to write control message")?;
+            }
+            data = stdin_rx.recv(), if stdin_open => {
+                match data {
+                    Some(data) => {
+                        // 空 Vec 表示 client stdin EOF。
+                        write_stdio(&mut writer, STDIO_STDIN, &data)
+                            .await
+                            .context("failed to write app stdin")?;
+                        if data.is_empty() {
+                            stdin_open = false;
+                        }
+                    }
+                    None => stdin_open = false,
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -18,6 +18,18 @@ use super::FrameMeta;
 
 pub const KIND_CONTROL: u8 = 0;
 pub const KIND_FRAME: u8 = 1;
+/// stdio 字节流：body = `[stream: u8][data...]`。
+pub const KIND_STDIO: u8 = 2;
+
+/// client → server：APP 的 stdin。
+pub const STDIO_STDIN: u8 = 0;
+/// server → client：APP 的 stdout。
+pub const STDIO_STDOUT: u8 = 1;
+/// server → client：APP 的 stderr。
+pub const STDIO_STDERR: u8 = 2;
+
+/// 单条 stdio 消息的最大数据量，避免一次分配过大。
+pub const MAX_STDIO_CHUNK: usize = 64 * 1024;
 
 /// Upper bound for a single framed message.
 ///
@@ -43,6 +55,8 @@ pub enum CodecError {
     TrailingBytes(usize),
     #[error("invalid frame dimensions: {width}x{height}")]
     BadDimensions { width: u32, height: u32 },
+    #[error("invalid stdio stream: {0}")]
+    BadStdioStream(u8),
     #[error("pixel length mismatch: declared={declared}, expected={expected}, actual={actual}")]
     PixelLenMismatch {
         declared: u32,
@@ -133,6 +147,40 @@ where
         return Err(CodecError::TrailingBytes(rest.len()));
     }
     Ok(msg)
+}
+
+/// 写一条 stdio 消息；`data` 为空表示 stdin EOF（仅 stdin 方向有效）。
+pub async fn write_stdio<W>(writer: &mut W, stream: u8, data: &[u8]) -> Result<(), CodecError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if stream > STDIO_STDERR {
+        return Err(CodecError::BadStdioStream(stream));
+    }
+    if data.len() > MAX_STDIO_CHUNK {
+        return Err(CodecError::MessageTooLarge {
+            len: 1 + data.len(),
+            max: 1 + MAX_STDIO_CHUNK,
+        });
+    }
+    write_framed(writer, KIND_STDIO, &[stream], data).await
+}
+
+/// 拆出 `kind=2` body 的 stream 与数据。
+pub fn split_stdio(body: &[u8]) -> Result<(u8, &[u8]), CodecError> {
+    let Some((&stream, data)) = body.split_first() else {
+        return Err(CodecError::EmptyMessage);
+    };
+    if stream > STDIO_STDERR {
+        return Err(CodecError::BadStdioStream(stream));
+    }
+    if data.len() > MAX_STDIO_CHUNK {
+        return Err(CodecError::MessageTooLarge {
+            len: body.len(),
+            max: 1 + MAX_STDIO_CHUNK,
+        });
+    }
+    Ok((stream, data))
 }
 
 /// Validate dimensions/format and return the expected pixel byte length.

@@ -3155,10 +3155,12 @@ dependencies = [
  "log",
  "nix 0.30.1",
  "png 0.18.1",
+ "raw-window-handle",
  "tokio",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "windows 0.61.3",
 ]
 
 [[package]]

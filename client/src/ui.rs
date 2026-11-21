@@ -25,6 +25,21 @@ const HEADER_FONT_SIZE: f32 = 14.0;
 /// 窗口内容区仍保持 APP framebuffer 尺寸。
 const HEADER_HEIGHT: f32 = HEADER_FONT_SIZE * 2.0;
 
+/// 标题栏左右内边距。
+const HEADER_PADDING: f32 = 12.0;
+
+/// 全屏时右侧额外留白，避免 4 个按钮贴着屏幕边缘。
+const HEADER_FULLSCREEN_RIGHT_PADDING: f32 = 28.0;
+
+/// 标题栏控制按钮的尺寸。
+const TITLE_BUTTON_SIZE: f32 = 30.0;
+
+/// 标题栏控制按钮的图标字号。
+const TITLE_BUTTON_FONT_SIZE: f32 = 19.0;
+
+/// 全屏图标本身偏大，小一号与其它按钮观感一致。
+const FULLSCREEN_BUTTON_FONT_SIZE: f32 = 15.0;
+
 /// 单个窗口两次上传图像的最小间隔。
 const MIN_UPLOAD_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -544,8 +559,9 @@ impl WindowView {
 }
 
 impl Render for WindowView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let image = self.image.clone();
+        let right_padding = header_right_padding(window);
         div()
             .flex()
             .flex_col()
@@ -565,7 +581,8 @@ impl Render for WindowView {
                     .items_center()
                     .justify_between()
                     .h(px(HEADER_HEIGHT))
-                    .px_3()
+                    .pl(px(HEADER_PADDING))
+                    .pr(px(right_padding))
                     .bg(rgb(0x2a2a2a))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -574,19 +591,20 @@ impl Render for WindowView {
                             // 从右到左：关闭、真全屏、最大化、最小化，每格 22px。
                             let width = f32::from(window.bounds().size.width);
                             let x = f32::from(event.position.x);
-                            if x >= width - 34.0 {
+                            let right = width - header_right_padding(window);
+                            if x >= right - TITLE_BUTTON_SIZE {
                                 this.request_close(window);
                                 cx.stop_propagation();
-                            } else if x >= width - 56.0 {
+                            } else if x >= right - 2.0 * TITLE_BUTTON_SIZE {
                                 window.toggle_fullscreen();
                                 cx.stop_propagation();
-                            } else if x >= width - 78.0 {
-                                window.zoom_window();
+                            } else if x >= right - 3.0 * TITLE_BUTTON_SIZE {
+                                toggle_maximize(window);
                                 cx.stop_propagation();
-                            } else if x >= width - 100.0 {
+                            } else if x >= right - 4.0 * TITLE_BUTTON_SIZE {
                                 window.minimize_window();
                                 cx.stop_propagation();
-                            } else if x <= 12.0 {
+                            } else if x <= HEADER_PADDING {
                                 window.start_window_resize(ResizeEdge::Left);
                                 cx.stop_propagation();
                             }
@@ -616,25 +634,40 @@ impl Render for WindowView {
                             )
                             .child(div().flex_1().text_xs().truncate().child(self.meta_text())),
                     )
-                    .child(title_button("minimize", "–", |window| {
-                        window.minimize_window();
-                    }))
-                    .child(title_button("maximize", "□", |window| {
-                        // 最大化：占满工作区，保留桌面面板/菜单栏。
-                        window.zoom_window();
-                    }))
-                    .child(title_button("fullscreen", "⛶", |window| {
-                        // 真全屏：覆盖桌面面板/菜单栏。
-                        window.toggle_fullscreen();
-                    }))
+                    .child(title_button(
+                        "minimize",
+                        "–",
+                        TITLE_BUTTON_FONT_SIZE,
+                        |window| {
+                            window.minimize_window();
+                        },
+                    ))
+                    .child(title_button(
+                        "maximize",
+                        "□",
+                        TITLE_BUTTON_FONT_SIZE,
+                        |window| {
+                            toggle_maximize(window);
+                        },
+                    ))
+                    .child(title_button(
+                        "fullscreen",
+                        "⛶",
+                        FULLSCREEN_BUTTON_FONT_SIZE,
+                        |window| {
+                            // 真全屏：覆盖桌面面板/菜单栏。
+                            window.toggle_fullscreen();
+                        },
+                    ))
                     .child(
                         div()
                             .id("close")
                             .flex_shrink_0()
-                            .size(px(22.))
+                            .size(px(TITLE_BUTTON_SIZE))
                             .flex()
                             .items_center()
                             .justify_center()
+                            .text_size(px(TITLE_BUTTON_FONT_SIZE))
                             .child("×")
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
@@ -725,20 +758,69 @@ impl Render for WindowView {
 fn title_button(
     id: &'static str,
     label: &'static str,
+    font_size: f32,
     on_press: impl Fn(&mut Window) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
         .flex_shrink_0()
-        .size(px(22.))
+        .size(px(TITLE_BUTTON_SIZE))
         .flex()
         .items_center()
         .justify_center()
+        .text_size(px(font_size))
         .child(label)
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_press(window);
         })
+}
+
+/// 标题栏右侧内边距：全屏时多留一点，避免按钮贴住屏幕边缘。
+fn header_right_padding(window: &Window) -> f32 {
+    if window.is_fullscreen() {
+        HEADER_FULLSCREEN_RIGHT_PADDING
+    } else {
+        HEADER_PADDING
+    }
+}
+
+/// 最大化/还原切换。Windows 的 `zoom_window` 只会最大化，不会还原。
+fn toggle_maximize(window: &mut Window) {
+    if window.is_fullscreen() {
+        window.toggle_fullscreen();
+    } else if window.is_maximized() {
+        restore_window(window);
+    } else {
+        window.zoom_window();
+    }
+}
+
+#[cfg(windows)]
+fn restore_window(window: &mut Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    unsafe {
+        // 必须用 Async 版本：同步 ShowWindow 会在当前 App 借用期间
+        // 派发 WM_SIZE/WM_ACTIVATE，GPUI 回调 Update 失败会刷
+        // "RefCell already borrowed"。
+        let _ = ShowWindowAsync(HWND(win32.hwnd.get() as *mut core::ffi::c_void), SW_RESTORE);
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_window(window: &mut Window) {
+    // 非 Windows 平台 GPUI 未暴露独立还原接口；macOS 的 zoom 本身是
+    // 切换语义，Wayland/X11 保持原行为。
+    window.zoom_window();
 }
 
 /// 标题栏左键按下。

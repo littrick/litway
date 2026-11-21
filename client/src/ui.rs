@@ -415,14 +415,22 @@ impl Render for WindowView {
                         div()
                             .id("title-drag")
                             .flex()
-                            .flex_col()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
                             .flex_1()
                             .w(px(0.))
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.start_window_move();
                             })
-                            .child(div().text_sm().truncate().child(self.title.clone()))
-                            .child(div().text_xs().truncate().child(self.meta_text())),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .truncate()
+                                    .child(self.title.clone()),
+                            )
+                            .child(div().flex_1().text_xs().truncate().child(self.meta_text())),
                     )
                     .child(
                         div()

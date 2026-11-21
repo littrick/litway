@@ -1,4 +1,6 @@
 use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -250,6 +252,11 @@ fn print_res(res: CtlRes) -> anyhow::Result<()> {
 }
 
 /// 初始化 tracing；重复调用安全。
+///
+/// 自己安装 log→tracing 桥（而不是用 `try_init`），以便过滤 GPUI 的
+/// teardown 误报：窗口销毁瞬间 GPUI 仍会把平台事件回调投递给已经移除
+/// 的窗口，其内部 `log_err` 打出 "window not found"。这不是 client 的
+/// 错误，也无助于定位问题。
 fn init_logging() {
     use tracing_subscriber::{EnvFilter, fmt};
 
@@ -257,10 +264,96 @@ fn init_logging() {
     let filter = EnvFilter::try_new(log_filter_spec(&raw))
         .unwrap_or_else(|_| EnvFilter::new("litway_client=info,warn,blade_graphics=warn"));
     // stdout 要留给 APP 的直通输出，日志统一写 stderr。
-    let _ = fmt()
+    let subscriber = fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
-        .try_init();
+        .finish();
+    if tracing::subscriber::set_global_default(subscriber).is_err() {
+        return;
+    }
+    if log::set_boxed_logger(Box::new(GpuiLogFilter {
+        inner: tracing_log::LogTracer::new(),
+    }))
+    .is_ok()
+    {
+        log::set_max_level(log::LevelFilter::Trace);
+    }
+}
+
+/// 只过滤 GPUI 对已移除窗口的 "window not found"，其余日志原样转发。
+struct GpuiLogFilter {
+    inner: tracing_log::LogTracer,
+}
+
+impl log::Log for GpuiLogFilter {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.inner.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !is_gpui_teardown_noise(record) {
+            self.inner.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.inner.flush();
+    }
+}
+
+/// GPUI 销毁窗口时仍会把平台事件回调投递给已经移除的 window，
+/// 内部 `log_err` 打出 "window not found"。只丢弃这一种记录。
+fn is_gpui_teardown_noise(record: &log::Record<'_>) -> bool {
+    record.level() == log::Level::Error
+        && record.file().is_some_and(is_gpui_window_file)
+        && record.args().to_string().starts_with("window not found")
+}
+
+fn is_gpui_window_file(file: &str) -> bool {
+    let file = file.replace('\\', "/");
+    (file.contains("/gpui-") || file.contains("/gpui/")) && file.ends_with("/src/window.rs")
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::*;
+
+    fn record(
+        level: log::Level,
+        file: &'static str,
+        args: std::fmt::Arguments<'static>,
+    ) -> log::Record<'static> {
+        log::Record::builder()
+            .level(level)
+            .file(Some(file))
+            .args(args)
+            .build()
+    }
+
+    #[test]
+    fn only_filters_gpui_window_teardown_noise() {
+        let gpui = r"C:\Users\aws\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\gpui-0.2.2\src\window.rs";
+        assert!(is_gpui_teardown_noise(&record(
+            log::Level::Error,
+            gpui,
+            format_args!("window not found")
+        )));
+        assert!(!is_gpui_teardown_noise(&record(
+            log::Level::Error,
+            gpui,
+            format_args!("renderer lost")
+        )));
+        assert!(!is_gpui_teardown_noise(&record(
+            log::Level::Warn,
+            gpui,
+            format_args!("window not found")
+        )));
+        assert!(!is_gpui_teardown_noise(&record(
+            log::Level::Error,
+            r"C:\tmp\gpui-0.2.2\src\app.rs",
+            format_args!("window not found")
+        )));
+    }
 }
 
 /// 默认过滤规则：未设置 RUST_LOG 时只看 litway；设置了全局 info 时，

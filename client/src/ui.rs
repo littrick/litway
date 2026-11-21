@@ -176,23 +176,6 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                     }
                 }
 
-                // 已关闭但还留着的窗口（系统标题栏关闭）：延迟到这里真正
-                // remove_window，避免在 WM_CLOSE 处理中销毁窗口、让随后
-                // 排队的激活/尺寸消息打到已移除的窗口上。
-                let closed: Vec<WindowId> = windows
-                    .keys()
-                    .copied()
-                    .filter(|id| state.is_window_closed(*id))
-                    .collect();
-                for id in closed {
-                    if let Some(handle) = windows.remove(&id) {
-                        let _ = handle.update(cx, |view, window, _| {
-                            view.drop_image(window);
-                            window.remove_window();
-                        });
-                    }
-                }
-
                 let upload_interval = upload_interval(windows.len());
                 for (id, handle) in &windows {
                     // 自绘 × 已经同步移除窗口，这里只跳过失效句柄。

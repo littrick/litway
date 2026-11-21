@@ -3152,10 +3152,12 @@ dependencies = [
  "gpui",
  "image",
  "litway-protocol",
+ "log",
  "nix 0.30.1",
  "png 0.18.1",
  "tokio",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
 ]
 

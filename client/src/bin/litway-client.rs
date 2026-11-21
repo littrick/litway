@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::bail;
@@ -550,8 +550,38 @@ fn spawn_network_thread(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    ensure_vulkan_fallback();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+/// 无显式 GPU 配置、无 DRI 设备时，自动使用镜像内的 Lavapipe。
+#[cfg(target_os = "linux")]
+fn ensure_vulkan_fallback() {
+    const LAVAPIPE_ICD: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
+    let configured = std::env::var_os("VK_ICD_FILENAMES").is_some_and(|value| !value.is_empty());
+    if should_use_software_vulkan(
+        configured,
+        Path::new("/dev/dri").exists(),
+        Path::new(LAVAPIPE_ICD).exists(),
+    ) {
+        // SAFETY: 在 Tokio/GPUI 启动前调用，此时没有并发读取环境变量的线程。
+        unsafe { std::env::set_var("VK_ICD_FILENAMES", LAVAPIPE_ICD) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_vulkan_fallback() {}
+
+#[cfg(target_os = "linux")]
+fn should_use_software_vulkan(configured: bool, has_dri: bool, has_icd: bool) -> bool {
+    !configured && !has_dri && has_icd
+}
+
+async fn async_main() -> anyhow::Result<()> {
     init_logging();
     let cli = Cli::parse();
     let run_control = run_control_path(&cli.control);
@@ -708,6 +738,19 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::log_filter_spec;
+    #[cfg(target_os = "linux")]
+    use super::should_use_software_vulkan;
+
+    #[test]
+    fn software_vulkan_only_when_needed() {
+        #[cfg(target_os = "linux")]
+        {
+            assert!(should_use_software_vulkan(false, false, true));
+            assert!(!should_use_software_vulkan(true, false, true));
+            assert!(!should_use_software_vulkan(false, true, true));
+            assert!(!should_use_software_vulkan(false, false, false));
+        }
+    }
 
     #[test]
     fn blade_info_is_demoted_by_default() {

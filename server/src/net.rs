@@ -399,7 +399,7 @@ where
 {
     tracing::info!("tcp writer started");
     let mut known: HashMap<AppId, SentState> = HashMap::new();
-    let mut traffic_tick = interval(Duration::from_secs(1));
+    let mut traffic_tick = interval(Duration::from_secs(2));
     traffic_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     scan_and_send(&mut writer, &registry, client_id, &mut known).await?;
 
@@ -414,6 +414,15 @@ where
             }
             _ = traffic_tick.tick() => {
                 let traffic = registry.traffic_snapshot();
+                tracing::info!(
+                    app_to_server = traffic.app_to_server,
+                    server_to_app = traffic.server_to_app,
+                    client_to_server = traffic.client_to_server,
+                    server_to_client = traffic.server_to_client,
+                    system_read = traffic.system_read,
+                    system_write = traffic.system_write,
+                    "流量统计"
+                );
                 write_control(&mut writer, &ServerMsg::Traffic { traffic })
                     .await
                     .map_err(io_err)?;

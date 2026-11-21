@@ -149,6 +149,17 @@ fn shared_frame_types_clone_shares_pixels() {
 }
 
 #[test]
+fn traffic_units_are_adaptive() {
+    assert_eq!(format_bytes(0), "0 B");
+    assert_eq!(format_bytes(1023), "1023 B");
+    assert_eq!(format_bytes(1024), "1.00 KiB");
+    assert_eq!(format_bytes(1536), "1.50 KiB");
+    assert_eq!(format_bytes(1024 * 1024), "1.00 MiB");
+    assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GiB");
+    assert_eq!(format_rate(1536), "1.50 KiB/s");
+}
+
+#[test]
 fn client_msg_postcard_roundtrip() {
     for msg in client_msgs() {
         let bytes = postcard::to_stdvec(&msg).unwrap();

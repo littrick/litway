@@ -852,18 +852,18 @@ where
                 previous_at = now;
                 registry.traffic.store_latest(traffic);
                 tracing::info!(
-                    a2s = traffic.app_to_server,
-                    a2s_bps = traffic.app_to_server_bps,
-                    s2a = traffic.server_to_app,
-                    s2a_bps = traffic.server_to_app_bps,
-                    s2d = traffic.system_write,
-                    s2d_bps = traffic.system_write_bps,
-                    d2s = traffic.system_read,
-                    d2s_bps = traffic.system_read_bps,
-                    s2c = traffic.server_to_client,
-                    s2c_bps = traffic.server_to_client_bps,
-                    c2s = traffic.client_to_server,
-                    c2s_bps = traffic.client_to_server_bps,
+                    a2s = %litway_protocol::format_bytes(traffic.app_to_server),
+                    a2s_rate = %litway_protocol::format_rate(traffic.app_to_server_bps),
+                    s2a = %litway_protocol::format_bytes(traffic.server_to_app),
+                    s2a_rate = %litway_protocol::format_rate(traffic.server_to_app_bps),
+                    s2d = %litway_protocol::format_bytes(traffic.system_write),
+                    s2d_rate = %litway_protocol::format_rate(traffic.system_write_bps),
+                    d2s = %litway_protocol::format_bytes(traffic.system_read),
+                    d2s_rate = %litway_protocol::format_rate(traffic.system_read_bps),
+                    s2c = %litway_protocol::format_bytes(traffic.server_to_client),
+                    s2c_rate = %litway_protocol::format_rate(traffic.server_to_client_bps),
+                    c2s = %litway_protocol::format_bytes(traffic.client_to_server),
+                    c2s_rate = %litway_protocol::format_rate(traffic.client_to_server_bps),
                     "流量统计"
                 );
                 write_control(&mut writer, &ServerMsg::Traffic { traffic })

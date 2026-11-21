@@ -6,7 +6,7 @@ use anyhow::bail;
 use clap::{Parser, Subcommand};
 
 use litway_client::control::{self, ControlContext};
-use litway_protocol::{ClientMsg, CtlReq, CtlRes, TerminalSize};
+use litway_protocol::{ClientMsg, CtlReq, CtlRes, TerminalSize, format_bytes, format_rate};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -147,28 +147,34 @@ fn print_res(res: CtlRes) -> anyhow::Result<()> {
         }
         CtlRes::Traffic(traffic) => {
             println!(
-                "A2S APP→SERVER    {} bytes  {} B/s",
-                traffic.app_to_server, traffic.app_to_server_bps
+                "A2S APP→SERVER    {:>10}  {:>12}",
+                format_bytes(traffic.app_to_server),
+                format_rate(traffic.app_to_server_bps)
             );
             println!(
-                "S2A SERVER→APP    {} bytes  {} B/s",
-                traffic.server_to_app, traffic.server_to_app_bps
+                "S2A SERVER→APP    {:>10}  {:>12}",
+                format_bytes(traffic.server_to_app),
+                format_rate(traffic.server_to_app_bps)
             );
             println!(
-                "S2D SERVER→SYS    {} bytes  {} B/s",
-                traffic.system_write, traffic.system_write_bps
+                "S2D SERVER→SYS    {:>10}  {:>12}",
+                format_bytes(traffic.system_write),
+                format_rate(traffic.system_write_bps)
             );
             println!(
-                "D2S SYS→SERVER    {} bytes  {} B/s",
-                traffic.system_read, traffic.system_read_bps
+                "D2S SYS→SERVER    {:>10}  {:>12}",
+                format_bytes(traffic.system_read),
+                format_rate(traffic.system_read_bps)
             );
             println!(
-                "S2C SERVER→CLIENT {} bytes  {} B/s",
-                traffic.server_to_client, traffic.server_to_client_bps
+                "S2C SERVER→CLIENT {:>10}  {:>12}",
+                format_bytes(traffic.server_to_client),
+                format_rate(traffic.server_to_client_bps)
             );
             println!(
-                "C2S CLIENT→SERVER {} bytes  {} B/s",
-                traffic.client_to_server, traffic.client_to_server_bps
+                "C2S CLIENT→SERVER {:>10}  {:>12}",
+                format_bytes(traffic.client_to_server),
+                format_rate(traffic.client_to_server_bps)
             );
         }
         CtlRes::Ok => println!("ok"),

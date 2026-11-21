@@ -257,6 +257,10 @@ impl RawTerminal {
         // 关闭本地 ECHO/ICANON/ISIG：Ctrl-C 作为 0x03 原样发给远端 PTY，
         // 由远端行规程产生 SIGINT；本地只负责显示远端回显。
         nix::sys::termios::cfmakeraw(&mut raw);
+        // cfmakeraw 会清掉 OPOST，导致 client 自身日志的 '\n' 不回车。
+        // 输入仍保持 raw，仅恢复输出换行处理。
+        raw.output_flags |=
+            nix::sys::termios::OutputFlags::OPOST | nix::sys::termios::OutputFlags::ONLCR;
         nix::sys::termios::tcsetattr(fd, nix::sys::termios::SetArg::TCSANOW, &raw).ok()?;
         Some(Self { original })
     }

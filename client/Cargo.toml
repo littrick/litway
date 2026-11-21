@@ -3,12 +3,9 @@ name = "litway-client"
 version.workspace = true
 edition.workspace = true
 
-[features]
-gpui = ["dep:gpui", "dep:image"]
-
 [dependencies]
-gpui = { version = "0.2.2", optional = true }
-image = { version = "0.25", optional = true }
+gpui = "0.2.2"
+image = "0.25"
 anyhow = "1"
 arc-swap = "1"
 clap = { version = "4", features = ["derive"] }

@@ -32,7 +32,7 @@ enum Command {
         #[arg(long)]
         token: Option<String>,
 
-        /// 为每个 app 打开 GPUI 窗口（需要以 `--features gpui` 构建）。
+        /// 为每个 app 打开 GPUI 窗口。
         #[arg(long)]
         gui: bool,
 
@@ -212,7 +212,6 @@ async fn run_network(
     Ok(())
 }
 
-#[cfg(feature = "gpui")]
 fn spawn_network_thread(
     connect: String,
     token: Option<String>,
@@ -272,25 +271,16 @@ async fn main() -> anyhow::Result<()> {
             );
 
             if *gui {
-                #[cfg(feature = "gpui")]
-                {
-                    let state = Arc::new(litway_client::store::ClientState::new());
-                    spawn_network_thread(
-                        connect.clone(),
-                        token.clone(),
-                        control_path.clone(),
-                        state.clone(),
-                        command.clone(),
-                        !*no_launch,
-                    )?;
-                    return litway_client::ui::run(state, !*no_launch);
-                }
-                #[cfg(not(feature = "gpui"))]
-                {
-                    anyhow::bail!(
-                        "--gui 需要启用 gpui feature：cargo run -p litway-client --features gpui -- run --gui ..."
-                    );
-                }
+                let state = Arc::new(litway_client::store::ClientState::new());
+                spawn_network_thread(
+                    connect.clone(),
+                    token.clone(),
+                    control_path.clone(),
+                    state.clone(),
+                    command.clone(),
+                    !*no_launch,
+                )?;
+                return litway_client::ui::run(state, !*no_launch);
             }
 
             let state = Arc::new(litway_client::store::ClientState::new());

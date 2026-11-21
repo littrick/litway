@@ -7,5 +7,4 @@ pub mod net;
 pub mod png;
 pub mod store;
 
-#[cfg(feature = "gpui")]
 pub mod ui;

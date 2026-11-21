@@ -59,7 +59,7 @@ struct Cli {
     socket_name: String,
 
     /// 沙盒实现；none 仅用于无 user namespace 的开发/测试环境。
-    #[arg(long, value_enum, default_value = "none")]
+    #[arg(long, value_enum, default_value = "unshare")]
     sandbox: SandboxArg,
 
     #[command(subcommand)]

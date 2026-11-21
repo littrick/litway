@@ -96,6 +96,7 @@ async fn app_stdio_is_relayed_both_ways() {
                 "-c".into(),
                 "printf out; printf err >&2; IFS= read -r line; printf 'got:%s' \"$line\"".into(),
             ],
+            tty: None,
         },
     )
     .await

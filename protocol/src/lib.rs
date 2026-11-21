@@ -15,14 +15,26 @@ use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible wire change.
 ///
-/// v4：新增 `kind=2` stdio 字节流。
-pub const PROTOCOL_VERSION: u16 = 4;
+/// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸。
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
 
 /// 每个 xdg_toplevel 的稳定窗口标识。
 pub type WindowId = u64;
+
+/// 远端 PTY 的终端尺寸（字符行列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+impl TerminalSize {
+    /// 常用兜底尺寸。
+    pub const DEFAULT: Self = Self { rows: 24, cols: 80 };
+}
 
 /// app 的展示元信息。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -65,8 +77,17 @@ pub enum ClientMsg {
         token: Option<String>,
     },
     /// 在 server 的 client 沙盒里启动一个 APP。
+    ///
+    /// `tty` 为 `Some` 时使用 PTY（支持 Ctrl-C/Ctrl-Z、行编辑、窗口尺寸）；
+    /// 为 `None` 时使用普通管道，保持重定向/脚本语义。
     Launch {
         command: Vec<String>,
+        tty: Option<TerminalSize>,
+    },
+    /// 本地终端窗口变化；server 更新 PTY winsize 并触发 SIGWINCH。
+    TerminalResize {
+        rows: u16,
+        cols: u16,
     },
     /// 鼠标移动（窗口内坐标）。
     PointerMotion {

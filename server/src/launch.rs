@@ -6,7 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::sandbox::{SandboxKind, SandboxSpec, spawn};
+use litway_protocol::TerminalSize;
+
+use crate::sandbox::{SandboxKind, SandboxSpec, Spawned, spawn};
 
 #[derive(Debug, Clone)]
 pub struct LaunchContext {
@@ -69,14 +71,18 @@ impl LaunchContext {
         Ok(spec)
     }
 
-    pub async fn launch(&self, command: Vec<String>) -> io::Result<tokio::process::Child> {
+    pub async fn launch(
+        &self,
+        command: Vec<String>,
+        tty: Option<TerminalSize>,
+    ) -> io::Result<Spawned> {
         let command = if command.is_empty() {
             self.default_command.clone()
         } else {
             command
         };
         let spec = self.spec(command)?;
-        spawn(&spec).await
+        spawn(&spec, tty).await
     }
 }
 

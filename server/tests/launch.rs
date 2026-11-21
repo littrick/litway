@@ -84,6 +84,7 @@ async fn launch_spawns_command_and_acknowledges() {
         &mut stream,
         &ClientMsg::Launch {
             command: vec!["/bin/true".into()],
+            tty: None,
         },
     )
     .await
@@ -144,6 +145,7 @@ async fn launch_is_rejected_when_disabled() {
         &mut stream,
         &ClientMsg::Launch {
             command: vec!["/bin/true".into()],
+            tty: None,
         },
     )
     .await

@@ -10,11 +10,14 @@
 use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use litway_protocol::TerminalSize;
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
+use nix::pty::{Winsize, openpty};
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::prctl;
 use nix::sys::signal::Signal;
@@ -115,8 +118,17 @@ pub fn sandbox_exec_path() -> io::Result<PathBuf> {
     Ok(dir.join("litway-sandbox-exec"))
 }
 
+/// 启动结果：child 加上可选的 PTY master。
+pub struct Spawned {
+    pub child: tokio::process::Child,
+    pub pty_master: Option<OwnedFd>,
+}
+
 /// 启动沙盒进程。返回值是 helper 的 child；helper 会 exec 成目标 app。
-pub async fn spawn(spec: &SandboxSpec) -> io::Result<tokio::process::Child> {
+///
+/// `tty` 为 `Some` 时分配 PTY，slave 作为 stdin/stdout/stderr，子进程成为
+/// session leader 并取得控制终端；`None` 时使用普通管道。
+pub async fn spawn(spec: &SandboxSpec, tty: Option<TerminalSize>) -> io::Result<Spawned> {
     spec.validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
@@ -141,13 +153,47 @@ pub async fn spawn(spec: &SandboxSpec) -> io::Result<tokio::process::Child> {
         }
     };
 
-    tracing::info!(?spec.env, kind = ?spec.kind, "spawn sandbox command");
-    // stdio 由 server 通过私有协议转发到 client，不能继承 server 的终端。
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut pty_master = None;
+    if let Some(size) = tty {
+        let winsize = Winsize {
+            ws_row: if size.rows == 0 { 24 } else { size.rows },
+            ws_col: if size.cols == 0 { 80 } else { size.cols },
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pair = openpty(Some(&winsize), None)
+            .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
+        let slave_in = pair.slave.try_clone()?;
+        let slave_out = pair.slave.try_clone()?;
+        command
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(pair.slave));
+        // setsid 后把 fd 0 设为控制终端；之后 PTY 的行规程会把 Ctrl-C
+        // 转成 SIGINT 发给前台进程组。
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
+                let rc = nix::libc::ioctl(0, nix::libc::TIOCSCTTY, 0);
+                if rc < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        pty_master = Some(pair.master);
+    } else {
+        // stdio 由 server 通过私有协议转发到 client，不能继承 server 的终端。
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+
+    tracing::info!(?spec.env, kind = ?spec.kind, pty = pty_master.is_some(), "spawn sandbox command");
+    let child = command.spawn()?;
+    Ok(Spawned { child, pty_master })
 }
 
 /// 在 helper 进程内执行实际的 namespace/mount 设置并 exec 目标。

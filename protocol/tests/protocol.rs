@@ -20,6 +20,14 @@ fn client_msgs() -> Vec<ClientMsg> {
         },
         ClientMsg::Launch {
             command: vec!["/bin/demo".into(), "--mode".into(), "blocks".into()],
+            tty: Some(TerminalSize {
+                rows: 40,
+                cols: 120,
+            }),
+        },
+        ClientMsg::TerminalResize {
+            rows: 50,
+            cols: 132,
         },
         ClientMsg::PointerMotion {
             window: 1,

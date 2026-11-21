@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,8 +13,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use calloop::channel::Sender;
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -37,6 +40,57 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 enum WriterEvent {
     Stdio { stream: u8, data: Vec<u8> },
     Control(ServerMsg),
+}
+
+/// APP 的输入端：普通管道或 PTY master。
+enum AppInput {
+    Pipe(tokio::process::ChildStdin),
+    Pty(AsyncFd<OwnedFd>),
+}
+
+impl AppInput {
+    async fn write(&mut self, mut data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Pipe(stdin) => stdin.write_all(data).await,
+            Self::Pty(fd) => {
+                while !data.is_empty() {
+                    let mut guard = fd.writable().await?;
+                    match guard.try_io(|inner| {
+                        nix::unistd::write(inner, data)
+                            .map_err(|error| io::Error::from_raw_os_error(error as i32))
+                    }) {
+                        Ok(Ok(0)) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "pty write returned 0",
+                            ));
+                        }
+                        Ok(Ok(n)) => data = &data[n..],
+                        Ok(Err(error)) => return Err(error),
+                        Err(_would_block) => continue,
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
+        let Self::Pty(fd) = self else {
+            return Ok(());
+        };
+        let winsize = nix::libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { nix::libc::ioctl(fd.as_raw_fd(), nix::libc::TIOCSWINSZ, &winsize) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 /// 启动 TCP accept 循环。
@@ -204,7 +258,7 @@ where
 {
     let mut pids: Vec<i32> = Vec::new();
     let mut launched = false;
-    let mut child_stdin: Option<tokio::process::ChildStdin> = None;
+    let mut child_stdin: Option<AppInput> = None;
 
     loop {
         let framed = match read_framed(&mut reader, MAX_FRAME_BYTES).await {
@@ -238,7 +292,7 @@ where
             if !data.is_empty() {
                 match child_stdin.as_mut() {
                     Some(stdin) => {
-                        if let Err(error) = stdin.write_all(data).await {
+                        if let Err(error) = stdin.write(data).await {
                             tracing::debug!(%error, "failed to write app stdin");
                             child_stdin = None;
                         }
@@ -248,7 +302,11 @@ where
                     }
                 }
             } else {
-                // 空 stdin chunk 表示 client 侧 EOF。
+                // 空 stdin chunk 表示 client 侧 EOF。PTY 下发送 EOT，
+                // 让行规程产生 EOF；管道直接关闭写端。
+                if let Some(input @ AppInput::Pty(_)) = child_stdin.as_mut() {
+                    let _ = input.write(&[0x04]).await;
+                }
                 child_stdin = None;
             }
             continue;
@@ -284,7 +342,7 @@ where
                     .await;
                 break;
             }
-            ClientMsg::Launch { command } => {
+            ClientMsg::Launch { command, tty } => {
                 if launched {
                     let _ = control_tx
                         .send(ServerMsg::Error {
@@ -303,29 +361,67 @@ where
                         .await;
                     continue;
                 };
-                match sessions.launch(client_id, command).await {
-                    Ok(mut child) => {
+                match sessions.launch(client_id, command, tty).await {
+                    Ok(spawned) => {
+                        let mut child = spawned.child;
+                        let pty_ready = match spawned.pty_master {
+                            Some(master) => match split_pty(master) {
+                                Ok((read, write)) => {
+                                    child_stdin = Some(AppInput::Pty(write));
+                                    Ok(vec![tokio::spawn(relay_pty(
+                                        read,
+                                        STDIO_STDOUT,
+                                        stdio_tx.clone(),
+                                    ))])
+                                }
+                                Err(error) => Err(error),
+                            },
+                            None => {
+                                child_stdin = child.stdin.take().map(AppInput::Pipe);
+                                let mut relays = Vec::new();
+                                if let Some(stdout) = child.stdout.take() {
+                                    relays.push(tokio::spawn(relay_stdio(
+                                        stdout,
+                                        STDIO_STDOUT,
+                                        stdio_tx.clone(),
+                                    )));
+                                }
+                                if let Some(stderr) = child.stderr.take() {
+                                    relays.push(tokio::spawn(relay_stdio(
+                                        stderr,
+                                        STDIO_STDERR,
+                                        stdio_tx.clone(),
+                                    )));
+                                }
+                                Ok(relays)
+                            }
+                        };
+
+                        let relays = match pty_ready {
+                            Ok(relays) => relays,
+                            Err(error) => {
+                                tracing::warn!(client = client_id, %error, "failed to set up pty");
+                                let _ = child.start_kill();
+                                let _ = control_tx
+                                    .send(ServerMsg::Error {
+                                        code: ErrorCode::Internal,
+                                        message: format!("pty setup failed: {error}"),
+                                    })
+                                    .await;
+                                child_stdin = None;
+                                continue;
+                            }
+                        };
+
                         launched = true;
                         let pid = child.id().map(|pid| pid as i32).unwrap_or(0);
-                        tracing::info!(client = client_id, pid, "sandbox app spawned");
+                        tracing::info!(
+                            client = client_id,
+                            pid,
+                            pty = matches!(&child_stdin, Some(AppInput::Pty(_))),
+                            "sandbox app spawned"
+                        );
                         pids.push(pid);
-
-                        child_stdin = child.stdin.take();
-                        let mut relays = Vec::new();
-                        if let Some(stdout) = child.stdout.take() {
-                            relays.push(tokio::spawn(relay_stdio(
-                                stdout,
-                                STDIO_STDOUT,
-                                stdio_tx.clone(),
-                            )));
-                        }
-                        if let Some(stderr) = child.stderr.take() {
-                            relays.push(tokio::spawn(relay_stdio(
-                                stderr,
-                                STDIO_STDERR,
-                                stdio_tx.clone(),
-                            )));
-                        }
 
                         let exited_tx = stdio_tx.clone();
                         tokio::spawn(async move {
@@ -549,6 +645,16 @@ where
                     })
                     .await;
             }
+            ClientMsg::TerminalResize { rows, cols } => {
+                if rows == 0 || cols == 0 {
+                    continue;
+                }
+                if let Some(input) = &child_stdin
+                    && let Err(error) = input.resize(rows, cols)
+                {
+                    tracing::debug!(%error, "failed to resize pty");
+                }
+            }
             ClientMsg::ListApps => {
                 let apps = registry.list().into_iter().map(summary).collect();
                 let _ = control_tx.send(ServerMsg::Apps { apps }).await;
@@ -569,6 +675,60 @@ where
         }
     }
     Ok(())
+}
+
+fn nonblocking(fd: OwnedFd) -> io::Result<OwnedFd> {
+    let flags = fcntl(&fd, FcntlArg::F_GETFL)
+        .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
+    let flags = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+    fcntl(&fd, FcntlArg::F_SETFL(flags))
+        .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
+    Ok(fd)
+}
+
+/// 为读、写各复制一份 nonblocking master fd。
+fn split_pty(master: OwnedFd) -> io::Result<(AsyncFd<OwnedFd>, AsyncFd<OwnedFd>)> {
+    let read = nonblocking(master.try_clone()?)?;
+    let write = nonblocking(master)?;
+    // OwnedFd 在 AsyncFd 生命周期内保持有效，满足 register 的安全约束。
+    let read = unsafe { AsyncFd::register(read) }.map_err(io::Error::from)?;
+    let write = unsafe { AsyncFd::register(write) }.map_err(io::Error::from)?;
+    Ok((read, write))
+}
+
+/// 读 PTY master；slave 全部关闭时 Linux 返回 EIO。
+async fn relay_pty(read: AsyncFd<OwnedFd>, stream: u8, tx: mpsc::Sender<WriterEvent>) {
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let mut guard = match read.readable().await {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::debug!(%error, "pty readable failed");
+                break;
+            }
+        };
+        let result = guard.try_io(|inner| {
+            nix::unistd::read(inner, &mut buf)
+                .map_err(|error| io::Error::from_raw_os_error(error as i32))
+        });
+        match result {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                let data = buf[..n].to_vec();
+                if tx.send(WriterEvent::Stdio { stream, data }).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Err(error)) if error.raw_os_error() == Some(nix::errno::Errno::EIO as i32) => {
+                break;
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "pty read ended");
+                break;
+            }
+            Err(_would_block) => continue,
+        }
+    }
 }
 
 /// 把 APP 的 stdout/stderr 读出来，交给 writer 统一写入 TCP。

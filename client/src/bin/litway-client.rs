@@ -6,7 +6,7 @@ use anyhow::bail;
 use clap::{Parser, Subcommand};
 
 use litway_client::control::{self, ControlContext};
-use litway_protocol::{CtlReq, CtlRes};
+use litway_protocol::{ClientMsg, CtlReq, CtlRes, TerminalSize};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -183,9 +183,14 @@ async fn run_network(
 ) -> anyhow::Result<()> {
     let stream = litway_client::net::connect(connect, token).await?;
 
+    // 交互式终端才启用 PTY；管道/重定向/--no-launch 保持原样。
+    let terminal = if launch { RawTerminal::enable() } else { None };
+    let tty = terminal.as_ref().map(RawTerminal::size);
+
     let (reader_half, writer_half) = stream.into_split();
     let (server_tx, server_rx) = tokio::sync::mpsc::channel(16);
     let launch_tx = server_tx.clone();
+    let resize_tx = server_tx.clone();
     state.set_input_sender(server_tx.clone());
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let control_task = tokio::spawn(control::serve(
@@ -206,8 +211,11 @@ async fn run_network(
 
     if launch {
         spawn_stdin_relay(stdin_tx);
+        if tty.is_some() {
+            spawn_resize_relay(resize_tx);
+        }
         launch_tx
-            .send(litway_protocol::ClientMsg::Launch { command })
+            .send(ClientMsg::Launch { command, tty })
             .await
             .map_err(|_| anyhow::anyhow!("failed to send Launch to server"))?;
     } else {
@@ -228,6 +236,99 @@ async fn run_network(
     let _ = std::fs::remove_file(&control_path);
     Ok(())
 }
+
+/// 本地终端 raw mode 守卫；drop 时恢复原 termios。
+#[cfg(unix)]
+struct RawTerminal {
+    original: nix::sys::termios::Termios,
+}
+
+#[cfg(unix)]
+impl RawTerminal {
+    fn enable() -> Option<Self> {
+        use std::io::IsTerminal;
+
+        if !std::io::stdin().is_terminal() {
+            return None;
+        }
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(0) };
+        let original = nix::sys::termios::tcgetattr(fd).ok()?;
+        let mut raw = original.clone();
+        // 关闭本地 ECHO/ICANON/ISIG：Ctrl-C 作为 0x03 原样发给远端 PTY，
+        // 由远端行规程产生 SIGINT；本地只负责显示远端回显。
+        nix::sys::termios::cfmakeraw(&mut raw);
+        nix::sys::termios::tcsetattr(fd, nix::sys::termios::SetArg::TCSANOW, &raw).ok()?;
+        Some(Self { original })
+    }
+
+    fn size(&self) -> TerminalSize {
+        terminal_size()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(0) };
+        let _ =
+            nix::sys::termios::tcsetattr(fd, nix::sys::termios::SetArg::TCSANOW, &self.original);
+    }
+}
+
+#[cfg(unix)]
+fn terminal_size() -> TerminalSize {
+    let mut winsize: nix::libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { nix::libc::ioctl(0, nix::libc::TIOCGWINSZ, &mut winsize) };
+    if rc == 0 && winsize.ws_row > 0 && winsize.ws_col > 0 {
+        TerminalSize {
+            rows: winsize.ws_row,
+            cols: winsize.ws_col,
+        }
+    } else {
+        TerminalSize::DEFAULT
+    }
+}
+
+#[cfg(not(unix))]
+struct RawTerminal;
+
+#[cfg(not(unix))]
+impl RawTerminal {
+    fn enable() -> Option<Self> {
+        None
+    }
+
+    fn size(&self) -> TerminalSize {
+        TerminalSize::DEFAULT
+    }
+}
+
+#[cfg(unix)]
+fn spawn_resize_relay(tx: tokio::sync::mpsc::Sender<ClientMsg>) {
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let Ok(mut sig) = signal(SignalKind::window_change()) else {
+            return;
+        };
+        while sig.recv().await.is_some() {
+            let size = terminal_size();
+            if tx
+                .send(ClientMsg::TerminalResize {
+                    rows: size.rows,
+                    cols: size.cols,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_resize_relay(_tx: tokio::sync::mpsc::Sender<ClientMsg>) {}
 
 /// 用独立线程读本地 stdin，避免 Tokio blocking 池阻塞进程退出。
 fn spawn_stdin_relay(tx: tokio::sync::mpsc::Sender<Vec<u8>>) {

@@ -11,10 +11,12 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use litway_protocol::TerminalSize;
+
 use crate::compositor::{WaylandHandle, start_owned};
 use crate::launch::LaunchContext;
 use crate::registry::{AppConfig, AppRegistry, SessionId};
-use crate::sandbox::SandboxKind;
+use crate::sandbox::{SandboxKind, Spawned};
 
 pub struct SessionManager {
     root: PathBuf,
@@ -114,7 +116,8 @@ impl SessionManager {
         &self,
         client_id: SessionId,
         command: Vec<String>,
-    ) -> io::Result<tokio::process::Child> {
+        tty: Option<TerminalSize>,
+    ) -> io::Result<Spawned> {
         self.ensure(client_id)?;
         let launch = {
             let sessions = self.sessions.lock().expect("sessions poisoned");
@@ -123,7 +126,7 @@ impl SessionManager {
                 .map(|session| session.launch.clone())
                 .ok_or_else(|| io::Error::other("session missing"))?
         };
-        launch.launch(command).await
+        launch.launch(command, tty).await
     }
 
     pub fn remove(&self, client_id: SessionId) {

@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 
-use litway_server::launch::LaunchContext;
 use litway_server::sandbox::SandboxKind;
+use litway_server::session::SessionManager;
 use litway_server::{AppConfig, AppRegistry, WaylandHandle, start};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -158,21 +158,27 @@ async fn main() -> Result<()> {
     let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli)?;
     let cmd_tx = handle.command_sender();
 
-    let launch = Arc::new(LaunchContext {
-        runtime_dir: runtime_dir.clone(),
-        wayland_display: cli.socket_name.clone(),
-        sandbox: cli.sandbox.into(),
-        ro_binds: Vec::new(),
-        allow_net: false,
-        allow_dri: false,
-    });
+    let sessions = Arc::new(SessionManager::new(
+        runtime_dir.clone(),
+        registry.clone(),
+        AppConfig {
+            width: cli.width,
+            height: cli.height,
+            fps: cli.fps,
+        },
+        cli.sandbox.into(),
+        Vec::new(),
+        false,
+        false,
+    ));
 
     let tcp = TcpListener::bind(&cli.listen)
         .await
         .with_context(|| format!("failed to bind {}", cli.listen))?;
     tracing::info!(listen = %cli.listen, "tcp listening");
 
-    let server = litway_server::net::serve(tcp, registry, cli.token.clone(), cmd_tx, Some(launch));
+    let server =
+        litway_server::net::serve(tcp, registry, cli.token.clone(), cmd_tx, Some(sessions));
     tokio::pin!(server);
 
     match &cli.command {

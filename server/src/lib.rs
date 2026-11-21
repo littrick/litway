@@ -5,6 +5,7 @@ pub mod launch;
 pub mod net;
 pub mod registry;
 pub mod sandbox;
+pub mod session;
 pub mod traffic;
 
 pub use compositor::{WaylandHandle, start};

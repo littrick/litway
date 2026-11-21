@@ -8,7 +8,7 @@ use wayland_server::Resource;
 use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use wayland_server::protocol::wl_output;
 
-use crate::registry::{AppConfig, AppRegistry};
+use crate::registry::{AppConfig, AppRegistry, SessionId};
 use litway_protocol::AppId;
 
 use super::CompositorCmd;
@@ -26,7 +26,10 @@ pub(super) struct AppHandles {
 /// 传给 `wayland-server` 请求处理器的全局状态。
 pub(super) struct CompositorState {
     pub registry: Arc<AppRegistry>,
-    pub next_app: AppId,
+    /// 本 compositor 归属的 client；legacy 全局 compositor 为 None。
+    pub owner: Option<SessionId>,
+    /// 本 compositor 的命令发送端，写入新 AppState。
+    pub cmd_tx: calloop::channel::Sender<CompositorCmd>,
     pub default_config: AppConfig,
     /// xdg-shell configure 使用的单调 serial。
     pub configure_serial: AtomicU32,
@@ -189,9 +192,11 @@ mod tests {
         let registry = Arc::new(AppRegistry::new());
         registry.add(1, AppConfig::default());
         let surface = Arc::new(Mutex::new(SurfaceState::new(1, Some(registry.clone()))));
+        let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
         let state = CompositorState {
             registry: registry.clone(),
-            next_app: 2,
+            owner: None,
+            cmd_tx,
             default_config: AppConfig::default(),
             configure_serial: AtomicU32::new(0),
             surfaces: Mutex::new(vec![surface]),

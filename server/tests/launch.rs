@@ -7,9 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use litway_protocol::codec::{MAX_FRAME_BYTES, decode_control, read_framed, write_control};
 use litway_protocol::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
 use litway_server::compositor::CompositorCmd;
-use litway_server::launch::LaunchContext;
 use litway_server::sandbox::SandboxKind;
-use litway_server::{AppRegistry, net::serve};
+use litway_server::session::SessionManager;
+use litway_server::{AppConfig, AppRegistry, net::serve};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Duration, timeout};
 
@@ -46,15 +46,22 @@ async fn launch_spawns_command_and_acknowledges() {
     let addr = listener.local_addr().unwrap();
     let registry = Arc::new(AppRegistry::new());
     let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
-    let launch = Arc::new(LaunchContext {
-        runtime_dir: dir.clone(),
-        wayland_display: "litway-0".into(),
-        sandbox: SandboxKind::None,
-        ro_binds: Vec::new(),
-        allow_net: false,
-        allow_dri: false,
-    });
-    tokio::spawn(serve(listener, registry, None, cmd_tx, Some(launch)));
+    let sessions = Arc::new(SessionManager::new(
+        dir.clone(),
+        registry.clone(),
+        AppConfig::default(),
+        SandboxKind::None,
+        Vec::new(),
+        false,
+        false,
+    ));
+    tokio::spawn(serve(
+        listener,
+        registry,
+        None,
+        cmd_tx,
+        Some(sessions.clone()),
+    ));
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
     write_control(
@@ -79,12 +86,23 @@ async fn launch_spawns_command_and_acknowledges() {
     )
     .await
     .unwrap();
-    assert!(matches!(
-        next_msg(&mut stream).await,
-        ServerMsg::LaunchAccepted { session: 0 }
-    ));
+    let session = match next_msg(&mut stream).await {
+        ServerMsg::LaunchAccepted { session } => session,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(sessions.runtime_dir(session).is_some());
 
     drop(stream);
+    for _ in 0..100 {
+        if sessions.runtime_dir(session).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        sessions.runtime_dir(session).is_none(),
+        "session should be removed after disconnect"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

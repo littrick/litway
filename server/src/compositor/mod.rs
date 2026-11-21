@@ -27,7 +27,7 @@ use calloop::{EventLoop, Interest, Mode, PostAction};
 use wayland_server::backend::ClientData;
 use wayland_server::{Display, DisplayHandle};
 
-use crate::registry::{AppConfig, AppRegistry};
+use crate::registry::{AppConfig, AppRegistry, SessionId};
 use litway_protocol::AppId;
 
 use state::{AppClientData, CompositorState};
@@ -98,9 +98,13 @@ impl LoopData {
         loop {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
-                    let app_id = self.state.next_app;
-                    self.state.next_app = self.state.next_app.wrapping_add(1);
-                    self.state.registry.add(app_id, self.state.default_config);
+                    let app_id = self.state.registry.alloc_app_id();
+                    self.state.registry.add_owned(
+                        app_id,
+                        self.state.default_config,
+                        self.state.owner,
+                        Some(self.state.cmd_tx.clone()),
+                    );
 
                     let wayland_stream = match relay::spawn_relay(
                         stream,
@@ -149,14 +153,32 @@ pub fn start(
     registry: Arc<AppRegistry>,
     default_config: AppConfig,
 ) -> io::Result<WaylandHandle> {
+    start_owned(listener, registry, default_config, None)
+}
+
+/// 启动一个归属某个 client 的 compositor；`None` 表示 legacy 全局 compositor。
+pub fn start_owned(
+    listener: UnixListener,
+    registry: Arc<AppRegistry>,
+    default_config: AppConfig,
+    owner: Option<SessionId>,
+) -> io::Result<WaylandHandle> {
     type Ready = Result<(Ping, Arc<AtomicBool>), String>;
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Ready>(1);
     let (cmd_tx, cmd_rx) = calloop::channel::channel::<CompositorCmd>();
+    let thread_cmd_tx = cmd_tx.clone();
 
     let join = std::thread::Builder::new()
         .name("litway-wayland".into())
-        .spawn(
-            move || match init(listener, registry, default_config, cmd_rx) {
+        .spawn(move || {
+            match init(
+                listener,
+                registry,
+                default_config,
+                owner,
+                thread_cmd_tx,
+                cmd_rx,
+            ) {
                 Ok((mut event_loop, mut data, ping, stop_flag)) => {
                     let _ = ready_tx.send(Ok((ping, stop_flag.clone())));
                     while !stop_flag.load(Ordering::Acquire) {
@@ -170,8 +192,8 @@ pub fn start(
                     tracing::error!(%error, "failed to initialize wayland loop");
                     let _ = ready_tx.send(Err(error));
                 }
-            },
-        )?;
+            }
+        })?;
 
     match ready_rx.recv() {
         Ok(Ok((ping, stop_flag))) => Ok(WaylandHandle {
@@ -205,6 +227,8 @@ fn init(
     listener: UnixListener,
     registry: Arc<AppRegistry>,
     default_config: AppConfig,
+    owner: Option<SessionId>,
+    cmd_tx: calloop::channel::Sender<CompositorCmd>,
     cmd_rx: calloop::channel::Channel<CompositorCmd>,
 ) -> InitResult {
     listener
@@ -279,7 +303,8 @@ fn init(
         display,
         state: CompositorState {
             registry,
-            next_app: 1,
+            owner,
+            cmd_tx,
             default_config,
             configure_serial: AtomicU32::new(0),
             surfaces: Mutex::new(Vec::new()),

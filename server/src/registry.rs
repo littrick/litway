@@ -9,8 +9,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use arc_swap::ArcSwapOption;
 use tokio::sync::watch;
 
+use crate::compositor::CompositorCmd;
 use crate::traffic::TrafficCounters;
 use litway_protocol::AppId;
+
+/// server 内部 client 标识；每个 TCP 连接一个。
+pub type SessionId = u64;
 
 // 兼容旧调用点：共享类型已经下沉到 protocol，但 server 内部与测试仍可从
 // registry 引用。
@@ -20,6 +24,10 @@ pub use litway_protocol::{AppConfig, AppMeta, Frame};
 #[derive(Debug)]
 pub struct AppState {
     pub id: AppId,
+    /// 该 app 属于哪个 client 会话；`None` 为 legacy/全局 app。
+    pub owner: Option<SessionId>,
+    /// 用于把动态配置送回该 app 所属的 compositor 线程。
+    pub cmd_tx: Option<calloop::channel::Sender<CompositorCmd>>,
     pub meta: Mutex<AppMeta>,
     pub config: Mutex<AppConfig>,
     pub latest: ArcSwapOption<Frame>,
@@ -27,9 +35,16 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn new(id: AppId, config: AppConfig) -> Self {
+    fn new(
+        id: AppId,
+        config: AppConfig,
+        owner: Option<SessionId>,
+        cmd_tx: Option<calloop::channel::Sender<CompositorCmd>>,
+    ) -> Self {
         Self {
             id,
+            owner,
+            cmd_tx,
             meta: Mutex::new(AppMeta::default()),
             config: Mutex::new(config),
             latest: ArcSwapOption::empty(),
@@ -45,6 +60,7 @@ impl AppState {
 /// 所有 app 的注册表，同时承载 TCP 侧的变更通知。
 pub struct AppRegistry {
     apps: RwLock<BTreeMap<AppId, Arc<AppState>>>,
+    next_app: AtomicU64,
     epoch: watch::Sender<u64>,
     pub traffic: Arc<TrafficCounters>,
 }
@@ -54,9 +70,15 @@ impl AppRegistry {
         let (epoch, _) = watch::channel(0);
         Self {
             apps: RwLock::new(BTreeMap::new()),
+            next_app: AtomicU64::new(1),
             epoch,
             traffic: Arc::new(TrafficCounters::default()),
         }
+    }
+
+    /// 全局唯一的 app id；多个 per-client compositor 共用。
+    pub fn alloc_app_id(&self) -> AppId {
+        self.next_app.fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn traffic_snapshot(&self) -> litway_protocol::Traffic {
@@ -74,7 +96,17 @@ impl AppRegistry {
     }
 
     pub fn add(&self, id: AppId, config: AppConfig) -> Arc<AppState> {
-        let state = Arc::new(AppState::new(id, config));
+        self.add_owned(id, config, None, None)
+    }
+
+    pub fn add_owned(
+        &self,
+        id: AppId,
+        config: AppConfig,
+        owner: Option<SessionId>,
+        cmd_tx: Option<calloop::channel::Sender<CompositorCmd>>,
+    ) -> Arc<AppState> {
+        let state = Arc::new(AppState::new(id, config, owner, cmd_tx));
         self.apps
             .write()
             .expect("app registry poisoned")
@@ -110,6 +142,14 @@ impl AppRegistry {
             .values()
             .cloned()
             .collect()
+    }
+
+    pub fn remove_owner(&self, owner: SessionId) {
+        self.apps
+            .write()
+            .expect("app registry poisoned")
+            .retain(|_, app| app.owner != Some(owner));
+        self.bump();
     }
 
     pub fn ids(&self) -> Vec<AppId> {

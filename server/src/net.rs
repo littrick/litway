@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -17,8 +18,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::compositor::CompositorCmd;
-use crate::launch::SharedLaunchContext;
-use crate::registry::{AppConfig, AppMeta, AppRegistry, AppState, Frame};
+use crate::registry::{AppConfig, AppMeta, AppRegistry, AppState, Frame, SessionId};
+use crate::session::SessionManager;
 use crate::traffic::TrafficCounters;
 use litway_protocol::codec::{
     CodecError, KIND_CONTROL, MAX_FRAME_BYTES, decode_control, read_framed, write_control,
@@ -26,22 +27,27 @@ use litway_protocol::codec::{
 };
 use litway_protocol::{AppId, AppSummary, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg};
 
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// 启动 TCP accept 循环。
 pub async fn serve(
     listener: TcpListener,
     registry: Arc<AppRegistry>,
     token: Option<String>,
     cmd_tx: Sender<CompositorCmd>,
-    launch: Option<SharedLaunchContext>,
+    sessions: Option<Arc<SessionManager>>,
 ) -> io::Result<()> {
     loop {
         let (stream, addr) = listener.accept().await?;
         let registry = registry.clone();
         let token = token.clone();
         let cmd_tx = cmd_tx.clone();
-        let launch = launch.clone();
+        let sessions = sessions.clone();
+        let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, registry, token, cmd_tx, launch).await {
+            if let Err(error) =
+                handle_connection(stream, client_id, registry, token, cmd_tx, sessions).await
+            {
                 tracing::info!(%addr, %error, "tcp 连接结束");
             }
         });
@@ -50,10 +56,11 @@ pub async fn serve(
 
 async fn handle_connection(
     mut stream: TcpStream,
+    client_id: SessionId,
     registry: Arc<AppRegistry>,
     token: Option<String>,
     cmd_tx: Sender<CompositorCmd>,
-    launch: Option<SharedLaunchContext>,
+    sessions: Option<Arc<SessionManager>>,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
 
@@ -138,6 +145,7 @@ async fn handle_connection(
             traffic: traffic.clone(),
         },
         registry.clone(),
+        client_id,
         epoch_rx,
         control_rx,
     ));
@@ -148,12 +156,16 @@ async fn handle_connection(
             traffic,
         },
         registry,
+        client_id,
         control_tx,
         cmd_tx,
-        launch,
+        sessions.clone(),
     )
     .await;
     writer.abort();
+    if let Some(sessions) = &sessions {
+        sessions.remove(client_id);
+    }
     result
 }
 
@@ -167,9 +179,10 @@ where
 async fn reader_loop<R>(
     mut reader: R,
     registry: Arc<AppRegistry>,
+    client_id: SessionId,
     control_tx: mpsc::Sender<ServerMsg>,
     cmd_tx: Sender<CompositorCmd>,
-    launch: Option<SharedLaunchContext>,
+    sessions: Option<Arc<SessionManager>>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -217,7 +230,7 @@ where
                 break;
             }
             ClientMsg::Launch { command } => {
-                let Some(launch) = &launch else {
+                let Some(sessions) = &sessions else {
                     let _ = control_tx
                         .send(ServerMsg::Error {
                             code: ErrorCode::BadMessage,
@@ -226,16 +239,16 @@ where
                         .await;
                     continue;
                 };
-                match launch.launch(command).await {
+                match sessions.launch(client_id, command).await {
                     Ok(child) => {
-                        tracing::info!(pid = child.id(), "sandbox app spawned");
+                        tracing::info!(client = client_id, pid = child.id(), "sandbox app spawned");
                         children.push(child);
                         let _ = control_tx
-                            .send(ServerMsg::LaunchAccepted { session: 0 })
+                            .send(ServerMsg::LaunchAccepted { session: client_id })
                             .await;
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "failed to launch sandbox app");
+                        tracing::warn!(client = client_id, %error, "failed to launch sandbox app");
                         let _ = control_tx
                             .send(ServerMsg::Error {
                                 code: ErrorCode::Internal,
@@ -280,7 +293,11 @@ where
                 *app_state.config.lock().expect("app config poisoned") =
                     AppConfig { width, height, fps };
                 registry.bump();
-                let _ = cmd_tx.send(CompositorCmd::ApplyConfig(app));
+                if let Some(cmd_tx) = &app_state.cmd_tx {
+                    let _ = cmd_tx.send(CompositorCmd::ApplyConfig(app));
+                } else {
+                    let _ = cmd_tx.send(CompositorCmd::ApplyConfig(app));
+                }
                 let _ = control_tx
                     .send(ServerMsg::AppConfig {
                         app,
@@ -336,6 +353,7 @@ struct SentState {
 async fn writer_loop<W>(
     mut writer: W,
     registry: Arc<AppRegistry>,
+    client_id: SessionId,
     mut epoch_rx: watch::Receiver<u64>,
     mut control_rx: mpsc::Receiver<ServerMsg>,
 ) -> io::Result<()>
@@ -346,7 +364,7 @@ where
     let mut known: HashMap<AppId, SentState> = HashMap::new();
     let mut traffic_tick = interval(Duration::from_secs(1));
     traffic_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    scan_and_send(&mut writer, &registry, &mut known).await?;
+    scan_and_send(&mut writer, &registry, client_id, &mut known).await?;
 
     loop {
         tokio::select! {
@@ -367,7 +385,7 @@ where
                 if changed.is_err() {
                     break;
                 }
-                scan_and_send(&mut writer, &registry, &mut known).await?;
+                scan_and_send(&mut writer, &registry, client_id, &mut known).await?;
             }
         }
     }
@@ -428,12 +446,17 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
 async fn scan_and_send<W>(
     writer: &mut W,
     registry: &AppRegistry,
+    client_id: SessionId,
     known: &mut HashMap<AppId, SentState>,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    let apps = registry.list();
+    let apps: Vec<_> = registry
+        .list()
+        .into_iter()
+        .filter(|app| app.owner.is_none() || app.owner == Some(client_id))
+        .collect();
     let mut current: HashMap<AppId, SentState> = HashMap::with_capacity(apps.len());
 
     for app in apps {

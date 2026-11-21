@@ -51,6 +51,17 @@ enum Command {
     /// Show the latest traffic snapshot pushed by the server.
     Traffic,
 
+    /// Configure a single window's size/fps.
+    ConfigureWindow {
+        window: u64,
+        #[arg(long)]
+        width: u32,
+        #[arg(long)]
+        height: u32,
+        #[arg(long)]
+        fps: u16,
+    },
+
     /// Inject a keyboard event into a window (testing/remote control).
     Key {
         window: u64,
@@ -299,6 +310,24 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Traffic => {
             let res = control::request(&control_path, CtlReq::Traffic).await?;
+            print_res(res)?;
+        }
+        Command::ConfigureWindow {
+            window,
+            width,
+            height,
+            fps,
+        } => {
+            let res = control::request(
+                &control_path,
+                CtlReq::ConfigureWindow {
+                    window: *window,
+                    width: *width,
+                    height: *height,
+                    fps: *fps,
+                },
+            )
+            .await?;
             print_res(res)?;
         }
         Command::Key {

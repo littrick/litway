@@ -269,6 +269,32 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
                 }
             }
         }
+        CtlReq::ConfigureWindow {
+            window,
+            width,
+            height,
+            fps,
+        } => {
+            if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+                return CtlRes::Err(format!("invalid size {width}x{height}"));
+            }
+            if !(1..=MAX_FPS).contains(&fps) {
+                return CtlRes::Err(format!("invalid fps {fps}"));
+            }
+            match ctx
+                .server_tx
+                .send(ClientMsg::ConfigureWindow {
+                    window,
+                    width,
+                    height,
+                    fps,
+                })
+                .await
+            {
+                Ok(()) => CtlRes::Ok,
+                Err(error) => CtlRes::Err(format!("failed to forward window config: {error}")),
+            }
+        }
         CtlReq::Pointer {
             window,
             x,

@@ -275,6 +275,13 @@ pub enum CtlReq {
         height: u32,
         fps: u16,
     },
+    /// 调整单个窗口的分辨率/fps。
+    ConfigureWindow {
+        window: WindowId,
+        width: u32,
+        height: u32,
+        fps: u16,
+    },
     /// 向某个窗口注入一次鼠标按键（主要用于测试/远程控制）。
     Pointer {
         window: WindowId,

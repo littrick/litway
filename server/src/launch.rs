@@ -36,6 +36,17 @@ impl LaunchContext {
         }
 
         let mut ro_binds = self.ro_binds.clone();
+        // 命令本身以及 argv 中出现的绝对路径都只读 bind，支持 env/wrapper。
+        for arg in &command {
+            let path = Path::new(arg);
+            if path.is_absolute()
+                && path.exists()
+                && let Some(parent) = path.parent()
+                && !ro_binds.iter().any(|bound| bound == parent)
+            {
+                ro_binds.push(parent.to_path_buf());
+            }
+        }
         if let Some(parent) = program.parent()
             && !ro_binds.iter().any(|path| path == parent)
         {

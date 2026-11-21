@@ -79,6 +79,13 @@ pub enum ClientMsg {
         button: u32,
         pressed: bool,
     },
+    /// 键盘事件；keycode 使用 Linux evdev keycode。
+    KeyEvent {
+        window: WindowId,
+        keycode: u32,
+        pressed: bool,
+        modifiers: u32,
+    },
     /// Suggest a size/fps for an app. The app may ignore it.
     Configure {
         app: AppId,
@@ -275,6 +282,13 @@ pub enum CtlReq {
         y: f32,
         button: u32,
         pressed: bool,
+    },
+    /// 向某个窗口注入一次键盘事件。
+    Key {
+        window: WindowId,
+        keycode: u32,
+        pressed: bool,
+        modifiers: u32,
     },
     /// 返回 client 最近一次从 server 收到的流量快照。
     Traffic,

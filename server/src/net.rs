@@ -299,6 +299,24 @@ where
                     );
                 }
             }
+            ClientMsg::KeyEvent {
+                window,
+                keycode,
+                pressed,
+                modifiers,
+            } => {
+                if let Some(sessions) = &sessions {
+                    sessions.send_cmd(
+                        client_id,
+                        CompositorCmd::KeyEvent {
+                            window,
+                            keycode,
+                            pressed,
+                            modifiers,
+                        },
+                    );
+                }
+            }
             ClientMsg::Configure {
                 app,
                 width,

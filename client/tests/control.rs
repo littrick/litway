@@ -344,3 +344,32 @@ async fn pointer_forwards_to_server_channel() {
         }
     ));
 }
+
+#[tokio::test]
+async fn key_forwards_to_server_channel() {
+    let mut h = Harness::start().await;
+    let mut rx = h.take_rx();
+    assert_eq!(
+        h.request(CtlReq::Key {
+            window: 7,
+            keycode: 30,
+            pressed: true,
+            modifiers: 1,
+        })
+        .await,
+        CtlRes::Ok
+    );
+    let msg = timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("key forward timeout")
+        .expect("channel closed");
+    assert!(matches!(
+        msg,
+        ClientMsg::KeyEvent {
+            window: 7,
+            keycode: 30,
+            pressed: true,
+            modifiers: 1,
+        }
+    ));
+}

@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, Context, ImageSource, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage, SharedString, Window,
-    WindowBounds, WindowHandle, WindowOptions, div, img, point, prelude::*, px, rgb, size,
+    App, Application, Bounds, Context, FocusHandle, ImageSource, IntoElement, KeyDownEvent,
+    KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, RenderImage, SharedString, Window, WindowBounds, WindowHandle, WindowOptions,
+    div, img, point, prelude::*, px, rgb, size,
 };
 use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId};
 
@@ -66,11 +67,12 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                         ..Default::default()
                     };
                     match cx.open_window(options, move |_, cx| {
-                        cx.new(|_| WindowView::new(view_state, id, slot))
+                        cx.new(|cx| WindowView::new(view_state, id, slot, cx))
                     }) {
                         Ok(handle) => {
                             let _ = handle.update(cx, |view, window, _| {
                                 window.set_window_title(&view.title());
+                                window.focus(&view.focus_handle);
                             });
                             windows.insert(id, handle);
                             tracing::info!(window = id, "opened GPUI window");
@@ -121,10 +123,16 @@ struct WindowView {
     applied_size: (u32, u32),
     resize_grace: Instant,
     last_requested: Option<(u32, u32)>,
+    focus_handle: FocusHandle,
 }
 
 impl WindowView {
-    fn new(state: Arc<ClientState>, window: WindowId, slot: Arc<WindowSlot>) -> Self {
+    fn new(
+        state: Arc<ClientState>,
+        window: WindowId,
+        slot: Arc<WindowSlot>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let title = window_title(window, &slot);
         let mut view = Self {
             state,
@@ -136,6 +144,7 @@ impl WindowView {
             applied_size: slot.size(),
             resize_grace: Instant::now() + Duration::from_millis(300),
             last_requested: None,
+            focus_handle: cx.focus_handle(),
         };
         view.refresh();
         view
@@ -192,6 +201,31 @@ impl WindowView {
 
     fn title(&self) -> String {
         self.title.to_string()
+    }
+
+    fn key(&self, key: &str, pressed: bool, modifiers: Modifiers) {
+        let Some(keycode) = keycode_for_key(key) else {
+            return;
+        };
+        let mut mask = 0;
+        if modifiers.shift {
+            mask |= 1;
+        }
+        if modifiers.control {
+            mask |= 4;
+        }
+        if modifiers.alt {
+            mask |= 8;
+        }
+        if modifiers.platform {
+            mask |= 64;
+        }
+        self.state.send_input(ClientMsg::KeyEvent {
+            window: self.window,
+            keycode,
+            pressed,
+            modifiers: mask,
+        });
     }
 
     fn pointer(&self, position: Point<Pixels>, button: Option<MouseButton>, pressed: bool) {
@@ -257,6 +291,13 @@ impl Render for WindowView {
             .size_full()
             .bg(rgb(0x181818))
             .text_color(rgb(0xeeeeee))
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
+                this.key(&event.keystroke.key, true, event.keystroke.modifiers);
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                this.key(&event.keystroke.key, false, event.keystroke.modifiers);
+            }))
             .child(
                 div()
                     .flex()
@@ -300,6 +341,64 @@ impl Render for WindowView {
                     }),
             )
     }
+}
+
+fn keycode_for_key(key: &str) -> Option<u32> {
+    let code = match key {
+        "a" => 30,
+        "b" => 48,
+        "c" => 46,
+        "d" => 32,
+        "e" => 18,
+        "f" => 33,
+        "g" => 34,
+        "h" => 35,
+        "i" => 23,
+        "j" => 36,
+        "k" => 37,
+        "l" => 38,
+        "m" => 50,
+        "n" => 49,
+        "o" => 24,
+        "p" => 25,
+        "q" => 16,
+        "r" => 19,
+        "s" => 31,
+        "t" => 20,
+        "u" => 22,
+        "v" => 47,
+        "w" => 17,
+        "x" => 45,
+        "y" => 21,
+        "z" => 44,
+        "1" => 2,
+        "2" => 3,
+        "3" => 4,
+        "4" => 5,
+        "5" => 6,
+        "6" => 7,
+        "7" => 8,
+        "8" => 9,
+        "9" => 10,
+        "0" => 11,
+        "return" | "enter" => 28,
+        "escape" => 1,
+        "backspace" => 14,
+        "tab" => 15,
+        "space" => 57,
+        "left" => 105,
+        "right" => 106,
+        "up" => 103,
+        "down" => 108,
+        "home" => 102,
+        "end" => 107,
+        "pageup" => 104,
+        "pagedown" => 109,
+        "insert" => 110,
+        "delete" => 111,
+        _ => return None,
+    };
+    Some(code)
 }
 
 fn window_title(window: WindowId, slot: &WindowSlot) -> SharedString {

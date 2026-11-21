@@ -55,6 +55,12 @@ pub enum CompositorCmd {
         button: u32,
         pressed: bool,
     },
+    KeyEvent {
+        window: litway_protocol::WindowId,
+        keycode: u32,
+        pressed: bool,
+        modifiers: u32,
+    },
     ApplyWindowConfig {
         window: litway_protocol::WindowId,
         width: u32,

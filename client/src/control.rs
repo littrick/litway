@@ -291,6 +291,24 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
                 Err(error) => CtlRes::Err(format!("failed to forward pointer: {error}")),
             }
         }
+        CtlReq::Key {
+            window,
+            keycode,
+            pressed,
+            modifiers,
+        } => match ctx
+            .server_tx
+            .send(ClientMsg::KeyEvent {
+                window,
+                keycode,
+                pressed,
+                modifiers,
+            })
+            .await
+        {
+            Ok(()) => CtlRes::Ok,
+            Err(error) => CtlRes::Err(format!("failed to forward key: {error}")),
+        },
         CtlReq::Traffic => {
             let before = ctx.state.traffic_epoch();
             if ctx.server_tx.send(ClientMsg::GetTraffic).await.is_err() {

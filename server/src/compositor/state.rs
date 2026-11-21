@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel};
 use wayland_server::Resource;
 use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
-use wayland_server::protocol::{wl_output, wl_pointer, wl_surface};
+use wayland_server::protocol::{wl_keyboard, wl_output, wl_pointer, wl_surface};
 
 use crate::registry::{AppConfig, AppRegistry, SessionId};
 use litway_protocol::AppId;
@@ -23,6 +23,8 @@ pub(super) struct AppHandles {
     pub toplevel: Option<xdg_toplevel::XdgToplevel>,
     pub pointer: Option<wl_pointer::WlPointer>,
     pub pointer_window: Option<litway_protocol::WindowId>,
+    pub keyboard: Option<wl_keyboard::WlKeyboard>,
+    pub keyboard_window: Option<litway_protocol::WindowId>,
 }
 
 /// 传给 `wayland-server` 请求处理器的全局状态。
@@ -62,6 +64,12 @@ impl CompositorState {
                 button,
                 pressed,
             } => self.pointer_motion(window, x, y, Some((button, pressed))),
+            CompositorCmd::KeyEvent {
+                window,
+                keycode,
+                pressed,
+                modifiers,
+            } => self.key_event(window, keycode, pressed, modifiers),
             CompositorCmd::ApplyWindowConfig {
                 window,
                 width,
@@ -81,6 +89,51 @@ impl CompositorState {
                 self.apply_window_config(window, width, height, fps);
             }
         }
+    }
+
+    fn key_event(
+        &self,
+        window: litway_protocol::WindowId,
+        keycode: u32,
+        pressed: bool,
+        modifiers: u32,
+    ) {
+        let Some((app_id, surface)) = self
+            .window_surfaces
+            .lock()
+            .expect("window surfaces poisoned")
+            .get(&window)
+            .cloned()
+        else {
+            return;
+        };
+        let mut apps = self.apps.lock().expect("app handles poisoned");
+        let Some(handles) = apps.get_mut(&app_id) else {
+            return;
+        };
+        let Some(keyboard) = &handles.keyboard else {
+            return;
+        };
+        let serial = self.next_configure_serial();
+        if handles.keyboard_window != Some(window) {
+            keyboard.enter(serial, &surface, Vec::new());
+            handles.keyboard_window = Some(window);
+        }
+        keyboard.modifiers(serial, modifiers, 0, 0, 0);
+        let state = if pressed {
+            wl_keyboard::KeyState::Pressed
+        } else {
+            wl_keyboard::KeyState::Released
+        };
+        keyboard.key(serial, 0, keycode, state);
+        tracing::debug!(
+            window,
+            app = app_id,
+            keycode,
+            pressed,
+            modifiers,
+            "injected key"
+        );
     }
 
     fn apply_window_config(

@@ -51,6 +51,17 @@ enum Command {
     /// Show the latest traffic snapshot pushed by the server.
     Traffic,
 
+    /// Inject a keyboard event into a window (testing/remote control).
+    Key {
+        window: u64,
+        #[arg(long)]
+        keycode: u32,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        pressed: bool,
+        #[arg(long, default_value_t = 0)]
+        modifiers: u32,
+    },
+
     /// Inject a pointer press/release into a window (testing/remote control).
     Pointer {
         window: u64,
@@ -288,6 +299,24 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Traffic => {
             let res = control::request(&control_path, CtlReq::Traffic).await?;
+            print_res(res)?;
+        }
+        Command::Key {
+            window,
+            keycode,
+            pressed,
+            modifiers,
+        } => {
+            let res = control::request(
+                &control_path,
+                CtlReq::Key {
+                    window: *window,
+                    keycode: *keycode,
+                    pressed: *pressed,
+                    modifiers: *modifiers,
+                },
+            )
+            .await?;
             print_res(res)?;
         }
         Command::Pointer {

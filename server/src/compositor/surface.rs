@@ -48,7 +48,7 @@ pub(super) struct PendingFrame {
 }
 
 impl SurfaceState {
-    fn new(app_id: AppId, registry: Option<Arc<AppRegistry>>) -> Self {
+    pub(super) fn new(app_id: AppId, registry: Option<Arc<AppRegistry>>) -> Self {
         Self {
             app_id,
             registry,

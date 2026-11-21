@@ -82,8 +82,28 @@ impl CompositorState {
         );
     }
 
+    /// 清理已从 registry 消失的 app 对应的 surface 与资源句柄。
+    fn cleanup_missing(&self) {
+        self.surfaces
+            .lock()
+            .expect("surfaces poisoned")
+            .retain(|surface| {
+                let state = surface.lock().expect("surface poisoned");
+                state
+                    .registry
+                    .as_ref()
+                    .is_some_and(|registry| registry.get(state.app_id).is_some())
+            });
+
+        self.apps
+            .lock()
+            .expect("app handles poisoned")
+            .retain(|app, _| self.registry.get(*app).is_some());
+    }
+
     /// 按每个 app 的 fps 发布 pending 帧并发送 frame callback。
     pub(super) fn tick_surfaces(&self) {
+        self.cleanup_missing();
         let surfaces = self.surfaces.lock().expect("surfaces poisoned").clone();
 
         for surface in surfaces {
@@ -157,5 +177,34 @@ impl ClientData for AppClientData {
             ?reason,
             "wayland client disconnected"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_removes_surfaces_and_handles_for_missing_apps() {
+        let registry = Arc::new(AppRegistry::new());
+        registry.add(1, AppConfig::default());
+        let surface = Arc::new(Mutex::new(SurfaceState::new(1, Some(registry.clone()))));
+        let state = CompositorState {
+            registry: registry.clone(),
+            next_app: 2,
+            default_config: AppConfig::default(),
+            configure_serial: AtomicU32::new(0),
+            surfaces: Mutex::new(vec![surface]),
+            apps: Mutex::new(HashMap::from([(1, AppHandles::default())])),
+        };
+
+        state.cleanup_missing();
+        assert_eq!(state.surfaces.lock().unwrap().len(), 1);
+        assert_eq!(state.apps.lock().unwrap().len(), 1);
+
+        registry.remove(1);
+        state.cleanup_missing();
+        assert!(state.surfaces.lock().unwrap().is_empty());
+        assert!(state.apps.lock().unwrap().is_empty());
     }
 }

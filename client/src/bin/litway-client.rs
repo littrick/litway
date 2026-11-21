@@ -53,9 +53,6 @@ enum Command {
     /// List known applications.
     List,
 
-    /// Show per-session/app/window frame and traffic metrics.
-    Metrics,
-
     /// Show the latest traffic snapshot pushed by the server.
     Traffic,
 
@@ -610,10 +607,6 @@ async fn main() -> anyhow::Result<()> {
             let res = control::request(&query_control, CtlReq::Traffic).await?;
             print_res(res)?;
             // traffic 同时给出 session/app/window 详细指标。
-            let res = control::request(&query_control, CtlReq::Metrics).await?;
-            print_res(res)?;
-        }
-        Command::Metrics => {
             let res = control::request(&query_control, CtlReq::Metrics).await?;
             print_res(res)?;
         }

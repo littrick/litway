@@ -45,6 +45,10 @@ pub(super) struct CompositorState {
     pub window_surfaces: Mutex<HashMap<litway_protocol::WindowId, (AppId, wl_surface::WlSurface)>>,
     /// window → xdg_toplevel，用于发送 close。
     pub window_toplevels: Mutex<HashMap<litway_protocol::WindowId, xdg_toplevel::XdgToplevel>>,
+    /// 全局 pointer focus；切换窗口/APP 前必须先给旧 surface 发 leave。
+    pub pointer_focus: Mutex<Option<(AppId, litway_protocol::WindowId)>>,
+    /// 全局 keyboard focus，处理方式同 pointer。
+    pub keyboard_focus: Mutex<Option<(AppId, litway_protocol::WindowId)>>,
 }
 
 impl CompositorState {
@@ -120,6 +124,37 @@ impl CompositorState {
         else {
             return;
         };
+        let serial = self.next_configure_serial();
+        let previous = *self.keyboard_focus.lock().expect("keyboard focus poisoned");
+        if previous != Some((app_id, window)) {
+            if let Some((old_app, old_window)) = previous {
+                let old_surface = self
+                    .window_surfaces
+                    .lock()
+                    .expect("window surfaces poisoned")
+                    .get(&old_window)
+                    .map(|(_, surface)| surface.clone());
+                let mut apps = self.apps.lock().expect("app handles poisoned");
+                if let Some(old_handles) = apps.get_mut(&old_app) {
+                    if let Some(keyboard) = &old_handles.keyboard
+                        && let Some(old_surface) = old_surface
+                    {
+                        keyboard.leave(serial, &old_surface);
+                    }
+                    old_handles.keyboard_window = None;
+                }
+            }
+            let mut apps = self.apps.lock().expect("app handles poisoned");
+            let Some(handles) = apps.get_mut(&app_id) else {
+                return;
+            };
+            let Some(keyboard) = &handles.keyboard else {
+                return;
+            };
+            keyboard.enter(serial, &surface, Vec::new());
+            handles.keyboard_window = Some(window);
+            *self.keyboard_focus.lock().expect("keyboard focus poisoned") = Some((app_id, window));
+        }
         let mut apps = self.apps.lock().expect("app handles poisoned");
         let Some(handles) = apps.get_mut(&app_id) else {
             return;
@@ -127,11 +162,6 @@ impl CompositorState {
         let Some(keyboard) = &handles.keyboard else {
             return;
         };
-        let serial = self.next_configure_serial();
-        if handles.keyboard_window != Some(window) {
-            keyboard.enter(serial, &surface, Vec::new());
-            handles.keyboard_window = Some(window);
-        }
         keyboard.modifiers(serial, modifiers, 0, 0, 0);
         let state = if pressed {
             wl_keyboard::KeyState::Pressed
@@ -194,6 +224,39 @@ impl CompositorState {
         else {
             return;
         };
+        let serial = self.next_configure_serial();
+        // Wayland 要求切换 surface 前先给旧 surface 发 leave；否则 Qt 等
+        // 客户端会报 "wl_pointer.enter before leave"。
+        let previous = *self.pointer_focus.lock().expect("pointer focus poisoned");
+        if previous != Some((app_id, window)) {
+            if let Some((old_app, old_window)) = previous {
+                let old_surface = self
+                    .window_surfaces
+                    .lock()
+                    .expect("window surfaces poisoned")
+                    .get(&old_window)
+                    .map(|(_, surface)| surface.clone());
+                let mut apps = self.apps.lock().expect("app handles poisoned");
+                if let Some(old_handles) = apps.get_mut(&old_app) {
+                    if let Some(pointer) = &old_handles.pointer
+                        && let Some(old_surface) = old_surface
+                    {
+                        pointer.leave(serial, &old_surface);
+                    }
+                    old_handles.pointer_window = None;
+                }
+            }
+            let mut apps = self.apps.lock().expect("app handles poisoned");
+            let Some(handles) = apps.get_mut(&app_id) else {
+                return;
+            };
+            let Some(pointer) = &handles.pointer else {
+                return;
+            };
+            pointer.enter(serial, &surface, x as f64, y as f64);
+            handles.pointer_window = Some(window);
+            *self.pointer_focus.lock().expect("pointer focus poisoned") = Some((app_id, window));
+        }
         let mut apps = self.apps.lock().expect("app handles poisoned");
         let Some(handles) = apps.get_mut(&app_id) else {
             return;
@@ -201,11 +264,6 @@ impl CompositorState {
         let Some(pointer) = &handles.pointer else {
             return;
         };
-        let serial = self.next_configure_serial();
-        if handles.pointer_window != Some(window) {
-            pointer.enter(serial, &surface, x as f64, y as f64);
-            handles.pointer_window = Some(window);
-        }
         pointer.motion(0, x as f64, y as f64);
         if let Some((button, pressed)) = button {
             let state = if pressed {
@@ -384,6 +442,8 @@ mod tests {
             apps: Mutex::new(HashMap::from([(1, AppHandles::default())])),
             window_surfaces: Mutex::new(HashMap::new()),
             window_toplevels: Mutex::new(HashMap::new()),
+            pointer_focus: Mutex::new(None),
+            keyboard_focus: Mutex::new(None),
         };
 
         state.cleanup_missing();

@@ -261,6 +261,26 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
                     .lock()
                     .expect("window surfaces poisoned")
                     .remove(&data.window);
+                // surface 即将失效，清掉 focus，避免后续 leave 打到已销毁对象。
+                if state
+                    .pointer_focus
+                    .lock()
+                    .expect("pointer focus poisoned")
+                    .is_some_and(|(_, window)| window == data.window)
+                {
+                    *state.pointer_focus.lock().expect("pointer focus poisoned") = None;
+                }
+                if state
+                    .keyboard_focus
+                    .lock()
+                    .expect("keyboard focus poisoned")
+                    .is_some_and(|(_, window)| window == data.window)
+                {
+                    *state
+                        .keyboard_focus
+                        .lock()
+                        .expect("keyboard focus poisoned") = None;
+                }
                 app.remove_window(data.window);
                 if let Some(registry) = &data.registry {
                     registry.bump();

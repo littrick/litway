@@ -127,9 +127,28 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                         cx.new(|cx| WindowView::new(view_state, id, slot, cx))
                     }) {
                         Ok(handle) => {
-                            let _ = handle.update(cx, |view, window, _| {
+                            let close_state = state.clone();
+                            let _ = handle.update(cx, |view, window, cx| {
                                 window.set_window_title(&view.title());
                                 window.focus(&view.focus_handle);
+                                // 系统标题栏关闭（Windows 关闭按钮 / Alt+F4）与自绘
+                                // × 效果一致：请求 server 向 APP 发
+                                // xdg_toplevel.close，并标记窗口已关闭。
+                                // 否则本地窗口被平台直接销毁，远端 APP 收不到
+                                // close，进程会一直挂着。
+                                window.on_window_should_close(cx, move |_window, _cx| {
+                                    if !close_state.is_window_closed(id) {
+                                        close_state
+                                            .send_input(ClientMsg::CloseWindow { window: id });
+                                        close_state.mark_window_closed(id);
+                                    }
+                                    // 标记 closed 后先吞掉这次 WM_CLOSE，
+                                    // 由 UI 循环下一拍再 remove_window。这样窗口
+                                    // 销毁前排队里的激活/尺寸消息仍能落到有效
+                                    // 窗口上，不会触发 GPUI 内部
+                                    // "window not found" 报错。
+                                    false
+                                });
                             });
                             windows.insert(id, handle);
                             tracing::info!(window = id, "opened GPUI window");
@@ -140,8 +159,46 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                     }
                 }
 
+                // 已关闭但还留着的窗口（系统标题栏关闭）：延迟到这里真正
+                // remove_window，避免在 WM_CLOSE 处理中销毁窗口、让随后
+                // 排队的激活/尺寸消息打到已移除的窗口上。
+                let closed: Vec<WindowId> = windows
+                    .keys()
+                    .copied()
+                    .filter(|id| state.is_window_closed(*id))
+                    .collect();
+                for id in closed {
+                    if let Some(handle) = windows.remove(&id) {
+                        let _ = handle.update(cx, |view, window, _| {
+                            view.drop_image(window);
+                            window.remove_window();
+                        });
+                    }
+                }
+
+                // 已关闭但还留着的窗口（系统标题栏关闭）：延迟到这里真正
+                // remove_window，避免在 WM_CLOSE 处理中销毁窗口、让随后
+                // 排队的激活/尺寸消息打到已移除的窗口上。
+                let closed: Vec<WindowId> = windows
+                    .keys()
+                    .copied()
+                    .filter(|id| state.is_window_closed(*id))
+                    .collect();
+                for id in closed {
+                    if let Some(handle) = windows.remove(&id) {
+                        let _ = handle.update(cx, |view, window, _| {
+                            view.drop_image(window);
+                            window.remove_window();
+                        });
+                    }
+                }
+
                 let upload_interval = upload_interval(windows.len());
                 for (id, handle) in &windows {
+                    // 自绘 × 已经同步移除窗口，这里只跳过失效句柄。
+                    if state.is_window_closed(*id) {
+                        continue;
+                    }
                     if handle
                         .update(cx, |view, window, cx| {
                             let mut changed = view.refresh(Some(window), upload_interval);

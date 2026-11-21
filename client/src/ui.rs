@@ -19,6 +19,7 @@ use crate::store::{ClientState, WindowSlot};
 
 /// 启动 GPUI 主循环。调用方应在主线程调用，tokio 网络任务在后台运行。
 pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()> {
+    let final_state = state.clone();
     Application::new().run(move |cx: &mut App| {
         let state = state.clone();
         cx.spawn(async move |cx| {
@@ -27,6 +28,11 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
             let mut empty_since: Option<std::time::Instant> = None;
             loop {
                 let current = state.windows();
+                if exit_when_empty && let Some(error) = state.launch_error() {
+                    tracing::error!(%error, "launch failed; exiting client");
+                    let _ = cx.update(|cx| cx.quit());
+                    return;
+                }
                 if exit_when_empty && state.launch_exited() {
                     tracing::info!(
                         code = state.launch_code(),
@@ -110,6 +116,9 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
 
         cx.activate(true);
     });
+    if let Some(error) = final_state.launch_error() {
+        anyhow::bail!(error);
+    }
     Ok(())
 }
 

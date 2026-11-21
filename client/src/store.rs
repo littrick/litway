@@ -81,6 +81,7 @@ pub struct ClientState {
     launch_exited: AtomicBool,
     launch_code: AtomicI32,
     launch_notify: tokio::sync::Notify,
+    launch_error: Mutex<Option<String>>,
     traffic: ArcSwap<Traffic>,
     traffic_epoch: AtomicU64,
 }
@@ -94,6 +95,7 @@ impl Default for ClientState {
             launch_exited: AtomicBool::new(false),
             launch_code: AtomicI32::new(0),
             launch_notify: tokio::sync::Notify::new(),
+            launch_error: Mutex::new(None),
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
         }
@@ -172,6 +174,18 @@ impl ClientState {
             .store(code.unwrap_or(-1), Ordering::Release);
         self.launch_exited.store(true, Ordering::Release);
         self.launch_notify.notify_one();
+    }
+
+    pub fn set_launch_error(&self, error: String) {
+        *self.launch_error.lock().expect("launch error poisoned") = Some(error);
+        self.launch_notify.notify_one();
+    }
+
+    pub fn launch_error(&self) -> Option<String> {
+        self.launch_error
+            .lock()
+            .expect("launch error poisoned")
+            .clone()
     }
 
     pub fn launch_exited(&self) -> bool {

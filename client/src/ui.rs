@@ -27,6 +27,9 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
         // GPUI 在最后一个窗口移除后会返回；若 Launch 仍存活，等待新窗口
         // 出现后重新启动 Application。
         std::thread::sleep(Duration::from_millis(50));
+        if let Some(error) = state.connection_error() {
+            anyhow::bail!(error);
+        }
         if let Some(error) = state.launch_error() {
             anyhow::bail!(error);
         }
@@ -58,6 +61,11 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                         code = state.launch_code(),
                         "launch process exited; exiting client"
                     );
+                    let _ = cx.update(|cx| cx.quit());
+                    return;
+                }
+                if let Some(error) = state.connection_error() {
+                    tracing::error!(%error, "server connection closed; exiting client");
                     let _ = cx.update(|cx| cx.quit());
                     return;
                 }
@@ -140,6 +148,9 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
 /// 等一个未被用户关闭的远端窗口；Launch 退出时返回 false。
 fn wait_for_window(state: &ClientState, exit_when_empty: bool) -> bool {
     loop {
+        if state.connection_error().is_some() {
+            return false;
+        }
         if exit_when_empty && (state.launch_exited() || state.launch_error().is_some()) {
             return false;
         }

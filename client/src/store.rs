@@ -80,6 +80,8 @@ pub struct ClientState {
     input_tx: Mutex<Option<tokio::sync::mpsc::Sender<ClientMsg>>>,
     /// 已经在本地关闭的窗口；GPUI 重启后不能把这些窗口重新打开。
     closed_windows: Mutex<BTreeSet<WindowId>>,
+    /// server 连接已断开的原因；GUI 主循环据此退出。
+    connection_error: Mutex<Option<String>>,
     launch_exited: AtomicBool,
     launch_code: AtomicI32,
     launch_notify: tokio::sync::Notify,
@@ -95,6 +97,7 @@ impl Default for ClientState {
             windows: RwLock::new(BTreeMap::new()),
             input_tx: Mutex::new(None),
             closed_windows: Mutex::new(BTreeSet::new()),
+            connection_error: Mutex::new(None),
             launch_exited: AtomicBool::new(false),
             launch_code: AtomicI32::new(0),
             launch_notify: tokio::sync::Notify::new(),
@@ -188,6 +191,23 @@ impl ClientState {
         if let Some(tx) = guard.as_ref() {
             let _ = tx.try_send(msg);
         }
+    }
+
+    pub fn set_connection_closed(&self, reason: String) {
+        let mut slot = self
+            .connection_error
+            .lock()
+            .expect("connection error poisoned");
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
+    }
+
+    pub fn connection_error(&self) -> Option<String> {
+        self.connection_error
+            .lock()
+            .expect("connection error poisoned")
+            .clone()
     }
 
     pub fn set_launch_exited(&self, code: Option<i32>) {

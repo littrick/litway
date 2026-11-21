@@ -175,8 +175,30 @@ fn init_logging() {
         .try_init();
 }
 
-/// TCP 连接 + 本地控制 socket 的常驻逻辑。
+/// 网络循环包装：连接意外结束时通知 GUI 主循环。
 async fn run_network(
+    connect: &str,
+    token: Option<String>,
+    control_path: PathBuf,
+    state: Arc<litway_client::store::ClientState>,
+    command: Vec<String>,
+    launch: bool,
+) -> anyhow::Result<()> {
+    let result =
+        run_network_loop(connect, token, control_path, state.clone(), command, launch).await;
+    if !state.launch_exited() {
+        let reason = match &result {
+            Ok(()) => "server connection closed".to_string(),
+            Err(error) => format!("server connection closed: {error:#}"),
+        };
+        tracing::warn!(%reason, "network loop ended; notifying UI");
+        state.set_connection_closed(reason);
+    }
+    result
+}
+
+/// TCP 连接 + 本地控制 socket 的常驻逻辑。
+async fn run_network_loop(
     connect: &str,
     token: Option<String>,
     control_path: PathBuf,

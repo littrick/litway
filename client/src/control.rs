@@ -151,9 +151,11 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
             let Some(frame) = slot.latest.load_full() else {
                 return CtlRes::Err("no frame yet".to_string());
             };
-            match write_screenshot(Path::new(&path), &frame) {
-                Ok(()) => CtlRes::Ok,
-                Err(error) => CtlRes::Err(format!("failed to write screenshot: {error:#}")),
+            let path = PathBuf::from(path);
+            match tokio::task::spawn_blocking(move || write_screenshot(&path, &frame)).await {
+                Ok(Ok(())) => CtlRes::Ok,
+                Ok(Err(error)) => CtlRes::Err(format!("failed to write screenshot: {error:#}")),
+                Err(error) => CtlRes::Err(format!("screenshot task failed: {error}")),
             }
         }
         CtlReq::Configure {

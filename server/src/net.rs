@@ -681,9 +681,14 @@ where
                 let _ = control_tx.send(ServerMsg::Apps { apps }).await;
             }
             ClientMsg::GetTraffic => {
-                let traffic = registry
-                    .traffic_latest()
-                    .unwrap_or_else(|| registry.traffic_snapshot());
+                let mut traffic = registry.traffic_snapshot();
+                // 字节数返回实时值；速度沿用最近一次 2s 采样。
+                if let Some(latest) = registry.traffic_latest() {
+                    traffic.app_to_server_bps = latest.app_to_server_bps;
+                    traffic.server_to_app_bps = latest.server_to_app_bps;
+                    traffic.client_to_server_bps = latest.client_to_server_bps;
+                    traffic.server_to_client_bps = latest.server_to_client_bps;
+                }
                 let _ = control_tx.send(ServerMsg::Traffic { traffic }).await;
             }
             ClientMsg::Ping { nonce } => {

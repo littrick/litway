@@ -271,6 +271,7 @@ impl WindowView {
             return;
         }
         if self.last_requested != Some((width, height)) {
+            tracing::debug!(width, height, "user resize detected");
             self.last_requested = Some((width, height));
             self.state.send_input(ClientMsg::WindowResize {
                 window: self.window,
@@ -335,6 +336,17 @@ impl WindowView {
         self.state.send_input(msg);
     }
 
+    fn request_close(&mut self, window: &mut Window) {
+        // 把关闭请求转给远端 APP，并真正移除本地窗口。
+        // GPUI 返回后由 run() 等新窗口再重启。
+        self.state.send_input(ClientMsg::CloseWindow {
+            window: self.window,
+        });
+        self.state.mark_window_closed(self.window);
+        self.drop_image(window);
+        window.remove_window();
+    }
+
     fn meta_text(&self) -> String {
         let Some(slot) = self.state.window(self.window) else {
             return String::new();
@@ -388,15 +400,27 @@ impl Render for WindowView {
                     .h(px(HEADER_HEIGHT))
                     .px_3()
                     .bg(rgb(0x2a2a2a))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        window.start_window_move();
-                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            // 子元素 hitbox 在 Wayland 下可能未命中；右上角兜底。
+                            let width = f32::from(window.bounds().size.width);
+                            if f32::from(event.position.x) >= width - 34.0 {
+                                this.request_close(window);
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
                     .child(
                         div()
+                            .id("title-drag")
                             .flex()
                             .flex_col()
                             .flex_1()
                             .w(px(0.))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move();
+                            })
                             .child(div().text_sm().truncate().child(self.title.clone()))
                             .child(div().text_xs().truncate().child(self.meta_text())),
                     )
@@ -413,14 +437,7 @@ impl Render for WindowView {
                                 cx.stop_propagation();
                             })
                             .on_click(cx.listener(|this, _, window, _| {
-                                // 把关闭请求转给远端 APP，并真正移除本地窗口。
-                                // GPUI 返回后由 run() 等新窗口再重启。
-                                this.state.send_input(ClientMsg::CloseWindow {
-                                    window: this.window,
-                                });
-                                this.state.mark_window_closed(this.window);
-                                this.drop_image(window);
-                                window.remove_window();
+                                this.request_close(window);
                             })),
                     ),
             )
@@ -431,41 +448,56 @@ impl Render for WindowView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
-                        this.pointer(event.position, None, false);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, _| {
-                            this.pointer(event.position, Some(MouseButton::Left), true);
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseUpEvent, _, _| {
-                            this.pointer(event.position, Some(MouseButton::Left), false);
-                        }),
-                    )
-                    .child(match image {
-                        Some(image) => img(ImageSource::Render(image))
-                            .max_w_full()
-                            .max_h_full()
-                            .into_any_element(),
-                        None => div()
-                            .text_sm()
-                            .child("waiting for the first frame")
-                            .into_any_element(),
-                    })
                     .child(
                         div()
+                            .id("content")
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                                this.pointer(event.position, None, false);
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, _| {
+                                    let size = window.bounds().size;
+                                    let x = f32::from(event.position.x);
+                                    let y = f32::from(event.position.y);
+                                    if x >= f32::from(size.width) - 16.0
+                                        && y >= f32::from(size.height) - 16.0
+                                    {
+                                        window.start_window_resize(ResizeEdge::BottomRight);
+                                    } else {
+                                        this.pointer(event.position, Some(MouseButton::Left), true);
+                                    }
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                                    this.pointer(event.position, Some(MouseButton::Left), false);
+                                }),
+                            )
+                            .child(match image {
+                                Some(image) => img(ImageSource::Render(image))
+                                    .max_w_full()
+                                    .max_h_full()
+                                    .into_any_element(),
+                                None => div()
+                                    .text_sm()
+                                    .child("waiting for the first frame")
+                                    .into_any_element(),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("resize")
                             .absolute()
                             .bottom_0()
                             .right_0()
                             .size(px(16.))
-                            .bg(rgb(0x444444))
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.start_window_resize(ResizeEdge::BottomRight);
-                            }),
+                            .bg(rgb(0x444444)),
                     ),
             )
     }

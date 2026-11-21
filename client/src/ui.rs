@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, ImageSource, IntoElement, KeyDownEvent,
-    KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, RenderImage, ResizeEdge, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, div, img, point, prelude::*,
-    px, rgb, size,
+    KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
+    Pixels, Point, Render, RenderImage, ResizeEdge, SharedString, TitlebarOptions, Window,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, canvas, div,
+    img, point, prelude::*, px, rgb, size,
 };
 use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId};
 
@@ -34,11 +34,8 @@ const HEADER_FULLSCREEN_RIGHT_PADDING: f32 = 28.0;
 /// 标题栏控制按钮的尺寸。
 const TITLE_BUTTON_SIZE: f32 = 30.0;
 
-/// 标题栏控制按钮的图标字号。
-const TITLE_BUTTON_FONT_SIZE: f32 = 19.0;
-
-/// 全屏图标本身偏大，小一号与其它按钮观感一致。
-const FULLSCREEN_BUTTON_FONT_SIZE: f32 = 15.0;
+/// 标题栏控制按钮图标的绘制区域。
+const TITLE_ICON_SIZE: f32 = 16.0;
 
 /// 单个窗口两次上传图像的最小间隔。
 const MIN_UPLOAD_INTERVAL: Duration = Duration::from_millis(100);
@@ -634,26 +631,15 @@ impl Render for WindowView {
                             )
                             .child(div().flex_1().text_xs().truncate().child(self.meta_text())),
                     )
-                    .child(title_button(
-                        "minimize",
-                        "–",
-                        TITLE_BUTTON_FONT_SIZE,
-                        |window| {
-                            window.minimize_window();
-                        },
-                    ))
-                    .child(title_button(
-                        "maximize",
-                        "□",
-                        TITLE_BUTTON_FONT_SIZE,
-                        |window| {
-                            toggle_maximize(window);
-                        },
-                    ))
+                    .child(title_button("minimize", WindowIcon::Minimize, |window| {
+                        window.minimize_window();
+                    }))
+                    .child(title_button("maximize", WindowIcon::Maximize, |window| {
+                        toggle_maximize(window);
+                    }))
                     .child(title_button(
                         "fullscreen",
-                        "⛶",
-                        FULLSCREEN_BUTTON_FONT_SIZE,
+                        WindowIcon::Fullscreen,
                         |window| {
                             // 真全屏：覆盖桌面面板/菜单栏。
                             window.toggle_fullscreen();
@@ -667,8 +653,7 @@ impl Render for WindowView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(TITLE_BUTTON_FONT_SIZE))
-                            .child("×")
+                            .child(window_icon(WindowIcon::Close))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -754,11 +739,69 @@ impl Render for WindowView {
     }
 }
 
+/// 标题栏窗口控制图标。
+#[derive(Clone, Copy)]
+enum WindowIcon {
+    Minimize,
+    Maximize,
+    Fullscreen,
+    Close,
+}
+
+/// 用矢量线条绘制窗口按钮，避免不同字体下 `– □ ⛶ ×` 字号/基线不一致。
+fn window_icon(icon: WindowIcon) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let origin = bounds.origin;
+            let point_at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
+            let mut path = PathBuilder::stroke(px(1.5));
+            match icon {
+                WindowIcon::Minimize => {
+                    path.move_to(point_at(4.0, 8.0));
+                    path.line_to(point_at(12.0, 8.0));
+                }
+                WindowIcon::Maximize => {
+                    path.move_to(point_at(4.0, 4.0));
+                    path.line_to(point_at(12.0, 4.0));
+                    path.line_to(point_at(12.0, 12.0));
+                    path.line_to(point_at(4.0, 12.0));
+                    path.close();
+                }
+                WindowIcon::Fullscreen => {
+                    // 四个角括号。
+                    path.move_to(point_at(7.0, 4.0));
+                    path.line_to(point_at(4.0, 4.0));
+                    path.line_to(point_at(4.0, 7.0));
+                    path.move_to(point_at(9.0, 4.0));
+                    path.line_to(point_at(12.0, 4.0));
+                    path.line_to(point_at(12.0, 7.0));
+                    path.move_to(point_at(4.0, 9.0));
+                    path.line_to(point_at(4.0, 12.0));
+                    path.line_to(point_at(7.0, 12.0));
+                    path.move_to(point_at(12.0, 9.0));
+                    path.line_to(point_at(12.0, 12.0));
+                    path.line_to(point_at(9.0, 12.0));
+                }
+                WindowIcon::Close => {
+                    path.move_to(point_at(4.5, 4.5));
+                    path.line_to(point_at(11.5, 11.5));
+                    path.move_to(point_at(11.5, 4.5));
+                    path.line_to(point_at(4.5, 11.5));
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(0xeeeeee));
+            }
+        },
+    )
+    .size(px(TITLE_ICON_SIZE))
+}
+
 /// 标题栏窗口控制按钮；点击时阻止事件冒泡到标题栏父级。
 fn title_button(
     id: &'static str,
-    label: &'static str,
-    font_size: f32,
+    icon: WindowIcon,
     on_press: impl Fn(&mut Window) + 'static,
 ) -> impl IntoElement {
     div()
@@ -768,8 +811,7 @@ fn title_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(font_size))
-        .child(label)
+        .child(window_icon(icon))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_press(window);
@@ -898,7 +940,7 @@ fn keycode_for_key(key: &str) -> Option<u32> {
 
 fn window_title(window: WindowId, slot: &WindowSlot) -> SharedString {
     let name = slot.title().unwrap_or_else(|| format!("window {window}"));
-    format!("{name}").into()
+    name.into()
 }
 
 /// 把私有协议的紧凑像素转换成 GPUI 需要的 BGRA `RenderImage`。

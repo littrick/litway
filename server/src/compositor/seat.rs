@@ -25,15 +25,15 @@ impl GlobalDispatch<wl_seat::WlSeat, ()> for CompositorState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         let seat = data_init.init(resource, ());
-        seat.capabilities(wl_seat::Capability::empty());
+        seat.capabilities(wl_seat::Capability::Pointer);
         seat.name("litway-seat".to_string());
     }
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for CompositorState {
     fn request(
-        _state: &mut Self,
-        _client: &Client,
+        state: &mut Self,
+        client: &Client,
         _resource: &wl_seat::WlSeat,
         request: wl_seat::Request,
         _data: &(),
@@ -42,7 +42,16 @@ impl Dispatch<wl_seat::WlSeat, ()> for CompositorState {
     ) {
         match request {
             wl_seat::Request::GetPointer { id } => {
-                data_init.init(id, ());
+                let pointer = data_init.init(id, ());
+                if let Some(data) = client.get_data::<super::state::AppClientData>() {
+                    state
+                        .apps
+                        .lock()
+                        .expect("app handles poisoned")
+                        .entry(data.app_id)
+                        .or_default()
+                        .pointer = Some(pointer);
+                }
             }
             wl_seat::Request::GetKeyboard { id } => {
                 data_init.init(id, ());

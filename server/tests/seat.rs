@@ -150,8 +150,8 @@ fn client_binds_empty_seat_and_creates_subsurface() {
 
     assert_eq!(
         state.caps_empty,
-        Some(true),
-        "seat capabilities should be empty"
+        Some(false),
+        "seat should advertise pointer capability"
     );
     assert_eq!(state.seat_name.as_deref(), Some("litway-seat"));
 

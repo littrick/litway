@@ -314,3 +314,33 @@ async fn unknown_app_returns_error() {
     assert!(matches!(res, CtlRes::Err(_)));
     assert!(!out.exists());
 }
+
+#[tokio::test]
+async fn pointer_forwards_to_server_channel() {
+    let mut h = Harness::start().await;
+    let mut rx = h.take_rx();
+    assert_eq!(
+        h.request(CtlReq::Pointer {
+            window: 7,
+            x: 12.0,
+            y: 34.0,
+            button: 0x110,
+            pressed: true,
+        })
+        .await,
+        CtlRes::Ok
+    );
+    let msg = timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("pointer forward timeout")
+        .expect("channel closed");
+    assert!(matches!(
+        msg,
+        ClientMsg::PointerButton {
+            window: 7,
+            button: 0x110,
+            pressed: true,
+            ..
+        }
+    ));
+}

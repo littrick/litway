@@ -47,6 +47,19 @@ enum Command {
     /// Show the latest traffic snapshot pushed by the server.
     Traffic,
 
+    /// Inject a pointer press/release into a window (testing/remote control).
+    Pointer {
+        window: u64,
+        #[arg(long)]
+        x: f32,
+        #[arg(long)]
+        y: f32,
+        #[arg(long, default_value_t = 0x110)]
+        button: u32,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        pressed: bool,
+    },
+
     /// Write the latest frame of one app as PNG.
     Screenshot { app: String, out: PathBuf },
 
@@ -137,6 +150,7 @@ async fn run_network(
     let (reader_half, writer_half) = stream.into_split();
     let (server_tx, server_rx) = tokio::sync::mpsc::channel(16);
     let launch_tx = server_tx.clone();
+    state.set_input_sender(server_tx.clone());
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let control_task = tokio::spawn(control::serve(
         control_path.clone(),
@@ -257,6 +271,26 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Traffic => {
             let res = control::request(&control_path, CtlReq::Traffic).await?;
+            print_res(res)?;
+        }
+        Command::Pointer {
+            window,
+            x,
+            y,
+            button,
+            pressed,
+        } => {
+            let res = control::request(
+                &control_path,
+                CtlReq::Pointer {
+                    window: *window,
+                    x: *x,
+                    y: *y,
+                    button: *button,
+                    pressed: *pressed,
+                },
+            )
+            .await?;
             print_res(res)?;
         }
         Command::Screenshot { app, out } => {

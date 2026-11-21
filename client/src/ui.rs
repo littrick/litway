@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Application, Bounds, Context, ImageSource, IntoElement, Render, RenderImage, SharedString,
-    Window, WindowBounds, WindowHandle, WindowOptions, div, img, point, prelude::*, px, rgb, size,
+    App, Application, Bounds, Context, ImageSource, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage, SharedString, Window,
+    WindowBounds, WindowHandle, WindowOptions, div, img, point, prelude::*, px, rgb, size,
 };
-use litway_protocol::{Frame, PixelFormat, WindowId};
+use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId};
 
 use crate::store::{ClientState, WindowSlot};
 
@@ -160,6 +161,32 @@ impl WindowView {
         self.title.to_string()
     }
 
+    fn pointer(&self, position: Point<Pixels>, button: Option<MouseButton>, pressed: bool) {
+        let x = f32::from(position.x);
+        let y = f32::from(position.y);
+        let msg = if let Some(button) = button {
+            ClientMsg::PointerButton {
+                window: self.window,
+                x,
+                y,
+                button: match button {
+                    MouseButton::Left => 0x110,
+                    MouseButton::Right => 0x111,
+                    MouseButton::Middle => 0x112,
+                    _ => 0x110,
+                },
+                pressed,
+            }
+        } else {
+            ClientMsg::PointerMotion {
+                window: self.window,
+                x,
+                y,
+            }
+        };
+        self.state.send_input(msg);
+    }
+
     fn meta_text(&self) -> String {
         let Some(slot) = self.state.window(self.window) else {
             return String::new();
@@ -186,7 +213,7 @@ impl WindowView {
 }
 
 impl Render for WindowView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let image = self.image.clone();
         div()
             .flex()
@@ -210,6 +237,21 @@ impl Render for WindowView {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                        this.pointer(event.position, None, false);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, _| {
+                            this.pointer(event.position, Some(MouseButton::Left), true);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseUpEvent, _, _| {
+                            this.pointer(event.position, Some(MouseButton::Left), false);
+                        }),
+                    )
                     .child(match image {
                         Some(image) => img(ImageSource::Render(image))
                             .max_w_full()

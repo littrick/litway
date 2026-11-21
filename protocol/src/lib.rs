@@ -55,7 +55,7 @@ pub struct Frame {
     pub pixels: Arc<[u8]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
     Hello {
         version: u16,
@@ -64,6 +64,20 @@ pub enum ClientMsg {
     /// 在 server 的 client 沙盒里启动一个 APP。
     Launch {
         command: Vec<String>,
+    },
+    /// 鼠标移动（窗口内坐标）。
+    PointerMotion {
+        window: WindowId,
+        x: f32,
+        y: f32,
+    },
+    /// 鼠标按键；button 使用 Linux BTN_* 编号（左键 0x110）。
+    PointerButton {
+        window: WindowId,
+        x: f32,
+        y: f32,
+        button: u32,
+        pressed: bool,
     },
     /// Suggest a size/fps for an app. The app may ignore it.
     Configure {
@@ -216,7 +230,7 @@ pub struct FrameMeta {
 }
 
 /// client 本地控制 socket 的请求。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CtlReq {
     List,
     Screenshot {
@@ -228,6 +242,14 @@ pub enum CtlReq {
         width: u32,
         height: u32,
         fps: u16,
+    },
+    /// 向某个窗口注入一次鼠标按键（主要用于测试/远程控制）。
+    Pointer {
+        window: WindowId,
+        x: f32,
+        y: f32,
+        button: u32,
+        pressed: bool,
     },
     /// 返回 client 最近一次从 server 收到的流量快照。
     Traffic,

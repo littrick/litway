@@ -54,6 +54,7 @@ async fn launch_spawns_command_and_acknowledges() {
         Vec::new(),
         false,
         false,
+        Vec::new(),
     ));
     tokio::spawn(serve(
         listener,

@@ -28,6 +28,7 @@ fn parse(args: &[String]) -> Result<SandboxSpec, String> {
     let mut ro_binds = Vec::new();
     let mut allow_net = false;
     let mut allow_dri = false;
+    let mut env = Vec::new();
     let mut command = Vec::new();
     let mut index = 0;
 
@@ -44,6 +45,13 @@ fn parse(args: &[String]) -> Result<SandboxSpec, String> {
             }
             "--allow-net" => allow_net = true,
             "--allow-dri" => allow_dri = true,
+            "--env" => {
+                let value = next(args, &mut index, "--env")?;
+                let (key, value) = value
+                    .split_once('=')
+                    .ok_or_else(|| "--env expects KEY=VALUE".to_string())?;
+                env.push((key.to_string(), value.to_string()));
+            }
             "--" => {
                 command.extend_from_slice(&args[index + 1..]);
                 index = args.len();
@@ -66,6 +74,7 @@ fn parse(args: &[String]) -> Result<SandboxSpec, String> {
         ro_binds,
         allow_net,
         allow_dri,
+        env,
         command,
     })
 }

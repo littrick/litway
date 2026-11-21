@@ -19,7 +19,7 @@ use super::surface::{SurfaceRole, set_role, set_window};
 
 /// `xdg_wm_base` 全局。
 pub(super) fn create_globals(handle: &DisplayHandle) {
-    handle.create_global::<CompositorState, xdg_wm_base::XdgWmBase, ()>(1, ());
+    handle.create_global::<CompositorState, xdg_wm_base::XdgWmBase, ()>(5, ());
 }
 
 /// xdg_surface 保存的上下文。
@@ -149,6 +149,11 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     app.add_window(window);
                 }
                 set_window(&data.surface, window);
+                state
+                    .window_surfaces
+                    .lock()
+                    .expect("window surfaces poisoned")
+                    .insert(window, (data.app_id, data.surface.clone()));
                 let toplevel = data_init.init(
                     id,
                     XdgToplevelState {

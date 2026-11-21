@@ -24,6 +24,7 @@ pub struct SessionManager {
     ro_binds: Vec<PathBuf>,
     allow_net: bool,
     allow_dri: bool,
+    env: Vec<(String, String)>,
     sessions: Mutex<HashMap<SessionId, Session>>,
 }
 
@@ -34,6 +35,7 @@ struct Session {
 }
 
 impl SessionManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         root: PathBuf,
         registry: Arc<AppRegistry>,
@@ -42,6 +44,7 @@ impl SessionManager {
         ro_binds: Vec<PathBuf>,
         allow_net: bool,
         allow_dri: bool,
+        env: Vec<(String, String)>,
     ) -> Self {
         Self {
             root,
@@ -51,6 +54,7 @@ impl SessionManager {
             ro_binds,
             allow_net,
             allow_dri,
+            env,
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -84,6 +88,7 @@ impl SessionManager {
             ro_binds: self.ro_binds.clone(),
             allow_net: self.allow_net,
             allow_dri: self.allow_dri,
+            env: self.env.clone(),
         };
         tracing::info!(
             client = client_id,
@@ -129,6 +134,14 @@ impl SessionManager {
             let _ = fs::remove_dir_all(&session.runtime_dir);
             tracing::info!(client = client_id, "client session removed");
         }
+    }
+
+    pub fn send_cmd(&self, client_id: SessionId, cmd: crate::compositor::CompositorCmd) -> bool {
+        let sessions = self.sessions.lock().expect("sessions poisoned");
+        sessions
+            .get(&client_id)
+            .map(|session| session.handle.command_sender().send(cmd).is_ok())
+            .unwrap_or(false)
     }
 
     pub fn runtime_dir(&self, client_id: SessionId) -> Option<PathBuf> {

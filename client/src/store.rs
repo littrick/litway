@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 
-use litway_protocol::{AppConfig, AppId, AppMeta, Frame, Traffic, WindowId};
+use litway_protocol::{AppConfig, AppId, AppMeta, ClientMsg, Frame, Traffic, WindowId};
 
 #[derive(Debug)]
 pub struct AppSlot {
@@ -65,6 +65,7 @@ impl WindowSlot {
 pub struct ClientState {
     apps: RwLock<BTreeMap<AppId, Arc<AppSlot>>>,
     windows: RwLock<BTreeMap<WindowId, Arc<WindowSlot>>>,
+    input_tx: Mutex<Option<tokio::sync::mpsc::Sender<ClientMsg>>>,
     traffic: ArcSwap<Traffic>,
     traffic_epoch: AtomicU64,
 }
@@ -74,6 +75,7 @@ impl Default for ClientState {
         Self {
             apps: RwLock::new(BTreeMap::new()),
             windows: RwLock::new(BTreeMap::new()),
+            input_tx: Mutex::new(None),
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
         }
@@ -134,6 +136,17 @@ impl ClientState {
             .write()
             .expect("client state poisoned")
             .retain(|_, slot| slot.app != app);
+    }
+
+    pub fn set_input_sender(&self, tx: tokio::sync::mpsc::Sender<ClientMsg>) {
+        *self.input_tx.lock().expect("input sender poisoned") = Some(tx);
+    }
+
+    pub fn send_input(&self, msg: ClientMsg) {
+        let guard = self.input_tx.lock().expect("input sender poisoned");
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.try_send(msg);
+        }
     }
 
     pub fn set_traffic(&self, traffic: Traffic) {

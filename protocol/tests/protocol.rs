@@ -20,6 +20,18 @@ fn client_msgs() -> Vec<ClientMsg> {
         ClientMsg::Launch {
             command: vec!["/bin/demo".into(), "--mode".into(), "blocks".into()],
         },
+        ClientMsg::PointerMotion {
+            window: 1,
+            x: 12.5,
+            y: 34.0,
+        },
+        ClientMsg::PointerButton {
+            window: 1,
+            x: 12.5,
+            y: 34.0,
+            button: 0x110,
+            pressed: true,
+        },
         ClientMsg::ListApps,
         ClientMsg::GetTraffic,
         ClientMsg::Ping { nonce: 42 },

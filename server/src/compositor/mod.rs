@@ -43,6 +43,18 @@ const TICK: Duration = Duration::from_millis(1);
 pub enum CompositorCmd {
     /// 重新把 registry 中的配置下发到 output / xdg_toplevel。
     ApplyConfig(AppId),
+    PointerMotion {
+        window: litway_protocol::WindowId,
+        x: f32,
+        y: f32,
+    },
+    PointerButton {
+        window: litway_protocol::WindowId,
+        x: f32,
+        y: f32,
+        button: u32,
+        pressed: bool,
+    },
 }
 
 /// Handle to the Wayland thread. Dropping it stops the event loop and joins.
@@ -309,6 +321,7 @@ fn init(
             configure_serial: AtomicU32::new(0),
             surfaces: Mutex::new(Vec::new()),
             apps: Mutex::new(HashMap::new()),
+            window_surfaces: Mutex::new(HashMap::new()),
         },
         display_handle,
         listener,

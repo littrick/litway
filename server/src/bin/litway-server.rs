@@ -158,6 +158,18 @@ async fn main() -> Result<()> {
     let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli)?;
     let cmd_tx = handle.command_sender();
 
+    let gpu_env: Vec<(String, String)> = [
+        "VK_ICD_FILENAMES",
+        "LIBGL_ALWAYS_SOFTWARE",
+        "MESA_LOADER_DRIVER_OVERRIDE",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|value| (key.to_string(), value))
+    })
+    .collect();
     let sessions = Arc::new(SessionManager::new(
         runtime_dir.clone(),
         registry.clone(),
@@ -170,6 +182,7 @@ async fn main() -> Result<()> {
         Vec::new(),
         false,
         false,
+        gpu_env,
     ));
 
     let tcp = TcpListener::bind(&cli.listen)

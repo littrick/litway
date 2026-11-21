@@ -16,6 +16,7 @@ pub struct LaunchContext {
     pub ro_binds: Vec<PathBuf>,
     pub allow_net: bool,
     pub allow_dri: bool,
+    pub env: Vec<(String, String)>,
 }
 
 impl LaunchContext {
@@ -48,6 +49,7 @@ impl LaunchContext {
             ro_binds,
             allow_net: self.allow_net,
             allow_dri: self.allow_dri,
+            env: self.env.clone(),
             command,
         };
         spec.validate()

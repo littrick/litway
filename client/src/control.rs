@@ -269,6 +269,28 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
                 }
             }
         }
+        CtlReq::Pointer {
+            window,
+            x,
+            y,
+            button,
+            pressed,
+        } => {
+            match ctx
+                .server_tx
+                .send(ClientMsg::PointerButton {
+                    window,
+                    x,
+                    y,
+                    button,
+                    pressed,
+                })
+                .await
+            {
+                Ok(()) => CtlRes::Ok,
+                Err(error) => CtlRes::Err(format!("failed to forward pointer: {error}")),
+            }
+        }
         CtlReq::Traffic => {
             let before = ctx.state.traffic_epoch();
             if ctx.server_tx.send(ClientMsg::GetTraffic).await.is_err() {

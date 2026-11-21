@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel};
 use wayland_server::Resource;
 use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
-use wayland_server::protocol::wl_output;
+use wayland_server::protocol::{wl_output, wl_pointer, wl_surface};
 
 use crate::registry::{AppConfig, AppRegistry, SessionId};
 use litway_protocol::AppId;
@@ -21,6 +21,8 @@ pub(super) struct AppHandles {
     pub output: Option<wl_output::WlOutput>,
     pub xdg_surface: Option<xdg_surface::XdgSurface>,
     pub toplevel: Option<xdg_toplevel::XdgToplevel>,
+    pub pointer: Option<wl_pointer::WlPointer>,
+    pub pointer_window: Option<litway_protocol::WindowId>,
 }
 
 /// 传给 `wayland-server` 请求处理器的全局状态。
@@ -37,6 +39,8 @@ pub(super) struct CompositorState {
     pub surfaces: Mutex<Vec<Arc<Mutex<SurfaceState>>>>,
     /// app → 动态配置需要的资源句柄。
     pub apps: Mutex<HashMap<AppId, AppHandles>>,
+    /// window → surface / app，用于注入 pointer 事件。
+    pub window_surfaces: Mutex<HashMap<litway_protocol::WindowId, (AppId, wl_surface::WlSurface)>>,
 }
 
 impl CompositorState {
@@ -48,7 +52,65 @@ impl CompositorState {
     pub(super) fn apply_cmd(&self, cmd: CompositorCmd) {
         match cmd {
             CompositorCmd::ApplyConfig(app) => self.apply_config(app),
+            CompositorCmd::PointerMotion { window, x, y } => {
+                self.pointer_motion(window, x, y, None)
+            }
+            CompositorCmd::PointerButton {
+                window,
+                x,
+                y,
+                button,
+                pressed,
+            } => self.pointer_motion(window, x, y, Some((button, pressed))),
         }
+    }
+
+    fn pointer_motion(
+        &self,
+        window: litway_protocol::WindowId,
+        x: f32,
+        y: f32,
+        button: Option<(u32, bool)>,
+    ) {
+        let Some((app_id, surface)) = self
+            .window_surfaces
+            .lock()
+            .expect("window surfaces poisoned")
+            .get(&window)
+            .cloned()
+        else {
+            return;
+        };
+        let mut apps = self.apps.lock().expect("app handles poisoned");
+        let Some(handles) = apps.get_mut(&app_id) else {
+            return;
+        };
+        let Some(pointer) = &handles.pointer else {
+            return;
+        };
+        let serial = self.next_configure_serial();
+        if handles.pointer_window != Some(window) {
+            pointer.enter(serial, &surface, x as f64, y as f64);
+            handles.pointer_window = Some(window);
+        }
+        pointer.motion(0, x as f64, y as f64);
+        if let Some((button, pressed)) = button {
+            let state = if pressed {
+                wl_pointer::ButtonState::Pressed
+            } else {
+                wl_pointer::ButtonState::Released
+            };
+            pointer.button(serial, 0, button, state);
+        }
+        pointer.frame();
+        tracing::debug!(
+            window,
+            app = app_id,
+            x,
+            y,
+            ?button,
+            "injected pointer input"
+        );
     }
 
     /// 把 registry 里的新配置通知到 output/toplevel；fps 由 timer 每 tick 读取。
@@ -202,6 +264,7 @@ mod tests {
             configure_serial: AtomicU32::new(0),
             surfaces: Mutex::new(vec![surface]),
             apps: Mutex::new(HashMap::from([(1, AppHandles::default())])),
+            window_surfaces: Mutex::new(HashMap::new()),
         };
 
         state.cleanup_missing();

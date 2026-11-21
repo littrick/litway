@@ -42,6 +42,8 @@ pub struct SandboxSpec {
     pub ro_binds: Vec<PathBuf>,
     pub allow_net: bool,
     pub allow_dri: bool,
+    /// 额外注入的环境变量（例如 GPU/软件渲染选择）。
+    pub env: Vec<(String, String)>,
     pub command: Vec<String>,
 }
 
@@ -91,6 +93,10 @@ impl SandboxSpec {
         if self.allow_dri {
             args.push("--allow-dri".into());
         }
+        for (key, value) in &self.env {
+            args.push("--env".into());
+            args.push(format!("{key}={value}"));
+        }
         args.push("--".into());
         args.extend(self.command.iter().cloned());
         args
@@ -135,6 +141,7 @@ pub async fn spawn(spec: &SandboxSpec) -> io::Result<tokio::process::Child> {
         }
     };
 
+    tracing::info!(?spec.env, kind = ?spec.kind, "spawn sandbox command");
     command
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
@@ -293,6 +300,9 @@ fn setup_and_exec(spec: &SandboxSpec) -> Result<(), String> {
     set_env("XDG_CACHE_HOME", "/tmp/.cache");
     set_env("XDG_CONFIG_HOME", "/tmp/.config");
     set_env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    for (key, value) in &spec.env {
+        set_env(key, value);
+    }
 
     prctl::set_pdeathsig(Signal::SIGTERM).map_err(|e| format!("set_pdeathsig: {e}"))?;
     prctl::set_no_new_privs().map_err(|e| format!("set_no_new_privs: {e}"))?;
@@ -415,6 +425,7 @@ mod tests {
             ro_binds: Vec::new(),
             allow_net: false,
             allow_dri: false,
+            env: Vec::new(),
             command: command.into_iter().map(str::to_string).collect(),
         }
     }

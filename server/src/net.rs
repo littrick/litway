@@ -260,6 +260,31 @@ where
                     }
                 }
             }
+            ClientMsg::PointerMotion { window, x, y } => {
+                if let Some(sessions) = &sessions {
+                    sessions.send_cmd(client_id, CompositorCmd::PointerMotion { window, x, y });
+                }
+            }
+            ClientMsg::PointerButton {
+                window,
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                if let Some(sessions) = &sessions {
+                    sessions.send_cmd(
+                        client_id,
+                        CompositorCmd::PointerButton {
+                            window,
+                            x,
+                            y,
+                            button,
+                            pressed,
+                        },
+                    );
+                }
+            }
             ClientMsg::Configure {
                 app,
                 width,

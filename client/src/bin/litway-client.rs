@@ -163,12 +163,34 @@ fn print_res(res: CtlRes) -> anyhow::Result<()> {
 fn init_logging() {
     use tracing_subscriber::{EnvFilter, fmt};
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let raw = std::env::var("RUST_LOG").unwrap_or_default();
+    let filter = EnvFilter::try_new(log_filter_spec(&raw))
+        .unwrap_or_else(|_| EnvFilter::new("litway_client=info,warn,blade_graphics=warn"));
     // stdout 要留给 APP 的直通输出，日志统一写 stderr。
     let _ = fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .try_init();
+}
+
+/// 默认过滤规则：未设置 RUST_LOG 时只看 litway；设置了全局 info 时，
+/// 仍把 Blade 的 GPU 资源 INFO 日志压到 warn（其源码用 info! 打印，
+/// 过滤器无法改写事件级别）。用户显式配置 blade_graphics 时尊重用户。
+fn log_filter_spec(raw: &str) -> String {
+    let raw = raw.trim().trim_end_matches(',');
+    let base = if raw.is_empty() {
+        "litway_client=info,warn"
+    } else {
+        raw
+    };
+    let has_blade = base
+        .split(',')
+        .any(|directive| directive.split('=').next().map(str::trim) == Some("blade_graphics"));
+    if has_blade {
+        base.to_string()
+    } else {
+        format!("{base},blade_graphics=warn")
+    }
 }
 
 /// 网络循环包装：连接意外结束时通知 GUI 主循环。
@@ -576,4 +598,22 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_filter_spec;
+
+    #[test]
+    fn blade_info_is_demoted_by_default() {
+        assert_eq!(
+            log_filter_spec(""),
+            "litway_client=info,warn,blade_graphics=warn"
+        );
+        assert_eq!(log_filter_spec("info"), "info,blade_graphics=warn");
+        assert_eq!(
+            log_filter_spec("info,blade_graphics=info"),
+            "info,blade_graphics=info"
+        );
+    }
 }

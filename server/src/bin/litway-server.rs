@@ -58,8 +58,9 @@ struct Cli {
     #[arg(long, default_value = "litway-0")]
     socket_name: String,
 
-    /// 沙盒实现；none 仅用于无 user namespace 的开发/测试环境。
-    #[arg(long, value_enum, default_value = "unshare")]
+    /// 隔离实现；第四阶段默认是逻辑会话隔离（none）。
+    /// unshare 仅作为可选 OS 沙盒实验。
+    #[arg(long, value_enum, default_value = "none")]
     sandbox: SandboxArg,
 
     #[command(subcommand)]

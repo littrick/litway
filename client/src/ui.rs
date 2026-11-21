@@ -30,6 +30,14 @@ const MIN_UPLOAD_INTERVAL: Duration = Duration::from_millis(100);
 /// 用 `窗口数 × 16.7ms` 作为单窗口间隔，使总上传速率保持在 60/s 左右。
 const UPLOAD_BUDGET_INTERVAL: Duration = Duration::from_micros(16_667);
 
+/// 远端画面最小尺寸。
+///
+/// 窗口被拖到接近 0 时 GPUI/Blade 会绘制零尺寸或极小的 Wayland surface，
+/// Intel Arc 驱动会直接 `ERROR_DEVICE_LOST`。用 xdg min_size 阻止用户
+/// 缩到该阈值以下，同时避免 server 下发 0/1 像素尺寸时窗口被缩没。
+const MIN_CONTENT_WIDTH: u32 = 160;
+const MIN_CONTENT_HEIGHT: u32 = 120;
+
 fn upload_interval(window_count: usize) -> Duration {
     MIN_UPLOAD_INTERVAL.max(UPLOAD_BUDGET_INTERVAL * window_count.max(1) as u32)
 }
@@ -95,9 +103,13 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                     let bounds = Bounds::new(
                         point(px(80.), px(80.)),
                         size(
-                            px(if width > 0 { width as f32 } else { 800. }),
+                            px(if width > 0 {
+                                width.max(MIN_CONTENT_WIDTH) as f32
+                            } else {
+                                800.
+                            }),
                             px(if height > 0 {
-                                height as f32 + HEADER_HEIGHT
+                                height.max(MIN_CONTENT_HEIGHT) as f32 + HEADER_HEIGHT
                             } else {
                                 600. + HEADER_HEIGHT
                             }),
@@ -105,6 +117,10 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                     );
                     let options = WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_min_size: Some(size(
+                            px(MIN_CONTENT_WIDTH as f32),
+                            px((MIN_CONTENT_HEIGHT as f32) + HEADER_HEIGHT),
+                        )),
                         ..Default::default()
                     };
                     match cx.open_window(options, move |_, cx| {
@@ -189,6 +205,12 @@ struct WindowView {
     state: Arc<ClientState>,
     window: WindowId,
     image: Option<Arc<RenderImage>>,
+    /// 上一张已替换下来的图；延迟到下一次上传时再释放。
+    ///
+    /// Blade 的 `destroy_texture` 没有等待 GPU 完成，如果刚替换就
+    /// `drop_image`，上一帧可能仍在 GPU 队列中引用该纹理，Intel 驱动会
+    /// 报 `ERROR_DEVICE_LOST`。多保留一代上传间隔再销毁。
+    retired_image: Option<Arc<RenderImage>>,
     serial: u64,
     title: SharedString,
     size: (u32, u32),
@@ -214,6 +236,7 @@ impl WindowView {
             state,
             window,
             image: None,
+            retired_image: None,
             serial: 0,
             title,
             size: slot.size(),
@@ -246,8 +269,16 @@ impl WindowView {
         if frame.meta.serial == self.serial {
             return title_changed;
         }
-        // 多窗口时按共享预算降低上传频率，避免 GPUI atlas 纹理创建风暴。
         let now = Instant::now();
+        // 用户正在拖动窗口时暂停上传新图像：GPUI 会缩放上一帧，
+        // 避免在连续 configure/resize 期间反复替换 atlas 纹理。
+        if window.is_some()
+            && self.user_resizing
+            && now.duration_since(self.last_user_activity) < Duration::from_millis(200)
+        {
+            return title_changed;
+        }
+        // 多窗口时按共享预算降低上传频率，避免 GPUI atlas 纹理创建风暴。
         if window.is_some() && now.duration_since(self.last_upload) < min_interval {
             return title_changed;
         }
@@ -255,12 +286,14 @@ impl WindowView {
         let Some(image) = frame_image(&frame) else {
             return title_changed;
         };
-        if let Some(window) = window
-            && let Some(old) = self.image.take()
-        {
-            // RenderImage 不实现 Drop 清理 atlas；必须显式移除旧 tile，
-            // 否则每帧都会累积 GPU 纹理。
-            let _ = window.drop_image(old);
+        if let Some(window) = window {
+            // 先释放上上张图；它已经至少被替换过一次，GPU 大概率已完成。
+            if let Some(retired) = self.retired_image.take() {
+                let _ = window.drop_image(retired);
+            }
+            // 当前图先降级为 retired，等下一次上传时再释放，避免销毁
+            // 仍可能在 GPU 队列中的纹理。
+            self.retired_image = self.image.take();
         }
         tracing::debug!(
             window = self.window,
@@ -281,20 +314,25 @@ impl WindowView {
         if let Some(image) = self.image.take() {
             let _ = window.drop_image(image);
         }
+        if let Some(image) = self.retired_image.take() {
+            let _ = window.drop_image(image);
+        }
     }
 
     fn apply_size(&mut self, window: &mut Window) -> bool {
         // 用户拖动期间不要用 server 回传的（可能滞后的）尺寸回写窗口，
         // 否则窗口会被拉回旧尺寸，表现为跳变/卡死。
         if self.user_resizing {
-            if self.last_requested == Some(self.size) {
-                self.applied_size = self.size;
-            }
             return false;
         }
         let (width, height) = self.size;
         if width > 0 && height > 0 && self.applied_size != self.size {
-            window.resize(size(px(width as f32), px(height as f32 + HEADER_HEIGHT)));
+            // server 可能下发 1x1 等极小尺寸；GPUI/Blade 在极小 surface 上
+            // 可能触发 GPU device lost，这里兜底到最小可绘制尺寸。
+            window.resize(size(
+                px(width.max(MIN_CONTENT_WIDTH) as f32),
+                px(height.max(MIN_CONTENT_HEIGHT) as f32 + HEADER_HEIGHT),
+            ));
             self.applied_size = self.size;
             self.resize_grace = Instant::now() + Duration::from_millis(300);
             return true;
@@ -323,14 +361,18 @@ impl WindowView {
         if now < self.resize_grace {
             return;
         }
-        if (width, height) == self.size {
+        // 不把 0/极小尺寸发给 server；低于阈值时按阈值提交。
+        let requested = (width.max(MIN_CONTENT_WIDTH), height.max(MIN_CONTENT_HEIGHT));
+        if requested == self.size {
             // server 已接受尺寸，且用户停止拖动一段时间后结束本次 resize。
             if self.user_resizing
                 && now.duration_since(self.last_user_activity) >= Duration::from_millis(150)
             {
                 self.user_resizing = false;
                 self.last_requested = None;
-                self.applied_size = self.size;
+                // 强制下一轮 apply_size 重新校正窗口；用户可能把窗口拖到
+                // 比阈值还小，而 server 尺寸仍等于阈值。
+                self.applied_size = (0, 0);
             }
             return;
         }
@@ -338,14 +380,18 @@ impl WindowView {
         if now.duration_since(self.last_user_activity) < Duration::from_millis(120) {
             return;
         }
-        if self.last_requested != Some((width, height)) {
-            tracing::debug!(width, height, "user resize detected");
-            self.last_requested = Some((width, height));
+        if self.last_requested != Some(requested) {
+            tracing::debug!(
+                width = requested.0,
+                height = requested.1,
+                "user resize detected"
+            );
+            self.last_requested = Some(requested);
             self.user_resizing = true;
             self.state.send_input(ClientMsg::WindowResize {
                 window: self.window,
-                width,
-                height,
+                width: requested.0,
+                height: requested.1,
             });
         }
     }

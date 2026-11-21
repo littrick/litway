@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calloop::channel::Sender;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
@@ -673,7 +673,9 @@ where
                 let _ = control_tx.send(ServerMsg::Apps { apps }).await;
             }
             ClientMsg::GetTraffic => {
-                let traffic = registry.traffic_snapshot();
+                let traffic = registry
+                    .traffic_latest()
+                    .unwrap_or_else(|| registry.traffic_snapshot());
                 let _ = control_tx.send(ServerMsg::Traffic { traffic }).await;
             }
             ClientMsg::Ping { nonce } => {
@@ -813,6 +815,8 @@ where
     tracing::info!("tcp writer started");
     let mut known: HashMap<AppId, SentState> = HashMap::new();
     let mut stdio_closed = false;
+    let mut previous_traffic = registry.traffic_snapshot();
+    let mut previous_at = Instant::now();
     let mut traffic_tick = interval(Duration::from_secs(2));
     traffic_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     scan_and_send(&mut writer, &registry, client_id, &mut known).await?;
@@ -837,14 +841,29 @@ where
                 }
             }
             _ = traffic_tick.tick() => {
-                let traffic = registry.traffic_snapshot();
+                let current = registry.traffic_snapshot();
+                let now = Instant::now();
+                let traffic = TrafficCounters::rates(
+                    &previous_traffic,
+                    &current,
+                    now.duration_since(previous_at),
+                );
+                previous_traffic = current;
+                previous_at = now;
+                registry.traffic.store_latest(traffic);
                 tracing::info!(
-                    app_to_server = traffic.app_to_server,
-                    server_to_app = traffic.server_to_app,
-                    client_to_server = traffic.client_to_server,
-                    server_to_client = traffic.server_to_client,
-                    system_read = traffic.system_read,
-                    system_write = traffic.system_write,
+                    a2s = traffic.app_to_server,
+                    a2s_bps = traffic.app_to_server_bps,
+                    s2a = traffic.server_to_app,
+                    s2a_bps = traffic.server_to_app_bps,
+                    s2d = traffic.system_write,
+                    s2d_bps = traffic.system_write_bps,
+                    d2s = traffic.system_read,
+                    d2s_bps = traffic.system_read_bps,
+                    s2c = traffic.server_to_client,
+                    s2c_bps = traffic.server_to_client_bps,
+                    c2s = traffic.client_to_server,
+                    c2s_bps = traffic.client_to_server_bps,
                     "流量统计"
                 );
                 write_control(&mut writer, &ServerMsg::Traffic { traffic })

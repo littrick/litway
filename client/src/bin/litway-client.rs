@@ -146,12 +146,30 @@ fn print_res(res: CtlRes) -> anyhow::Result<()> {
             }
         }
         CtlRes::Traffic(traffic) => {
-            println!("APP→SERVER        {} bytes", traffic.app_to_server);
-            println!("SERVER→APP        {} bytes", traffic.server_to_app);
-            println!("CLIENT→SERVER     {} bytes", traffic.client_to_server);
-            println!("SERVER→CLIENT     {} bytes", traffic.server_to_client);
-            println!("SYSTEM READ       {} bytes", traffic.system_read);
-            println!("SYSTEM WRITE      {} bytes", traffic.system_write);
+            println!(
+                "A2S APP→SERVER    {} bytes  {} B/s",
+                traffic.app_to_server, traffic.app_to_server_bps
+            );
+            println!(
+                "S2A SERVER→APP    {} bytes  {} B/s",
+                traffic.server_to_app, traffic.server_to_app_bps
+            );
+            println!(
+                "S2D SERVER→SYS    {} bytes  {} B/s",
+                traffic.system_write, traffic.system_write_bps
+            );
+            println!(
+                "D2S SYS→SERVER    {} bytes  {} B/s",
+                traffic.system_read, traffic.system_read_bps
+            );
+            println!(
+                "S2C SERVER→CLIENT {} bytes  {} B/s",
+                traffic.server_to_client, traffic.server_to_client_bps
+            );
+            println!(
+                "C2S CLIENT→SERVER {} bytes  {} B/s",
+                traffic.client_to_server, traffic.client_to_server_bps
+            );
         }
         CtlRes::Ok => println!("ok"),
         CtlRes::Err(error) => bail!("{error}"),

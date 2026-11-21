@@ -103,6 +103,12 @@ fn server_msgs() -> Vec<ServerMsg> {
                 server_to_client: 4,
                 system_read: 5,
                 system_write: 6,
+                app_to_server_bps: 10,
+                server_to_app_bps: 20,
+                client_to_server_bps: 30,
+                server_to_client_bps: 40,
+                system_read_bps: 50,
+                system_write_bps: 60,
             },
         },
         ServerMsg::Error {

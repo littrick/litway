@@ -152,6 +152,10 @@ impl AppRegistry {
         self.traffic.snapshot()
     }
 
+    pub fn traffic_latest(&self) -> Option<litway_protocol::Traffic> {
+        self.traffic.latest()
+    }
+
     /// 标记 app 列表/元信息/配置/帧发生变化。
     pub fn bump(&self) {
         self.epoch

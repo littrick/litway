@@ -194,8 +194,10 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                     .collect();
                 for id in closed {
                     if let Some(handle) = windows.remove(&id) {
-                        let _ = handle.update(cx, |view, window, _| {
-                            view.drop_image(window);
+                        let _ = handle.update(cx, |_, window, _| {
+                            // 不在这里 drop_image：刚提交过的纹理可能仍在 GPU
+                            // 队列中，立即销毁会让 Intel 驱动报 GPU hung。
+                            // GPUI 的 renderer destroy 会先 wait_for_gpu。
                             window.remove_window();
                         });
                     }
@@ -230,8 +232,8 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                     .collect();
                 for id in removed {
                     if let Some(handle) = windows.remove(&id) {
-                        let _ = handle.update(cx, |view, window, _| {
-                            view.drop_image(window);
+                        let _ = handle.update(cx, |_, window, _| {
+                            // 同上：交给 renderer destroy 先等待 GPU 完成。
                             window.remove_window();
                         });
                     }
@@ -270,12 +272,13 @@ struct WindowView {
     state: Arc<ClientState>,
     window: WindowId,
     image: Option<Arc<RenderImage>>,
-    /// 上一张已替换下来的图；延迟到下一次上传时再释放。
+    /// 已替换下来的图，按 FIFO 延迟释放。
     ///
     /// Blade 的 `destroy_texture` 没有等待 GPU 完成，如果刚替换就
     /// `drop_image`，上一帧可能仍在 GPU 队列中引用该纹理，Intel 驱动会
-    /// 报 `ERROR_DEVICE_LOST`。多保留一代上传间隔再销毁。
-    retired_image: Option<Arc<RenderImage>>,
+    /// 报 `ERROR_DEVICE_LOST`/`GPU hung`。单窗口保留 3 代（约 300ms），
+    /// 多窗口时保留 1 代以控制显存。
+    retired_images: Vec<Arc<RenderImage>>,
     serial: u64,
     title: SharedString,
     size: (u32, u32),
@@ -301,7 +304,7 @@ impl WindowView {
             state,
             window,
             image: None,
-            retired_image: None,
+            retired_images: Vec::new(),
             serial: 0,
             title,
             size: slot.size(),
@@ -352,13 +355,19 @@ impl WindowView {
             return title_changed;
         };
         if let Some(window) = window {
-            // 先释放上上张图；它已经至少被替换过一次，GPU 大概率已完成。
-            if let Some(retired) = self.retired_image.take() {
-                let _ = window.drop_image(retired);
+            // 当前图降级为 retired，延后若干代再释放，给 GPU 留出完成时间。
+            if let Some(old) = self.image.take() {
+                self.retired_images.push(old);
             }
-            // 当前图先降级为 retired，等下一次上传时再释放，避免销毁
-            // 仍可能在 GPU 队列中的纹理。
-            self.retired_image = self.image.take();
+            let retire_depth = if min_interval <= MIN_UPLOAD_INTERVAL {
+                3
+            } else {
+                1
+            };
+            while self.retired_images.len() > retire_depth {
+                let old = self.retired_images.remove(0);
+                let _ = window.drop_image(old);
+            }
         }
         tracing::debug!(
             window = self.window,
@@ -373,15 +382,6 @@ impl WindowView {
             slot.record_rendered();
         }
         true
-    }
-
-    fn drop_image(&mut self, window: &mut Window) {
-        if let Some(image) = self.image.take() {
-            let _ = window.drop_image(image);
-        }
-        if let Some(image) = self.retired_image.take() {
-            let _ = window.drop_image(image);
-        }
     }
 
     fn apply_size(&mut self, window: &mut Window) -> bool {
@@ -523,7 +523,8 @@ impl WindowView {
             window: self.window,
         });
         self.state.mark_window_closed(self.window);
-        self.drop_image(window);
+        // 不显式 drop_image：交给 renderer destroy 先等待 GPU 完成，
+        // 避免销毁仍在队列中的纹理导致 Intel GPU hung。
         window.remove_window();
     }
 

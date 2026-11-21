@@ -3,19 +3,22 @@
 //! 每个 toplevel 窗口一个 GPUI window；窗口内容来自 `ClientState` 中该
 //! window 的最新帧，不做合成，也不依赖 Wayland。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, ImageSource, IntoElement, KeyDownEvent,
     KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, RenderImage, SharedString, Window, WindowBounds, WindowHandle, WindowOptions,
-    div, img, point, prelude::*, px, rgb, size,
+    Point, Render, RenderImage, ResizeEdge, SharedString, Window, WindowBounds, WindowHandle,
+    WindowOptions, div, img, point, prelude::*, px, rgb, size,
 };
 use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId};
 
 use crate::store::{ClientState, WindowSlot};
+
+/// 自绘 titlebar 高度；窗口内容区仍保持 APP framebuffer 尺寸。
+const HEADER_HEIGHT: f32 = 40.0;
 
 /// 启动 GPUI 主循环。调用方应在主线程调用，tokio 网络任务在后台运行。
 pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()> {
@@ -24,6 +27,7 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
         let state = state.clone();
         cx.spawn(async move |cx| {
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
+            let mut closed: HashSet<WindowId> = HashSet::new();
             let mut saw_window = false;
             let mut empty_since: Option<std::time::Instant> = None;
             loop {
@@ -44,7 +48,7 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                 if !current.is_empty() {
                     saw_window = true;
                     empty_since = None;
-                } else if saw_window {
+                } else if saw_window && (current.is_empty() || windows.is_empty()) {
                     let since = *empty_since.get_or_insert_with(std::time::Instant::now);
                     if since.elapsed() >= Duration::from_millis(500) {
                         tracing::info!("all GPUI windows closed; exiting client");
@@ -54,7 +58,7 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                 }
 
                 for (id, slot) in &current {
-                    if windows.contains_key(id) {
+                    if windows.contains_key(id) || closed.contains(id) {
                         continue;
                     }
                     let id = *id;
@@ -65,7 +69,11 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                         point(px(80.), px(80.)),
                         size(
                             px(if width > 0 { width as f32 } else { 800. }),
-                            px(if height > 0 { height as f32 } else { 600. }),
+                            px(if height > 0 {
+                                height as f32 + HEADER_HEIGHT
+                            } else {
+                                600. + HEADER_HEIGHT
+                            }),
                         ),
                     );
                     let options = WindowOptions {
@@ -89,14 +97,20 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                     }
                 }
 
-                for handle in windows.values() {
-                    let _ = handle.update(cx, |view, window, cx| {
-                        view.refresh();
-                        view.apply_size(window);
-                        view.detect_user_resize(window);
-                        cx.notify();
-                    });
+                for (id, handle) in &windows {
+                    if handle
+                        .update(cx, |view, window, cx| {
+                            view.refresh();
+                            view.apply_size(window);
+                            view.detect_user_resize(window);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        closed.insert(*id);
+                    }
                 }
+                windows.retain(|id, _| !closed.contains(id));
 
                 let removed: Vec<WindowId> = windows
                     .keys()
@@ -178,7 +192,7 @@ impl WindowView {
     fn apply_size(&mut self, window: &mut Window) {
         let (width, height) = self.size;
         if width > 0 && height > 0 && self.applied_size != self.size {
-            window.resize(size(px(width as f32), px(height as f32)));
+            window.resize(size(px(width as f32), px(height as f32 + HEADER_HEIGHT)));
             self.applied_size = self.size;
             self.resize_grace = Instant::now() + Duration::from_millis(300);
         }
@@ -190,7 +204,7 @@ impl WindowView {
         }
         let bounds = window.bounds().size;
         let width = f32::from(bounds.width).round() as u32;
-        let height = f32::from(bounds.height).round() as u32;
+        let height = (f32::from(bounds.height) - HEADER_HEIGHT).round().max(0.0) as u32;
         if width == 0 || height == 0 {
             return;
         }
@@ -239,7 +253,7 @@ impl WindowView {
 
     fn pointer(&self, position: Point<Pixels>, button: Option<MouseButton>, pressed: bool) {
         let x = f32::from(position.x);
-        let y = f32::from(position.y);
+        let y = (f32::from(position.y) - HEADER_HEIGHT).max(0.0);
         let msg = if let Some(button) = button {
             ClientMsg::PointerButton {
                 window: self.window,
@@ -310,16 +324,40 @@ impl Render for WindowView {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .h(px(HEADER_HEIGHT))
                     .px_3()
-                    .py_2()
-                    .child(div().text_lg().child(self.title.clone()))
-                    .child(div().text_xs().child(self.meta_text())),
+                    .bg(rgb(0x2a2a2a))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.start_window_move();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().child(self.title.clone()))
+                            .child(div().text_xs().child(self.meta_text())),
+                    )
+                    .child(
+                        div()
+                            .id("close")
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child("×")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(|_, window, _| window.remove_window()),
+                    ),
             )
             .child(
                 div()
                     .flex_1()
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -347,7 +385,18 @@ impl Render for WindowView {
                             .text_sm()
                             .child("waiting for the first frame")
                             .into_any_element(),
-                    }),
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .right_0()
+                            .size(px(16.))
+                            .bg(rgb(0x444444))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_resize(ResizeEdge::BottomRight);
+                            }),
+                    ),
             )
     }
 }

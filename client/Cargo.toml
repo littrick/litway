@@ -1,0 +1,14 @@
+[package]
+name = "litway-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+clap = { version = "4", features = ["derive"] }
+litway-protocol = { path = "../protocol" }
+png = "0.18"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

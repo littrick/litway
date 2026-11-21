@@ -1,0 +1,13 @@
+[package]
+name = "litway-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }

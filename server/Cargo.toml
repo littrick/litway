@@ -1,0 +1,22 @@
+[package]
+name = "litway-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+calloop = "0.14"
+clap = { version = "4", features = ["derive"] }
+litway-protocol = { path = "../protocol" }
+memmap2 = "0.9"
+nix = { version = "0.30", features = ["socket", "uio", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+wayland-protocols = { version = "0.32", features = ["server"] }
+wayland-server = "0.31"
+
+[dev-dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }

@@ -1,19 +1,17 @@
 //! Wire protocol shared by `litway-server` and `litway-client`.
 //!
-//! Three message kinds travel on one TCP stream:
-//! - `kind=0`: control messages (postcard-encoded enums)
-//! - `kind=1`: frame metadata (postcard) followed by raw packed pixels
-//! - `kind=2`: Wayland passthrough metadata (postcard) followed by raw bytes
+//! 私有协议只承载两类消息：
+//! - `kind=0`：控制消息（postcard 编码的枚举）
+//! - `kind=1`：帧元数据（postcard）后跟裸像素
 //!
-//! Pixels and Wayland bytes are never serialized with serde; see
-//! `docs/00_plan/1.1_protocol.md`.
+//! 协议不传输 Wayland 字节，client 也不依赖 Wayland 类型。
 
 pub mod codec;
 
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible wire change.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -23,7 +21,6 @@ pub enum ClientMsg {
     Hello {
         version: u16,
         token: Option<String>,
-        want_wayland: bool,
     },
     /// Suggest a size/fps for an app. The app may ignore it.
     Configure {
@@ -111,15 +108,6 @@ impl PixelFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum WaylandDir {
-    /// app/application side -> server
-    C2s = 0,
-    /// server -> app/application side
-    S2c = 1,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameMeta {
     pub app: AppId,
@@ -159,14 +147,4 @@ pub enum CtlRes {
     Apps(Vec<AppSummary>),
     Ok,
     Err(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WaylandMeta {
-    pub app: AppId,
-    pub dir: WaylandDir,
-    /// Monotonic per (app, dir); gaps mean chunks were dropped under backpressure.
-    pub seq: u64,
-    /// Number of raw bytes following this metadata.
-    pub len: u32,
 }

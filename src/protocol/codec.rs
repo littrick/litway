@@ -7,23 +7,20 @@
 //! ```
 //!
 //! `total_len` is big-endian and includes the `kind` byte. Control messages
-//! are postcard-encoded in the body; frame and Wayland messages put postcard
-//! metadata first and raw bytes afterwards.
+//! are postcard-encoded in the body; frame messages put postcard metadata
+//! first and raw pixels afterwards.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::{FrameMeta, WaylandMeta};
+use super::FrameMeta;
 
 pub const KIND_CONTROL: u8 = 0;
 pub const KIND_FRAME: u8 = 1;
-pub const KIND_WAYLAND: u8 = 2;
 
 /// Upper bound for a single framed message (4K RGBA is ~33 MiB).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-/// Upper bound for one Wayland passthrough chunk.
-pub const MAX_WAYLAND_CHUNK: usize = 64 * 1024;
 /// Maximum accepted frame width/height.
 pub const MAX_DIMENSION: u32 = 16384;
 
@@ -47,10 +44,6 @@ pub enum CodecError {
         expected: u64,
         actual: usize,
     },
-    #[error("invalid wayland chunk length: {len}")]
-    BadWaylandLen { len: u32 },
-    #[error("wayland chunk length mismatch: declared={declared}, actual={actual}")]
-    WaylandLenMismatch { declared: u32, actual: usize },
     #[error("message length does not fit u32: {0}")]
     LengthOverflow(usize),
 }
@@ -196,46 +189,6 @@ pub fn split_frame(body: &[u8]) -> Result<(FrameMeta, &[u8]), CodecError> {
         return Err(CodecError::PixelLenMismatch {
             declared: meta.pixel_len,
             expected,
-            actual: rest.len(),
-        });
-    }
-    Ok((meta, rest))
-}
-
-pub fn validate_wayland_meta(meta: &WaylandMeta) -> Result<(), CodecError> {
-    if meta.len == 0 || meta.len as usize > MAX_WAYLAND_CHUNK {
-        return Err(CodecError::BadWaylandLen { len: meta.len });
-    }
-    Ok(())
-}
-
-pub async fn write_wayland<W>(
-    writer: &mut W,
-    meta: &WaylandMeta,
-    bytes: &[u8],
-) -> Result<(), CodecError>
-where
-    W: AsyncWrite + Unpin,
-{
-    validate_wayland_meta(meta)?;
-    if bytes.len() != meta.len as usize {
-        return Err(CodecError::WaylandLenMismatch {
-            declared: meta.len,
-            actual: bytes.len(),
-        });
-    }
-
-    let meta_bytes = postcard::to_stdvec(meta)?;
-    write_framed(writer, KIND_WAYLAND, &meta_bytes, bytes).await
-}
-
-/// Split a `kind=2` body into metadata and the raw Wayland byte slice.
-pub fn split_wayland(body: &[u8]) -> Result<(WaylandMeta, &[u8]), CodecError> {
-    let (meta, rest) = postcard::take_from_bytes::<WaylandMeta>(body)?;
-    validate_wayland_meta(&meta)?;
-    if rest.len() != meta.len as usize {
-        return Err(CodecError::WaylandLenMismatch {
-            declared: meta.len,
             actual: rest.len(),
         });
     }

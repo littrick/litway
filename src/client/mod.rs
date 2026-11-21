@@ -6,4 +6,3 @@ pub mod control;
 pub mod net;
 pub mod png;
 pub mod store;
-pub mod wayland_dump;

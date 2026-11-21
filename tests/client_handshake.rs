@@ -13,13 +13,8 @@ async fn client_completes_hello_welcome() {
         let framed = read_framed(&mut stream, MAX_FRAME_BYTES).await.unwrap();
         let msg: ClientMsg = decode_control(&framed.body).unwrap();
         match msg {
-            ClientMsg::Hello {
-                version,
-                want_wayland,
-                ..
-            } => {
+            ClientMsg::Hello { version, .. } => {
                 assert_eq!(version, PROTOCOL_VERSION);
-                assert!(!want_wayland);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -33,7 +28,7 @@ async fn client_completes_hello_welcome() {
         .unwrap();
     });
 
-    let _stream = connect(&addr.to_string(), None, false).await.unwrap();
+    let _stream = connect(&addr.to_string(), None).await.unwrap();
     server.await.unwrap();
 }
 
@@ -56,7 +51,7 @@ async fn client_surfaces_server_error() {
         .unwrap();
     });
 
-    let error = connect(&addr.to_string(), Some("wrong".into()), false)
+    let error = connect(&addr.to_string(), Some("wrong".into()))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("Unauthorized"));

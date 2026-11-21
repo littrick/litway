@@ -8,7 +8,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use litway::client::net::{connect, read_loop};
 use litway::client::png::write_screenshot;
 use litway::client::store::ClientState;
-use litway::client::wayland_dump::WaylandDump;
 use litway::server::net::serve;
 use litway::server::{AppConfig, AppRegistry, start};
 use tokio::net::TcpListener;
@@ -193,10 +192,9 @@ async fn app_frame_reaches_client_and_png() {
     let cmd_tx = handle.command_sender();
     let net = tokio::spawn(serve(tcp, registry.clone(), None, cmd_tx));
 
-    let stream = connect(&addr.to_string(), None, false).await.unwrap();
+    let stream = connect(&addr.to_string(), None).await.unwrap();
     let client_state = Arc::new(ClientState::new());
-    let dump = Arc::new(WaylandDump::new());
-    let reader = tokio::spawn(read_loop(stream, client_state.clone(), dump));
+    let reader = tokio::spawn(read_loop(stream, client_state.clone()));
 
     // Wayland 合成 app：xdg_toplevel + shm buffer。
     let wayland_stream = UnixStream::connect(&socket_path).unwrap();

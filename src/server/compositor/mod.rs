@@ -96,15 +96,14 @@ impl LoopData {
                     self.state.next_app = self.state.next_app.wrapping_add(1);
                     self.state.registry.add(app_id, self.state.default_config);
 
-                    let wayland_stream =
-                        match relay::spawn_relay(stream, self.state.registry.clone(), app_id) {
-                            Ok(stream) => stream,
-                            Err(error) => {
-                                self.state.registry.remove(app_id);
-                                tracing::warn!(app = app_id, %error, "relay setup failed");
-                                continue;
-                            }
-                        };
+                    let wayland_stream = match relay::spawn_relay(stream, app_id) {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            self.state.registry.remove(app_id);
+                            tracing::warn!(app = app_id, %error, "relay setup failed");
+                            continue;
+                        }
+                    };
 
                     let data: Arc<dyn ClientData> = Arc::new(AppClientData {
                         app_id,

@@ -3,16 +3,13 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use litway::protocol::codec::{
-    KIND_CONTROL, KIND_FRAME, KIND_WAYLAND, MAX_FRAME_BYTES, decode_control, read_framed,
-    split_frame, split_wayland, write_control,
+    KIND_CONTROL, KIND_FRAME, MAX_FRAME_BYTES, decode_control, read_framed, split_frame,
+    write_control,
 };
-use litway::protocol::{
-    ClientMsg, ErrorCode, FrameMeta, PROTOCOL_VERSION, PixelFormat, ServerMsg, WaylandDir,
-    WaylandMeta,
-};
+use litway::protocol::{ClientMsg, ErrorCode, FrameMeta, PROTOCOL_VERSION, PixelFormat, ServerMsg};
 use litway::server::compositor::CompositorCmd;
 use litway::server::net::serve;
-use litway::server::registry::{AppConfig, AppMeta, AppRegistry, Frame, WaylandChunk};
+use litway::server::registry::{AppConfig, AppMeta, AppRegistry, Frame};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
@@ -20,7 +17,6 @@ use tokio::time::timeout;
 enum Incoming {
     Msg(ServerMsg),
     Frame(FrameMeta, Vec<u8>),
-    Wayland(WaylandMeta, Vec<u8>),
 }
 
 async fn read_incoming(stream: &mut TcpStream) -> Incoming {
@@ -32,10 +28,6 @@ async fn read_incoming(stream: &mut TcpStream) -> Incoming {
         KIND_FRAME => {
             let (meta, pixels) = split_frame(&framed.body).expect("frame");
             Incoming::Frame(meta, pixels.to_vec())
-        }
-        KIND_WAYLAND => {
-            let (meta, bytes) = split_wayland(&framed.body).expect("wayland");
-            Incoming::Wayland(meta, bytes.to_vec())
         }
         other => panic!("unknown kind {other}"),
     }
@@ -67,18 +59,6 @@ async fn next_frame(stream: &mut TcpStream) -> (FrameMeta, Vec<u8>) {
     })
     .await
     .expect("timed out waiting for frame")
-}
-
-async fn next_wayland(stream: &mut TcpStream) -> (WaylandMeta, Vec<u8>) {
-    timeout(Duration::from_secs(3), async {
-        loop {
-            if let Incoming::Wayland(meta, bytes) = read_incoming(stream).await {
-                return (meta, bytes);
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for wayland chunk")
 }
 
 fn seed_registry(registry: &AppRegistry) {
@@ -127,7 +107,6 @@ async fn tcp_handshake_snapshot_and_control() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: None,
-            want_wayland: true,
         },
     )
     .await
@@ -198,17 +177,6 @@ async fn tcp_handshake_snapshot_and_control() {
         _ => unreachable!(),
     }
 
-    registry.publish_wayland(Arc::new(WaylandChunk {
-        app: 1,
-        dir: WaylandDir::C2s,
-        seq: 0,
-        bytes: b"hello".to_vec().into(),
-    }));
-    let (wayland_meta, bytes) = next_wayland(&mut stream).await;
-    assert_eq!(wayland_meta.app, 1);
-    assert_eq!(wayland_meta.dir, WaylandDir::C2s);
-    assert_eq!(bytes, b"hello");
-
     registry.remove(1);
     next_msg(&mut stream, |msg| {
         matches!(msg, ServerMsg::AppClosed { app: 1 })
@@ -230,7 +198,6 @@ async fn tcp_rejects_bad_version_and_token() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION + 1,
             token: None,
-            want_wayland: false,
         },
     )
     .await
@@ -250,7 +217,6 @@ async fn tcp_rejects_bad_version_and_token() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: Some("wrong".into()),
-            want_wayland: false,
         },
     )
     .await
@@ -270,7 +236,6 @@ async fn tcp_rejects_bad_version_and_token() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: Some("secret".into()),
-            want_wayland: false,
         },
     )
     .await

@@ -195,7 +195,6 @@ async fn configure_reaches_output_and_toplevel() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: None,
-            want_wayland: false,
         },
     )
     .await

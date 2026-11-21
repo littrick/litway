@@ -1,7 +1,6 @@
 use litway::protocol::codec::{
-    self, CodecError, KIND_FRAME, KIND_WAYLAND, MAX_FRAME_BYTES, MAX_WAYLAND_CHUNK, decode_control,
-    read_framed, split_frame, split_wayland, write_control, write_frame, write_framed,
-    write_wayland,
+    self, CodecError, KIND_FRAME, MAX_FRAME_BYTES, decode_control, read_framed, split_frame,
+    write_control, write_frame, write_framed,
 };
 use litway::protocol::*;
 use tokio::io::{AsyncWriteExt, duplex};
@@ -11,7 +10,6 @@ fn client_msgs() -> Vec<ClientMsg> {
         ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: Some("secret".into()),
-            want_wayland: true,
         },
         ClientMsg::Configure {
             app: 1,
@@ -127,25 +125,6 @@ async fn frame_roundtrip_over_framing() {
 }
 
 #[tokio::test]
-async fn wayland_roundtrip_over_framing() {
-    let (mut tx, mut rx) = duplex(4096);
-    let meta = WaylandMeta {
-        app: 1,
-        dir: WaylandDir::C2s,
-        seq: 3,
-        len: 5,
-    };
-
-    write_wayland(&mut tx, &meta, b"hello").await.unwrap();
-
-    let framed = read_framed(&mut rx, MAX_FRAME_BYTES).await.unwrap();
-    assert_eq!(framed.kind, KIND_WAYLAND);
-    let (got, rest) = split_wayland(&framed.body).unwrap();
-    assert_eq!(got, meta);
-    assert_eq!(rest, b"hello");
-}
-
-#[tokio::test]
 async fn truncated_body_is_eof() {
     let (mut tx, mut rx) = duplex(1024);
     tx.write_u32(10).await.unwrap();
@@ -233,41 +212,6 @@ async fn write_frame_rejects_short_pixels() {
     let meta = frame_meta(4, 4);
     let err = write_frame(&mut tx, &meta, &[0u8; 10]).await.unwrap_err();
     assert!(matches!(err, CodecError::PixelLenMismatch { .. }));
-}
-
-#[test]
-fn wayland_len_mismatch_is_rejected() {
-    let meta = WaylandMeta {
-        app: 1,
-        dir: WaylandDir::S2c,
-        seq: 0,
-        len: 5,
-    };
-    let mut body = postcard::to_stdvec(&meta).unwrap();
-    body.extend_from_slice(b"abc");
-
-    let err = split_wayland(&body).unwrap_err();
-    assert!(matches!(
-        err,
-        CodecError::WaylandLenMismatch {
-            declared: 5,
-            actual: 3
-        }
-    ));
-}
-
-#[test]
-fn wayland_oversized_chunk_is_rejected() {
-    let meta = WaylandMeta {
-        app: 1,
-        dir: WaylandDir::C2s,
-        seq: 0,
-        len: (MAX_WAYLAND_CHUNK + 1) as u32,
-    };
-    let body = postcard::to_stdvec(&meta).unwrap();
-
-    let err = split_wayland(&body).unwrap_err();
-    assert!(matches!(err, CodecError::BadWaylandLen { .. }));
 }
 
 #[tokio::test]

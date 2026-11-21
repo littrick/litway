@@ -10,20 +10,15 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::client::store::ClientState;
-use crate::client::wayland_dump::WaylandDump;
 use crate::protocol::codec::{
-    CodecError, KIND_CONTROL, KIND_FRAME, KIND_WAYLAND, MAX_FRAME_BYTES, decode_control,
-    read_framed, split_frame, split_wayland, write_control,
+    CodecError, KIND_CONTROL, KIND_FRAME, MAX_FRAME_BYTES, decode_control, read_framed,
+    split_frame, write_control,
 };
 use crate::protocol::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
 use crate::server::registry::{AppConfig, Frame};
 
 /// 连接 server 并完成 Hello/Welcome；返回已握手的 TCP 流。
-pub async fn connect(
-    addr: &str,
-    token: Option<String>,
-    want_wayland: bool,
-) -> anyhow::Result<TcpStream> {
+pub async fn connect(addr: &str, token: Option<String>) -> anyhow::Result<TcpStream> {
     let mut stream = timeout(Duration::from_secs(10), TcpStream::connect(addr))
         .await
         .context("connect timed out")?
@@ -35,7 +30,6 @@ pub async fn connect(
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token,
-            want_wayland,
         },
     )
     .await
@@ -64,11 +58,7 @@ pub async fn connect(
 }
 
 /// 持续读取 server 推送，更新本地 AppStore；连接关闭时返回 `Ok(())`。
-pub async fn read_loop<R>(
-    mut stream: R,
-    state: Arc<ClientState>,
-    wayland: Arc<WaylandDump>,
-) -> anyhow::Result<()>
+pub async fn read_loop<R>(mut stream: R, state: Arc<ClientState>) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
 {
@@ -106,7 +96,6 @@ where
                     }
                     ServerMsg::AppClosed { app } => {
                         state.remove(app);
-                        wayland.close_app(app);
                     }
                     ServerMsg::Apps { apps } => {
                         for summary in apps {
@@ -135,10 +124,6 @@ where
                     meta,
                     pixels: pixels.into(),
                 })));
-            }
-            KIND_WAYLAND => {
-                let (meta, bytes) = split_wayland(&framed.body).context("bad wayland chunk")?;
-                wayland.on_chunk(&meta, bytes);
             }
             other => bail!("unexpected message kind {other}"),
         }

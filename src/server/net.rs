@@ -1,6 +1,6 @@
-//! TCP 通道：握手、快照、增量推流与 Wayland 透传。
+//! TCP 通道：握手、快照与增量推流。
 //!
-//! 一个连接复用所有 app；writer 订阅 registry epoch 与 wayland broadcast，
+//! 一个连接复用所有 app；writer 订阅 registry epoch，
 //! reader 处理 `ClientMsg` 并通过 mpsc 把响应交给 writer。
 
 use std::collections::HashMap;
@@ -11,16 +11,16 @@ use std::time::Duration;
 use calloop::channel::Sender;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 use crate::protocol::codec::{
     CodecError, KIND_CONTROL, MAX_FRAME_BYTES, decode_control, read_framed, write_control,
-    write_frame, write_wayland,
+    write_frame,
 };
-use crate::protocol::{AppId, AppSummary, ClientMsg, PROTOCOL_VERSION, ServerMsg, WaylandMeta};
+use crate::protocol::{AppId, AppSummary, ClientMsg, PROTOCOL_VERSION, ServerMsg};
 use crate::server::compositor::CompositorCmd;
-use crate::server::registry::{AppConfig, AppMeta, AppRegistry, AppState, Frame, WaylandChunk};
+use crate::server::registry::{AppConfig, AppMeta, AppRegistry, AppState, Frame};
 
 /// 启动 TCP accept 循环。
 pub async fn serve(
@@ -73,7 +73,6 @@ async fn handle_connection(
     let Ok(ClientMsg::Hello {
         version,
         token: client_token,
-        want_wayland,
     }) = decode_control::<ClientMsg>(&hello.body)
     else {
         send_error(
@@ -119,13 +118,8 @@ async fn handle_connection(
         .await
         .map_err(io_err)?;
 
-    tracing::info!(
-        want_wayland,
-        apps = registry.len(),
-        "tcp client handshake accepted"
-    );
+    tracing::info!(apps = registry.len(), "tcp client handshake accepted");
     let epoch_rx = registry.subscribe();
-    let wayland_rx = want_wayland.then(|| registry.subscribe_wayland());
 
     let (read_half, write_half) = stream.into_split();
     let (control_tx, control_rx) = mpsc::channel(64);
@@ -134,7 +128,6 @@ async fn handle_connection(
         write_half,
         registry.clone(),
         epoch_rx,
-        wayland_rx,
         control_rx,
     ));
 
@@ -281,10 +274,9 @@ async fn writer_loop(
     mut writer: OwnedWriteHalf,
     registry: Arc<AppRegistry>,
     mut epoch_rx: watch::Receiver<u64>,
-    mut wayland_rx: Option<broadcast::Receiver<Arc<WaylandChunk>>>,
     mut control_rx: mpsc::Receiver<ServerMsg>,
 ) -> io::Result<()> {
-    tracing::info!(wayland = wayland_rx.is_some(), "tcp writer started");
+    tracing::info!("tcp writer started");
     let mut known: HashMap<AppId, SentState> = HashMap::new();
     scan_and_send(&mut writer, &registry, &mut known).await?;
 
@@ -303,44 +295,10 @@ async fn writer_loop(
                 }
                 scan_and_send(&mut writer, &registry, &mut known).await?;
             }
-            chunk = recv_chunk(&mut wayland_rx) => {
-                match chunk {
-                    Ok(Some(chunk)) => {
-                        tracing::debug!(
-                            app = chunk.app,
-                            dir = ?chunk.dir,
-                            seq = chunk.seq,
-                            len = chunk.bytes.len(),
-                            "forward wayland chunk"
-                        );
-                        let meta = WaylandMeta {
-                            app: chunk.app,
-                            dir: chunk.dir,
-                            seq: chunk.seq,
-                            len: chunk.bytes.len() as u32,
-                        };
-                        write_wayland(&mut writer, &meta, &chunk.bytes).await.map_err(io_err)?;
-                    }
-                    Ok(None) => break,
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(skipped = n, "wayland 透传 chunk 被丢弃");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
         }
     }
 
     Ok(())
-}
-
-async fn recv_chunk(
-    rx: &mut Option<broadcast::Receiver<Arc<WaylandChunk>>>,
-) -> Result<Option<Arc<WaylandChunk>>, broadcast::error::RecvError> {
-    match rx {
-        Some(rx) => Ok(Some(rx.recv().await?)),
-        None => std::future::pending().await,
-    }
 }
 
 async fn scan_and_send(

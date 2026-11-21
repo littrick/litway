@@ -2,24 +2,20 @@
 //!
 //! 每个 app 两个 detached 阻塞线程：C2S 线程读 app socket、写 wayland-server 端；
 //! S2C 线程反向。字节原样转发（chunk 边界 = `recvmsg` 边界），`SCM_RIGHTS`
-//! fd 原样转发；每个 chunk 的副本 tee 到
-//! [`AppRegistry::publish_wayland`]，供 TCP 侧透传。
+//! fd 原样转发。
 //!
-//! 设计见 `project_docs/00_plan/1.2_server.md` §2.1 与
-//! `project_docs/00_plan/1.1_protocol.md` §11。
+//! 私有协议不传输 Wayland 字节，因此 relay 只做本地转发，不再 tee 到 TCP。
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 
 use nix::errno::Errno;
 use nix::sys::socket::{
     ControlMessage, ControlMessageOwned, MsgFlags, Shutdown, recvmsg, sendmsg, shutdown,
 };
 
-use crate::protocol::{AppId, WaylandDir};
-use crate::server::registry::{AppRegistry, WaylandChunk};
+use crate::protocol::AppId;
 
 /// 读缓冲大小，也是单个 `recvmsg` 转发的最大 payload。
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -28,17 +24,29 @@ const CHUNK_SIZE: usize = 64 * 1024;
 /// 通过 `MSG_CTRUNC` 报告。
 const SCM_MAX_FD: usize = 16;
 
+/// relay 方向，仅用于日志。
+#[derive(Debug, Clone, Copy)]
+enum Direction {
+    C2s,
+    S2c,
+}
+
+impl Direction {
+    fn name(self) -> &'static str {
+        match self {
+            Self::C2s => "litway-relay-c2s",
+            Self::S2c => "litway-relay-s2c",
+        }
+    }
+}
+
 /// 在接受的 app socket 与 `wayland-server` 之间插入 relay。
 ///
 /// 创建 `UnixStream::pair()`，返回 wayland-server 端（阻塞，可直接交给
 /// `DisplayHandle::insert_client`）。这里会把 app socket 切回阻塞模式，
 /// 因为 relay 使用阻塞 `recvmsg`/`sendmsg`；随后两个 detached 线程双向搬运
 /// 字节与 fd。
-pub fn spawn_relay(
-    app: UnixStream,
-    registry: Arc<AppRegistry>,
-    app_id: AppId,
-) -> io::Result<UnixStream> {
+pub fn spawn_relay(app: UnixStream, app_id: AppId) -> io::Result<UnixStream> {
     let (relay_end, wayland_end) = UnixStream::pair()?;
 
     // acceptor 可能把 app socket 留成 nonblocking；relay 需要阻塞模式。
@@ -50,12 +58,11 @@ pub fn spawn_relay(
     spawn_direction(
         app.try_clone()?,
         relay_end.try_clone()?,
-        registry.clone(),
         app_id,
-        WaylandDir::C2s,
+        Direction::C2s,
     )?;
     // S2C：读 relay 端，写 app socket。
-    spawn_direction(relay_end, app, registry, app_id, WaylandDir::S2c)?;
+    spawn_direction(relay_end, app, app_id, Direction::S2c)?;
 
     Ok(wayland_end)
 }
@@ -65,18 +72,13 @@ pub fn spawn_relay(
 fn spawn_direction(
     reader: UnixStream,
     writer: UnixStream,
-    registry: Arc<AppRegistry>,
     app_id: AppId,
-    dir: WaylandDir,
+    dir: Direction,
 ) -> io::Result<()> {
-    let name = match dir {
-        WaylandDir::C2s => "litway-relay-c2s",
-        WaylandDir::S2c => "litway-relay-s2c",
-    };
     std::thread::Builder::new()
-        .name(name.into())
+        .name(dir.name().into())
         .spawn(move || {
-            match relay_direction(&reader, &writer, &registry, app_id, dir) {
+            match relay_direction(&reader, &writer) {
                 Ok(()) => tracing::debug!(app = app_id, ?dir, "relay 方向关闭"),
                 Err(error) => {
                     tracing::debug!(app = app_id, ?dir, %error, "relay 方向失败");
@@ -90,16 +92,9 @@ fn spawn_direction(
 }
 
 /// 单向搬运，直到 EOF 或错误。
-fn relay_direction(
-    reader: &UnixStream,
-    writer: &UnixStream,
-    registry: &AppRegistry,
-    app_id: AppId,
-    dir: WaylandDir,
-) -> io::Result<()> {
+fn relay_direction(reader: &UnixStream, writer: &UnixStream) -> io::Result<()> {
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut cmsg_buffer = nix::cmsg_space!([RawFd; SCM_MAX_FD]);
-    let mut seq: u64 = 0;
 
     loop {
         let (len, fds) = match receive(reader, &mut buffer, &mut cmsg_buffer) {
@@ -111,16 +106,6 @@ fn relay_direction(
         if len == 0 {
             return Ok(());
         }
-
-        let chunk_seq = seq;
-        seq = seq.wrapping_add(1);
-        let bytes: Arc<[u8]> = Arc::from(&buffer[..len]);
-        registry.publish_wayland(Arc::new(WaylandChunk {
-            app: app_id,
-            dir,
-            seq: chunk_seq,
-            bytes,
-        }));
 
         send_chunk(writer, &buffer[..len], &fds)?;
         // `fds` 在这里 drop：内核在 sendmsg 时已经复制过它们。

@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::ArcSwapOption;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
-use crate::protocol::{AppId, FrameMeta, WaylandDir};
+use crate::protocol::{AppId, FrameMeta};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppMeta {
@@ -43,15 +43,6 @@ pub struct Frame {
     pub pixels: Arc<[u8]>,
 }
 
-/// 透传给 client 的一段 Wayland 原始字节。
-#[derive(Debug)]
-pub struct WaylandChunk {
-    pub app: AppId,
-    pub dir: WaylandDir,
-    pub seq: u64,
-    pub bytes: Arc<[u8]>,
-}
-
 /// 单个 app 的可变状态。
 #[derive(Debug)]
 pub struct AppState {
@@ -82,17 +73,14 @@ impl AppState {
 pub struct AppRegistry {
     apps: RwLock<BTreeMap<AppId, Arc<AppState>>>,
     epoch: watch::Sender<u64>,
-    wayland_tx: broadcast::Sender<Arc<WaylandChunk>>,
 }
 
 impl AppRegistry {
     pub fn new() -> Self {
         let (epoch, _) = watch::channel(0);
-        let (wayland_tx, _) = broadcast::channel(256);
         Self {
             apps: RwLock::new(BTreeMap::new()),
             epoch,
-            wayland_tx,
         }
     }
 
@@ -104,15 +92,6 @@ impl AppRegistry {
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.epoch.subscribe()
-    }
-
-    pub fn subscribe_wayland(&self) -> broadcast::Receiver<Arc<WaylandChunk>> {
-        self.wayland_tx.subscribe()
-    }
-
-    /// 投递一段 Wayland 透传字节；没有订阅者时直接丢弃。
-    pub fn publish_wayland(&self, chunk: Arc<WaylandChunk>) {
-        let _ = self.wayland_tx.send(chunk);
     }
 
     pub fn add(&self, id: AppId, config: AppConfig) -> Arc<AppState> {

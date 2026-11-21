@@ -31,18 +31,6 @@ enum Command {
 
         #[arg(long)]
         token: Option<String>,
-
-        /// Dump raw Wayland passthrough bytes into this directory.
-        #[arg(long)]
-        wayland_dump: Option<PathBuf>,
-
-        /// Do not ask the server for Wayland passthrough bytes.
-        #[arg(long)]
-        no_wayland: bool,
-
-        /// Cap for each per-app dump file (0 = unlimited).
-        #[arg(long, default_value_t = 256 * 1024 * 1024)]
-        max_wayland_bytes: u64,
     },
 
     /// List known applications.
@@ -106,32 +94,16 @@ async fn main() -> anyhow::Result<()> {
     let control_path = control_path(&cli.control);
 
     match &cli.command {
-        Command::Run {
-            connect,
-            token,
-            wayland_dump,
-            no_wayland,
-            max_wayland_bytes,
-        } => {
+        Command::Run { connect, token } => {
             tracing::info!(
                 connect = %connect,
                 token = token.is_some(),
-                ?wayland_dump,
-                no_wayland,
-                max_wayland_bytes,
                 control = %control_path.display(),
                 "litway-client run"
             );
 
-            let stream = litway::client::net::connect(connect, token.clone(), !no_wayland).await?;
+            let stream = litway::client::net::connect(connect, token.clone()).await?;
             let state = Arc::new(litway::client::store::ClientState::new());
-            let dump = Arc::new(match wayland_dump {
-                Some(dir) => litway::client::wayland_dump::WaylandDump::new_with_dump(
-                    dir.clone(),
-                    *max_wayland_bytes,
-                ),
-                None => litway::client::wayland_dump::WaylandDump::new(),
-            });
 
             let (reader_half, writer_half) = stream.into_split();
             let (server_tx, server_rx) = tokio::sync::mpsc::channel(16);
@@ -142,11 +114,8 @@ async fn main() -> anyhow::Result<()> {
                     server_tx,
                 },
             ));
-            let reader_task = tokio::spawn(litway::client::net::read_loop(
-                reader_half,
-                state.clone(),
-                dump,
-            ));
+            let reader_task =
+                tokio::spawn(litway::client::net::read_loop(reader_half, state.clone()));
             let writer_task = tokio::spawn(litway::client::net::write_loop(writer_half, server_rx));
 
             tracing::info!("connected; control socket {}", control_path.display());

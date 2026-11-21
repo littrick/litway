@@ -1,17 +1,16 @@
-//! SF-3.2.1–3.2.3：app socket ↔ wayland-server relay 测试。
+//! SF-3.2.1–3.2.2：app socket ↔ wayland-server relay 测试。
+//!
+//! 私有协议不再透传 Wayland 字节，因此这里只验证 relay 的本地转发能力：
+//! 双向字节、SCM_RIGHTS fd、EOF 传播。
 
 use std::io::{self, IoSlice, IoSliceMut, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use litway::protocol::WaylandDir;
 use litway::server::compositor::relay::spawn_relay;
-use litway::server::registry::{AppRegistry, WaylandChunk};
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
-use tokio::sync::broadcast;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -19,11 +18,10 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// `(app, app_relay)` 是 app 到 relay 的连接；relay 插在 `app_relay` 上，
 /// 返回 wayland-server 端。
-fn make_relay() -> (UnixStream, UnixStream, Arc<AppRegistry>) {
+fn make_relay() -> (UnixStream, UnixStream) {
     let (app_relay, app) = UnixStream::pair().unwrap();
-    let registry = Arc::new(AppRegistry::new());
-    let wayland = spawn_relay(app_relay, registry.clone(), 1).unwrap();
-    (app, wayland, registry)
+    let wayland = spawn_relay(app_relay, 1).unwrap();
+    (app, wayland)
 }
 
 fn set_timeouts(stream: &UnixStream) {
@@ -39,32 +37,9 @@ fn temp_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("litway-relay-{tag}-{}-{nanos}", std::process::id()))
 }
 
-/// 轮询 broadcast，避免无限阻塞。
-fn recv_chunk(rx: &mut broadcast::Receiver<Arc<WaylandChunk>>) -> Arc<WaylandChunk> {
-    let start = Instant::now();
-    loop {
-        match rx.try_recv() {
-            Ok(chunk) => return chunk,
-            Err(broadcast::error::TryRecvError::Empty) => {
-                assert!(
-                    start.elapsed() < TIMEOUT,
-                    "timed out waiting for a wayland chunk"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                panic!("broadcast receiver lagged by {skipped} chunks")
-            }
-            Err(broadcast::error::TryRecvError::Closed) => {
-                panic!("broadcast channel closed")
-            }
-        }
-    }
-}
-
 #[test]
 fn relays_bytes_in_both_directions() {
-    let (mut app, mut wayland, _registry) = make_relay();
+    let (mut app, mut wayland) = make_relay();
     set_timeouts(&app);
     set_timeouts(&wayland);
 
@@ -80,30 +55,8 @@ fn relays_bytes_in_both_directions() {
 }
 
 #[test]
-fn broadcasts_c2s_and_s2c_chunks() {
-    let (mut app, mut wayland, registry) = make_relay();
-    set_timeouts(&app);
-    set_timeouts(&wayland);
-    let mut rx = registry.subscribe_wayland();
-
-    app.write_all(b"c2s bytes").unwrap();
-    let chunk = recv_chunk(&mut rx);
-    assert_eq!(chunk.app, 1);
-    assert_eq!(chunk.dir, WaylandDir::C2s);
-    assert_eq!(chunk.seq, 0);
-    assert_eq!(chunk.bytes.as_ref(), b"c2s bytes");
-
-    wayland.write_all(b"s2c bytes").unwrap();
-    let chunk = recv_chunk(&mut rx);
-    assert_eq!(chunk.app, 1);
-    assert_eq!(chunk.dir, WaylandDir::S2c);
-    assert_eq!(chunk.seq, 0);
-    assert_eq!(chunk.bytes.as_ref(), b"s2c bytes");
-}
-
-#[test]
 fn forwards_scm_rights_fd() {
-    let (app, wayland, _registry) = make_relay();
+    let (app, wayland) = make_relay();
     set_timeouts(&wayland);
 
     let path = temp_path("fd");
@@ -154,7 +107,7 @@ fn forwards_scm_rights_fd() {
 
 #[test]
 fn propagates_eof_without_hanging() {
-    let (app, mut wayland, _registry) = make_relay();
+    let (app, mut wayland) = make_relay();
     wayland.set_read_timeout(Some(TIMEOUT)).unwrap();
 
     drop(app);

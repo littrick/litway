@@ -78,8 +78,8 @@ pub struct ClientState {
     apps: RwLock<BTreeMap<AppId, Arc<AppSlot>>>,
     windows: RwLock<BTreeMap<WindowId, Arc<WindowSlot>>>,
     input_tx: Mutex<Option<tokio::sync::mpsc::Sender<ClientMsg>>>,
-    /// 用户已点击关闭的窗口；UI 会停放最后一个窗口以保持 GPUI 事件循环。
-    user_closed: Mutex<BTreeSet<WindowId>>,
+    /// 已经在本地关闭的窗口；GPUI 重启后不能把这些窗口重新打开。
+    closed_windows: Mutex<BTreeSet<WindowId>>,
     launch_exited: AtomicBool,
     launch_code: AtomicI32,
     launch_notify: tokio::sync::Notify,
@@ -94,7 +94,7 @@ impl Default for ClientState {
             apps: RwLock::new(BTreeMap::new()),
             windows: RwLock::new(BTreeMap::new()),
             input_tx: Mutex::new(None),
-            user_closed: Mutex::new(BTreeSet::new()),
+            closed_windows: Mutex::new(BTreeSet::new()),
             launch_exited: AtomicBool::new(false),
             launch_code: AtomicI32::new(0),
             launch_notify: tokio::sync::Notify::new(),
@@ -148,9 +148,9 @@ impl ClientState {
     }
 
     pub fn remove_window(&self, window: WindowId) -> Option<Arc<WindowSlot>> {
-        self.user_closed
+        self.closed_windows
             .lock()
-            .expect("user closed poisoned")
+            .expect("closed windows poisoned")
             .remove(&window);
         self.windows
             .write()
@@ -158,17 +158,17 @@ impl ClientState {
             .remove(&window)
     }
 
-    pub fn mark_user_closed(&self, window: WindowId) {
-        self.user_closed
+    pub fn mark_window_closed(&self, window: WindowId) {
+        self.closed_windows
             .lock()
-            .expect("user closed poisoned")
+            .expect("closed windows poisoned")
             .insert(window);
     }
 
-    pub fn is_user_closed(&self, window: WindowId) -> bool {
-        self.user_closed
+    pub fn is_window_closed(&self, window: WindowId) -> bool {
+        self.closed_windows
             .lock()
-            .expect("user closed poisoned")
+            .expect("closed windows poisoned")
             .contains(&window)
     }
 

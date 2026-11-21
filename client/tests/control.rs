@@ -353,7 +353,6 @@ async fn close_window_forwards_to_server_channel() {
         h.request(CtlReq::CloseWindow { window: 7 }).await,
         CtlRes::Ok
     );
-    assert!(h.state.is_user_closed(7));
     let msg = timeout(Duration::from_secs(1), rx.recv())
         .await
         .expect("close forward timeout")

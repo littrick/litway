@@ -10,15 +10,20 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, ImageSource, IntoElement, KeyDownEvent,
     KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, RenderImage, ResizeEdge, SharedString, Window, WindowBounds, WindowHandle,
-    WindowOptions, div, img, point, prelude::*, px, rgb, size,
+    Point, Render, RenderImage, ResizeEdge, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, div, img, point, prelude::*,
+    px, rgb, size,
 };
 use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId};
 
 use crate::store::{ClientState, WindowSlot};
 
-/// 自绘 titlebar 高度；窗口内容区仍保持 APP framebuffer 尺寸。
-const HEADER_HEIGHT: f32 = 40.0;
+/// 标题栏字号；标题栏高度以它为基准，改字号时整体等比变化。
+const HEADER_FONT_SIZE: f32 = 14.0;
+
+/// 自绘 titlebar 高度 = 字号 × 2.0（当前 28px，容纳单行标题/信息）。
+/// 窗口内容区仍保持 APP framebuffer 尺寸。
+const HEADER_HEIGHT: f32 = HEADER_FONT_SIZE * 2.0;
 
 /// 单个窗口两次上传图像的最小间隔。
 const MIN_UPLOAD_INTERVAL: Duration = Duration::from_millis(100);
@@ -121,6 +126,14 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                             px(MIN_CONTENT_WIDTH as f32),
                             px((MIN_CONTENT_HEIGHT as f32) + HEADER_HEIGHT),
                         )),
+                        // 去掉平台默认标题栏/系统菜单，统一用自绘标题栏。
+                        titlebar: Some(TitlebarOptions {
+                            appears_transparent: true,
+                            ..Default::default()
+                        }),
+                        // Wayland 下请求 client-side decoration，避免合成器
+                        // 在自绘标题栏外再画一份默认装饰。
+                        window_decorations: Some(WindowDecorations::Client),
                         ..Default::default()
                     };
                     match cx.open_window(options, move |_, cx| {
@@ -539,7 +552,6 @@ impl Render for WindowView {
             .size_full()
             .bg(rgb(0x181818))
             .text_color(rgb(0xeeeeee))
-            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
                 this.key(&event.keystroke.key, true, event.keystroke.modifiers);
             }))
@@ -583,19 +595,22 @@ impl Render for WindowView {
                     .child(
                         div()
                             .id("title-drag")
+                            // 隐藏系统标题栏后，Windows 靠这个标记把该区域
+                            // 当作 HTCAPTION 交给系统拖拽。
+                            .window_control_area(WindowControlArea::Drag)
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
                             .flex_1()
                             .w(px(0.))
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.start_window_move();
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                begin_window_drag(window, cx);
                             })
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_sm()
+                                    .text_size(px(HEADER_FONT_SIZE))
                                     .truncate()
                                     .child(self.title.clone()),
                             )
@@ -639,6 +654,10 @@ impl Render for WindowView {
                     .child(
                         div()
                             .id("content")
+                            // 焦点只挂在内容区：根节点挂 focus 会在标题栏
+                            // 点击时触发 GPUI 的 prevent_default，吞掉
+                            // HTCAPTION 的非客户区拖拽。
+                            .track_focus(&self.focus_handle)
                             .size_full()
                             .flex()
                             .items_center()
@@ -722,6 +741,21 @@ fn title_button(
         })
 }
 
+/// 标题栏左键按下。
+///
+/// Windows 上该区域由 [`TitlebarOptions`] 隐藏系统标题栏后，靠
+/// `WindowControlArea::Drag` 让 WM_NCHITTEST 返回 HTCAPTION，再由
+/// DefWindowProc 完成原生拖动。这里必须 `propagate`，否则 GPUI 会把
+/// 非客户区鼠标事件当成已处理，系统收不到拖动。
+///
+/// Wayland/X11 没有该机制，继续用 `start_window_move`。
+fn begin_window_drag(_window: &mut Window, _cx: &mut App) {
+    #[cfg(not(windows))]
+    _window.start_window_move();
+    #[cfg(windows)]
+    _cx.propagate();
+}
+
 fn keycode_for_key(key: &str) -> Option<u32> {
     let code = match key {
         "a" => 30,
@@ -782,7 +816,7 @@ fn keycode_for_key(key: &str) -> Option<u32> {
 
 fn window_title(window: WindowId, slot: &WindowSlot) -> SharedString {
     let name = slot.title().unwrap_or_else(|| format!("window {window}"));
-    format!("litway · {name}").into()
+    format!("{name}").into()
 }
 
 /// 把私有协议的紧凑像素转换成 GPUI 需要的 BGRA `RenderImage`。

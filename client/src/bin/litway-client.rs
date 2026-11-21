@@ -33,12 +33,8 @@ enum Command {
         #[arg(long)]
         token: Option<String>,
 
-        /// 兼容旧命令；GUI 现在是默认，显式传入也不会改变行为。
-        #[arg(long, hide = true)]
-        gui: bool,
-
-        /// 关闭 GUI，使用 headless 模式（容器/截图/调试）。别名 --no-gui。
-        #[arg(long, alias = "no-gui")]
+        /// 关闭 GUI，使用 headless 模式（容器/截图/调试）。
+        #[arg(long)]
         headless: bool,
 
         /// 不发送 Launch；只观察 server 上已有的 app（回归/调试模式）。
@@ -441,7 +437,6 @@ async fn main() -> anyhow::Result<()> {
         Command::Run {
             connect,
             token,
-            gui: _,
             headless,
             no_launch,
             command,

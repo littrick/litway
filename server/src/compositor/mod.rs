@@ -32,6 +32,12 @@ use litway_protocol::AppId;
 
 use state::{AppClientData, CompositorState};
 
+/// surface tick 的全局粒度。
+///
+/// 1ms 足够覆盖 240fps 的配置（受调度量化影响，实际接近 200fps），
+/// 同时避免为每个 app 单独维护 calloop Timer。
+const TICK: Duration = Duration::from_millis(1);
+
 /// tokio 侧发给 Wayland 线程的命令。
 #[derive(Debug, Clone, Copy)]
 pub enum CompositorCmd {
@@ -257,13 +263,13 @@ fn init(
             .map_err(|error| error.to_string())?;
         handle
             .insert_source(
-                Timer::from_duration(Duration::from_millis(10)),
+                Timer::from_duration(TICK),
                 |_deadline, _, data: &mut LoopData| {
                     data.state.tick_surfaces();
                     if let Err(error) = data.display.flush_clients() {
                         tracing::warn!(%error, "flush after timer tick failed");
                     }
-                    TimeoutAction::ToDuration(Duration::from_millis(10))
+                    TimeoutAction::ToDuration(TICK)
                 },
             )
             .map_err(|error| error.to_string())?;
@@ -284,4 +290,14 @@ fn init(
     };
 
     Ok((event_loop, data, ping, stop_flag))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_is_fine_enough_for_240_fps() {
+        assert!(TICK <= Duration::from_secs_f64(1.0 / 240.0));
+    }
 }

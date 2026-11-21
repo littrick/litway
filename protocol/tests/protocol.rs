@@ -52,6 +52,7 @@ fn client_msgs() -> Vec<ClientMsg> {
             width: 800,
             height: 600,
         },
+        ClientMsg::CloseWindow { window: 1 },
         ClientMsg::ListApps,
         ClientMsg::GetTraffic,
         ClientMsg::Ping { nonce: 42 },

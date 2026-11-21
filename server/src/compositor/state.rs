@@ -43,6 +43,8 @@ pub(super) struct CompositorState {
     pub apps: Mutex<HashMap<AppId, AppHandles>>,
     /// window → surface / app，用于注入 pointer 事件。
     pub window_surfaces: Mutex<HashMap<litway_protocol::WindowId, (AppId, wl_surface::WlSurface)>>,
+    /// window → xdg_toplevel，用于发送 close。
+    pub window_toplevels: Mutex<HashMap<litway_protocol::WindowId, xdg_toplevel::XdgToplevel>>,
 }
 
 impl CompositorState {
@@ -87,6 +89,17 @@ impl CompositorState {
                     .map(|(_, window)| window.config.lock().expect("window config poisoned").fps)
                     .unwrap_or(60);
                 self.apply_window_config(window, width, height, fps);
+            }
+            CompositorCmd::CloseWindow { window } => {
+                if let Some(toplevel) = self
+                    .window_toplevels
+                    .lock()
+                    .expect("window toplevels poisoned")
+                    .remove(&window)
+                {
+                    toplevel.close();
+                    tracing::info!(window, "sent xdg_toplevel.close");
+                }
             }
         }
     }
@@ -370,6 +383,7 @@ mod tests {
             surfaces: Mutex::new(vec![surface]),
             apps: Mutex::new(HashMap::from([(1, AppHandles::default())])),
             window_surfaces: Mutex::new(HashMap::new()),
+            window_toplevels: Mutex::new(HashMap::new()),
         };
 
         state.cleanup_missing();

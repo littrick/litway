@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible wire change.
 ///
-/// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸。
-pub const PROTOCOL_VERSION: u16 = 5;
+/// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
+/// v6：新增 CloseWindow。
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -129,6 +130,10 @@ pub enum ClientMsg {
         window: WindowId,
         width: u32,
         height: u32,
+    },
+    /// 用户关闭 client 窗口，请求 server 向 APP 发送 xdg_toplevel.close。
+    CloseWindow {
+        window: WindowId,
     },
     ListApps,
     /// 请求 server 立即回一份流量快照。

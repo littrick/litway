@@ -28,8 +28,6 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
         cx.spawn(async move |cx| {
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
             let mut closed: HashSet<WindowId> = HashSet::new();
-            let mut saw_window = false;
-            let mut empty_since: Option<std::time::Instant> = None;
             loop {
                 let current = state.windows();
                 if exit_when_empty && let Some(error) = state.launch_error() {
@@ -45,17 +43,8 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                     let _ = cx.update(|cx| cx.quit());
                     return;
                 }
-                if !current.is_empty() {
-                    saw_window = true;
-                    empty_since = None;
-                } else if saw_window && (current.is_empty() || windows.is_empty()) {
-                    let since = *empty_since.get_or_insert_with(std::time::Instant::now);
-                    if since.elapsed() >= Duration::from_millis(500) {
-                        tracing::info!("all GPUI windows closed; exiting client");
-                        let _ = cx.update(|cx| cx.quit());
-                        return;
-                    }
-                }
+                // 窗口关闭不等于 Launch 的进程退出：默认 shell 下关闭一个
+                // GUI 子进程的窗口后应该回到 shell，client 继续运行。
 
                 for (id, slot) in &current {
                     if windows.contains_key(id) || closed.contains(id) {
@@ -351,7 +340,14 @@ impl Render for WindowView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .on_click(|_, window, _| window.remove_window()),
+                            .on_click(cx.listener(|this, _, window, _| {
+                                // 把关闭请求转给远端 APP；只关本地窗口会让
+                                // APP 继续运行并占住 shell 前台。
+                                this.state.send_input(ClientMsg::CloseWindow {
+                                    window: this.window,
+                                });
+                                window.remove_window();
+                            })),
                     ),
             )
             .child(

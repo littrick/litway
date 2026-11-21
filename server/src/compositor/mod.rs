@@ -72,6 +72,8 @@ pub enum CompositorCmd {
         width: u32,
         height: u32,
     },
+    /// 向 APP 发送 xdg_toplevel.close。
+    CloseWindow { window: litway_protocol::WindowId },
 }
 
 /// Handle to the Wayland thread. Dropping it stops the event loop and joins.
@@ -339,6 +341,7 @@ fn init(
             surfaces: Mutex::new(Vec::new()),
             apps: Mutex::new(HashMap::new()),
             window_surfaces: Mutex::new(HashMap::new()),
+            window_toplevels: Mutex::new(HashMap::new()),
         },
         display_handle,
         listener,

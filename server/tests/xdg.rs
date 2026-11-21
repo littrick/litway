@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use litway_server::compositor::CompositorCmd;
 use litway_server::{AppConfig, AppRegistry, start};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
@@ -14,6 +15,7 @@ use wayland_protocols::xdg::shell::client::{
 struct ClientState {
     configure_serial: Option<u32>,
     popup_size: Option<(i32, i32)>,
+    closed: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -85,13 +87,16 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &xdg_toplevel::XdgToplevel,
-        _event: xdg_toplevel::Event,
+        event: xdg_toplevel::Event,
         _data: &(),
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
+        if let xdg_toplevel::Event::Close = event {
+            state.closed = true;
+        }
     }
 }
 
@@ -171,6 +176,7 @@ fn client_creates_xdg_surface_and_receives_configure() {
     let mut state = ClientState {
         configure_serial: None,
         popup_size: None,
+        closed: false,
     };
     for _ in 0..10 {
         queue.roundtrip(&mut state).unwrap();
@@ -204,6 +210,31 @@ fn client_creates_xdg_surface_and_receives_configure() {
             Duration::from_secs(3)
         ),
         "server did not record xdg_toplevel title/app_id"
+    );
+
+    let app = registry.list().into_iter().next().unwrap();
+    let window = app.windows().into_iter().next().unwrap().id;
+    handle
+        .command_sender()
+        .send(CompositorCmd::CloseWindow { window })
+        .unwrap();
+    for _ in 0..10 {
+        queue.roundtrip(&mut state).unwrap();
+        if state.closed {
+            break;
+        }
+    }
+    assert!(state.closed, "server did not send xdg_toplevel.close");
+
+    toplevel.destroy();
+    surface.destroy();
+    conn.flush().unwrap();
+    for _ in 0..10 {
+        queue.roundtrip(&mut state).unwrap();
+    }
+    assert!(
+        wait_until(|| app.windows().is_empty(), Duration::from_secs(3)),
+        "Destroy did not remove WindowState"
     );
 
     drop(toplevel);
@@ -246,6 +277,7 @@ fn client_creates_popup_and_receives_configure() {
     let mut state = ClientState {
         configure_serial: None,
         popup_size: None,
+        closed: false,
     };
     queue.roundtrip(&mut state).unwrap();
 

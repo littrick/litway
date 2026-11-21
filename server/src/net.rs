@@ -645,6 +645,15 @@ where
                     })
                     .await;
             }
+            ClientMsg::CloseWindow { window } => {
+                if let Some(sessions) = &sessions {
+                    sessions.send_cmd(client_id, CompositorCmd::CloseWindow { window });
+                } else if let Some((app, _)) = registry.find_window(window)
+                    && let Some(cmd_tx) = &app.cmd_tx
+                {
+                    let _ = cmd_tx.send(CompositorCmd::CloseWindow { window });
+                }
+            }
             ClientMsg::TerminalResize { rows, cols } => {
                 if rows == 0 || cols == 0 {
                     continue;

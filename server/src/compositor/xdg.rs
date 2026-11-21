@@ -169,6 +169,11 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     .entry(data.app_id)
                     .or_default()
                     .toplevel = Some(toplevel.clone());
+                state
+                    .window_toplevels
+                    .lock()
+                    .expect("window toplevels poisoned")
+                    .insert(window, toplevel.clone());
 
                 toplevel.configure(config.width as i32, config.height as i32, Vec::new());
                 resource.configure(state.next_configure_serial());
@@ -213,7 +218,7 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
 
 impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
         _resource: &xdg_toplevel::XdgToplevel,
         request: xdg_toplevel::Request,
@@ -241,6 +246,22 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
             }
             xdg_toplevel::Request::SetAppId { app_id } => {
                 app.meta.lock().expect("app meta poisoned").app_id = Some(app_id);
+                if let Some(registry) = &data.registry {
+                    registry.bump();
+                }
+            }
+            xdg_toplevel::Request::Destroy => {
+                state
+                    .window_toplevels
+                    .lock()
+                    .expect("window toplevels poisoned")
+                    .remove(&data.window);
+                state
+                    .window_surfaces
+                    .lock()
+                    .expect("window surfaces poisoned")
+                    .remove(&data.window);
+                app.remove_window(data.window);
                 if let Some(registry) = &data.registry {
                     registry.bump();
                 }

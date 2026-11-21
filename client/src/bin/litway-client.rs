@@ -17,8 +17,9 @@ use litway_protocol::{
     about = "Frame client + local screenshot control"
 )]
 struct Cli {
-    /// Local control socket path.
-    #[arg(long, global = true)]
+    /// Local control socket. Omit to disable; pass without a value (or empty)
+    /// to use $XDG_RUNTIME_DIR/litway-client.sock; pass a path to override.
+    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "__default__", value_name = "PATH")]
     control: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -113,10 +114,7 @@ enum Command {
     },
 }
 
-fn control_path(explicit: &Option<PathBuf>) -> PathBuf {
-    if let Some(path) = explicit {
-        return path.clone();
-    }
+fn default_control_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         let name = if cfg!(windows) {
             "litway-client.port"
@@ -133,6 +131,21 @@ fn control_path(explicit: &Option<PathBuf>) -> PathBuf {
     std::env::temp_dir().join(name)
 }
 
+/// run 模式：未指定 --control 时不创建；空值/空字符串使用默认路径。
+fn run_control_path(explicit: &Option<PathBuf>) -> Option<PathBuf> {
+    match explicit {
+        None => None,
+        Some(path) if path.as_os_str().is_empty() || path.as_os_str() == "__default__" => {
+            Some(default_control_path())
+        }
+        Some(path) => Some(path.clone()),
+    }
+}
+
+/// 查询命令：未指定 --control 时仍连接默认路径（但不会创建 socket）。
+fn query_control_path(explicit: &Option<PathBuf>) -> PathBuf {
+    run_control_path(explicit).unwrap_or_else(default_control_path)
+}
 fn print_metrics(metrics: &Metrics) {
     if metrics.sessions.is_empty() && metrics.apps.is_empty() {
         println!("(no metrics yet)");
@@ -276,7 +289,7 @@ fn log_filter_spec(raw: &str) -> String {
 async fn run_network(
     connect: &str,
     token: Option<String>,
-    control_path: PathBuf,
+    control_path: Option<PathBuf>,
     state: Arc<litway_client::store::ClientState>,
     command: Vec<String>,
     launch: bool,
@@ -298,7 +311,7 @@ async fn run_network(
 async fn run_network_loop(
     connect: &str,
     token: Option<String>,
-    control_path: PathBuf,
+    control_path: Option<PathBuf>,
     state: Arc<litway_client::store::ClientState>,
     command: Vec<String>,
     launch: bool,
@@ -319,14 +332,20 @@ async fn run_network_loop(
     let resize_tx = server_tx.clone();
     state.set_input_sender(server_tx.clone());
     let shutdown = Arc::new(tokio::sync::Notify::new());
-    let control_task = tokio::spawn(control::serve(
-        control_path.clone(),
-        ControlContext {
-            state: state.clone(),
-            server_tx,
-            shutdown: shutdown.clone(),
-        },
-    ));
+    let control_task = match control_path.clone() {
+        Some(path) => tokio::spawn(control::serve(
+            path,
+            ControlContext {
+                state: state.clone(),
+                server_tx,
+                shutdown: shutdown.clone(),
+            },
+        )),
+        None => {
+            drop(server_tx);
+            tokio::spawn(async { std::future::pending::<std::io::Result<()>>().await })
+        }
+    };
     let reader_task = tokio::spawn(litway_client::net::read_loop(reader_half, state.clone()));
     let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
     let writer_task = tokio::spawn(litway_client::net::write_loop(
@@ -348,7 +367,10 @@ async fn run_network_loop(
         drop(stdin_tx);
     }
 
-    tracing::info!("connected; control socket {}", control_path.display());
+    match &control_path {
+        Some(path) => tracing::info!("connected; control socket {}", path.display()),
+        None => tracing::info!("connected; control socket disabled"),
+    }
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = shutdown.notified() => {}
@@ -359,7 +381,9 @@ async fn run_network_loop(
             tracing::info!(code = state.launch_code(), "client launch process exited");
         }
     }
-    let _ = std::fs::remove_file(&control_path);
+    if let Some(path) = &control_path {
+        let _ = std::fs::remove_file(path);
+    }
     Ok(())
 }
 
@@ -496,7 +520,7 @@ fn spawn_stdin_relay(tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
 fn spawn_network_thread(
     connect: String,
     token: Option<String>,
-    control_path: PathBuf,
+    control_path: Option<PathBuf>,
     state: Arc<litway_client::store::ClientState>,
     command: Vec<String>,
     launch: bool,
@@ -532,7 +556,8 @@ fn spawn_network_thread(
 async fn main() -> anyhow::Result<()> {
     init_logging();
     let cli = Cli::parse();
-    let control_path = control_path(&cli.control);
+    let run_control = run_control_path(&cli.control);
+    let query_control = query_control_path(&cli.control);
 
     match &cli.command {
         Command::Run {
@@ -548,7 +573,7 @@ async fn main() -> anyhow::Result<()> {
                 token = token.is_some(),
                 gui,
                 command = ?command,
-                control = %control_path.display(),
+                control = ?run_control,
                 "litway-client run"
             );
 
@@ -557,7 +582,7 @@ async fn main() -> anyhow::Result<()> {
                 spawn_network_thread(
                     connect.clone(),
                     token.clone(),
-                    control_path.clone(),
+                    run_control.clone(),
                     state.clone(),
                     command.clone(),
                     !*no_launch,
@@ -569,7 +594,7 @@ async fn main() -> anyhow::Result<()> {
             run_network(
                 connect,
                 token.clone(),
-                control_path.clone(),
+                run_control.clone(),
                 state,
                 command.clone(),
                 !*no_launch,
@@ -577,18 +602,18 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         }
         Command::List => {
-            let res = control::request(&control_path, CtlReq::List).await?;
+            let res = control::request(&query_control, CtlReq::List).await?;
             print_res(res)?;
         }
         Command::Traffic => {
-            let res = control::request(&control_path, CtlReq::Traffic).await?;
+            let res = control::request(&query_control, CtlReq::Traffic).await?;
             print_res(res)?;
             // traffic 同时给出 session/app/window 详细指标。
-            let res = control::request(&control_path, CtlReq::Metrics).await?;
+            let res = control::request(&query_control, CtlReq::Metrics).await?;
             print_res(res)?;
         }
         Command::Metrics => {
-            let res = control::request(&control_path, CtlReq::Metrics).await?;
+            let res = control::request(&query_control, CtlReq::Metrics).await?;
             print_res(res)?;
         }
         Command::ConfigureWindow {
@@ -598,7 +623,7 @@ async fn main() -> anyhow::Result<()> {
             fps,
         } => {
             let res = control::request(
-                &control_path,
+                &query_control,
                 CtlReq::ConfigureWindow {
                     window: *window,
                     width: *width,
@@ -611,7 +636,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::CloseWindow { window } => {
             let res =
-                control::request(&control_path, CtlReq::CloseWindow { window: *window }).await?;
+                control::request(&query_control, CtlReq::CloseWindow { window: *window }).await?;
             print_res(res)?;
         }
         Command::Key {
@@ -621,7 +646,7 @@ async fn main() -> anyhow::Result<()> {
             modifiers,
         } => {
             let res = control::request(
-                &control_path,
+                &query_control,
                 CtlReq::Key {
                     window: *window,
                     keycode: *keycode,
@@ -640,7 +665,7 @@ async fn main() -> anyhow::Result<()> {
             pressed,
         } => {
             let res = control::request(
-                &control_path,
+                &query_control,
                 CtlReq::Pointer {
                     window: *window,
                     x: *x,
@@ -654,7 +679,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Screenshot { app, out } => {
             let res = control::request(
-                &control_path,
+                &query_control,
                 CtlReq::Screenshot {
                     app: app.clone(),
                     path: out.to_string_lossy().into_owned(),
@@ -670,7 +695,7 @@ async fn main() -> anyhow::Result<()> {
             fps,
         } => {
             let res = control::request(
-                &control_path,
+                &query_control,
                 CtlReq::Configure {
                     app: app.clone(),
                     width: *width,
@@ -701,5 +726,67 @@ mod tests {
             log_filter_spec("info,blade_graphics=info"),
             "info,blade_graphics=info"
         );
+    }
+}
+
+#[cfg(test)]
+mod control_path_tests {
+    use super::*;
+
+    #[test]
+    fn no_flag_disables_control_but_defaults_for_queries() {
+        assert_eq!(run_control_path(&None), None);
+        assert!(query_control_path(&None).ends_with("litway-client.sock"));
+    }
+
+    #[test]
+    fn empty_or_sentinel_uses_default() {
+        let sentinel = Some(PathBuf::from("__default__"));
+        assert!(
+            run_control_path(&sentinel)
+                .expect("default")
+                .ends_with("litway-client.sock")
+        );
+        let empty = Some(PathBuf::new());
+        assert!(
+            run_control_path(&empty)
+                .expect("default")
+                .ends_with("litway-client.sock")
+        );
+    }
+
+    #[test]
+    fn explicit_path_is_used() {
+        let path = Some(PathBuf::from("/tmp/custom.sock"));
+        assert_eq!(run_control_path(&path), path);
+        assert_eq!(query_control_path(&path), PathBuf::from("/tmp/custom.sock"));
+    }
+
+    #[test]
+    fn cli_parses_optional_control_value() {
+        let cli = Cli::try_parse_from([
+            "litway-client",
+            "run",
+            "--control",
+            "--connect",
+            "127.0.0.1:1",
+        ])
+        .unwrap();
+        assert_eq!(cli.control, Some(PathBuf::from("__default__")));
+
+        let cli = Cli::try_parse_from([
+            "litway-client",
+            "run",
+            "--control",
+            "/tmp/x.sock",
+            "--connect",
+            "127.0.0.1:1",
+        ])
+        .unwrap();
+        assert_eq!(cli.control, Some(PathBuf::from("/tmp/x.sock")));
+
+        let cli =
+            Cli::try_parse_from(["litway-client", "run", "--connect", "127.0.0.1:1"]).unwrap();
+        assert_eq!(cli.control, None);
     }
 }

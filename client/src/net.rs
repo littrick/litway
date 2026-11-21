@@ -119,6 +119,16 @@ where
                                 .store(height, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
+                    ServerMsg::WindowConfig {
+                        window,
+                        width,
+                        height,
+                        fps,
+                    } => {
+                        if let Some(slot) = state.window(window) {
+                            slot.set_config(width, height, fps);
+                        }
+                    }
                     ServerMsg::WindowClosed { window } => {
                         state.remove_window(window);
                     }
@@ -142,6 +152,10 @@ where
                     }
                     ServerMsg::LaunchAccepted { session } => {
                         tracing::info!(session, "server accepted Launch");
+                    }
+                    ServerMsg::LaunchExited { session, code } => {
+                        tracing::info!(session, ?code, "server launch exited");
+                        state.set_launch_exited(code);
                     }
                     ServerMsg::Traffic { traffic } => {
                         state.set_traffic(traffic);

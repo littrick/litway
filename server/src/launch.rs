@@ -17,6 +17,7 @@ pub struct LaunchContext {
     pub allow_net: bool,
     pub allow_dri: bool,
     pub env: Vec<(String, String)>,
+    pub default_command: Vec<String>,
 }
 
 impl LaunchContext {
@@ -69,6 +70,11 @@ impl LaunchContext {
     }
 
     pub async fn launch(&self, command: Vec<String>) -> io::Result<tokio::process::Child> {
+        let command = if command.is_empty() {
+            self.default_command.clone()
+        } else {
+            command
+        };
         let spec = self.spec(command)?;
         spawn(&spec).await
     }

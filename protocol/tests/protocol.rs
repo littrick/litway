@@ -32,6 +32,17 @@ fn client_msgs() -> Vec<ClientMsg> {
             button: 0x110,
             pressed: true,
         },
+        ClientMsg::ConfigureWindow {
+            window: 1,
+            width: 640,
+            height: 480,
+            fps: 15,
+        },
+        ClientMsg::WindowResize {
+            window: 1,
+            width: 800,
+            height: 600,
+        },
         ClientMsg::ListApps,
         ClientMsg::GetTraffic,
         ClientMsg::Ping { nonce: 42 },
@@ -44,6 +55,10 @@ fn server_msgs() -> Vec<ServerMsg> {
             version: PROTOCOL_VERSION,
         },
         ServerMsg::LaunchAccepted { session: 1 },
+        ServerMsg::LaunchExited {
+            session: 1,
+            code: Some(0),
+        },
         ServerMsg::AppOpened { app: 1 },
         ServerMsg::AppMeta {
             app: 1,

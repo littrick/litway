@@ -3,7 +3,7 @@
 //! reader 整帧替换 `ArcSwapOption`，截图/控制读取同一份 `Arc`，不会看到半帧。
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -34,6 +34,7 @@ pub struct WindowSlot {
     pub title: Mutex<Option<String>>,
     pub width: AtomicU32,
     pub height: AtomicU32,
+    pub fps: AtomicU16,
     pub latest: ArcSwapOption<Frame>,
 }
 
@@ -44,6 +45,7 @@ impl WindowSlot {
             title: Mutex::new(title),
             width: AtomicU32::new(width),
             height: AtomicU32::new(height),
+            fps: AtomicU16::new(0),
             latest: ArcSwapOption::empty(),
         }
     }
@@ -58,6 +60,16 @@ impl WindowSlot {
             self.height.load(Ordering::Relaxed),
         )
     }
+
+    pub fn fps(&self) -> u16 {
+        self.fps.load(Ordering::Relaxed)
+    }
+
+    pub fn set_config(&self, width: u32, height: u32, fps: u16) {
+        self.width.store(width, Ordering::Relaxed);
+        self.height.store(height, Ordering::Relaxed);
+        self.fps.store(fps, Ordering::Relaxed);
+    }
 }
 
 /// 所有已知 app/window 的最新帧 + 最近一次流量快照。
@@ -66,6 +78,9 @@ pub struct ClientState {
     apps: RwLock<BTreeMap<AppId, Arc<AppSlot>>>,
     windows: RwLock<BTreeMap<WindowId, Arc<WindowSlot>>>,
     input_tx: Mutex<Option<tokio::sync::mpsc::Sender<ClientMsg>>>,
+    launch_exited: AtomicBool,
+    launch_code: AtomicI32,
+    launch_notify: tokio::sync::Notify,
     traffic: ArcSwap<Traffic>,
     traffic_epoch: AtomicU64,
 }
@@ -76,6 +91,9 @@ impl Default for ClientState {
             apps: RwLock::new(BTreeMap::new()),
             windows: RwLock::new(BTreeMap::new()),
             input_tx: Mutex::new(None),
+            launch_exited: AtomicBool::new(false),
+            launch_code: AtomicI32::new(0),
+            launch_notify: tokio::sync::Notify::new(),
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
         }
@@ -147,6 +165,28 @@ impl ClientState {
         if let Some(tx) = guard.as_ref() {
             let _ = tx.try_send(msg);
         }
+    }
+
+    pub fn set_launch_exited(&self, code: Option<i32>) {
+        self.launch_code
+            .store(code.unwrap_or(-1), Ordering::Release);
+        self.launch_exited.store(true, Ordering::Release);
+        self.launch_notify.notify_one();
+    }
+
+    pub fn launch_exited(&self) -> bool {
+        self.launch_exited.load(Ordering::Acquire)
+    }
+
+    pub fn launch_code(&self) -> i32 {
+        self.launch_code.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_launch_exited(&self) {
+        if self.launch_exited() {
+            return;
+        }
+        self.launch_notify.notified().await;
     }
 
     pub fn set_traffic(&self, traffic: Traffic) {

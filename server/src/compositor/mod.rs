@@ -55,6 +55,17 @@ pub enum CompositorCmd {
         button: u32,
         pressed: bool,
     },
+    ApplyWindowConfig {
+        window: litway_protocol::WindowId,
+        width: u32,
+        height: u32,
+        fps: u16,
+    },
+    ResizeWindow {
+        window: litway_protocol::WindowId,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// Handle to the Wayland thread. Dropping it stops the event loop and joins.

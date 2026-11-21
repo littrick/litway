@@ -12,6 +12,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use calloop::channel::Sender;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -189,7 +191,7 @@ async fn reader_loop<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut children: Vec<tokio::process::Child> = Vec::new();
+    let mut pids: Vec<i32> = Vec::new();
 
     loop {
         let framed = match read_framed(&mut reader, MAX_FRAME_BYTES).await {
@@ -242,9 +244,21 @@ where
                     continue;
                 };
                 match sessions.launch(client_id, command).await {
-                    Ok(child) => {
-                        tracing::info!(client = client_id, pid = child.id(), "sandbox app spawned");
-                        children.push(child);
+                    Ok(mut child) => {
+                        let pid = child.id().map(|pid| pid as i32).unwrap_or(0);
+                        tracing::info!(client = client_id, pid, "sandbox app spawned");
+                        pids.push(pid);
+                        let control = control_tx.clone();
+                        tokio::spawn(async move {
+                            let status = child.wait().await;
+                            let code = status.ok().and_then(|status| status.code());
+                            let _ = control
+                                .send(ServerMsg::LaunchExited {
+                                    session: client_id,
+                                    code,
+                                })
+                                .await;
+                        });
                         let _ = control_tx
                             .send(ServerMsg::LaunchAccepted { session: client_id })
                             .await;
@@ -334,6 +348,100 @@ where
                     })
                     .await;
             }
+            ClientMsg::ConfigureWindow {
+                window,
+                width,
+                height,
+                fps,
+            } => {
+                if width == 0
+                    || width > 16384
+                    || height == 0
+                    || height > 16384
+                    || fps == 0
+                    || fps > 240
+                {
+                    let _ = control_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::BadMessage,
+                            message: "invalid ConfigureWindow".into(),
+                        })
+                        .await;
+                    continue;
+                }
+                let Some((app, window_state)) = registry.find_window(window) else {
+                    let _ = control_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::AppNotFound,
+                            message: format!("window {window} not found"),
+                        })
+                        .await;
+                    continue;
+                };
+                *window_state.config.lock().expect("window config poisoned") =
+                    AppConfig { width, height, fps };
+                if let Some(cmd_tx) = &app.cmd_tx {
+                    let _ = cmd_tx.send(CompositorCmd::ApplyWindowConfig {
+                        window,
+                        width,
+                        height,
+                        fps,
+                    });
+                }
+                let _ = control_tx
+                    .send(ServerMsg::WindowConfig {
+                        window,
+                        width,
+                        height,
+                        fps,
+                    })
+                    .await;
+            }
+            ClientMsg::WindowResize {
+                window,
+                width,
+                height,
+            } => {
+                if width == 0 || width > 16384 || height == 0 || height > 16384 {
+                    let _ = control_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::BadMessage,
+                            message: "invalid WindowResize".into(),
+                        })
+                        .await;
+                    continue;
+                }
+                let Some((app, window_state)) = registry.find_window(window) else {
+                    let _ = control_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::AppNotFound,
+                            message: format!("window {window} not found"),
+                        })
+                        .await;
+                    continue;
+                };
+                let fps = {
+                    let mut config = window_state.config.lock().expect("window config poisoned");
+                    config.width = width;
+                    config.height = height;
+                    config.fps
+                };
+                if let Some(cmd_tx) = &app.cmd_tx {
+                    let _ = cmd_tx.send(CompositorCmd::ResizeWindow {
+                        window,
+                        width,
+                        height,
+                    });
+                }
+                let _ = control_tx
+                    .send(ServerMsg::WindowConfig {
+                        window,
+                        width,
+                        height,
+                        fps,
+                    })
+                    .await;
+            }
             ClientMsg::ListApps => {
                 let apps = registry.list().into_iter().map(summary).collect();
                 let _ = control_tx.send(ServerMsg::Apps { apps }).await;
@@ -348,9 +456,10 @@ where
         }
     }
 
-    for mut child in children {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
+    for pid in pids {
+        if pid > 0 {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+        }
     }
     Ok(())
 }

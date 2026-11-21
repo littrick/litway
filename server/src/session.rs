@@ -25,6 +25,7 @@ pub struct SessionManager {
     allow_net: bool,
     allow_dri: bool,
     env: Vec<(String, String)>,
+    default_command: Vec<String>,
     sessions: Mutex<HashMap<SessionId, Session>>,
 }
 
@@ -45,6 +46,7 @@ impl SessionManager {
         allow_net: bool,
         allow_dri: bool,
         env: Vec<(String, String)>,
+        default_command: Vec<String>,
     ) -> Self {
         Self {
             root,
@@ -55,6 +57,7 @@ impl SessionManager {
             allow_net,
             allow_dri,
             env,
+            default_command,
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -89,6 +92,7 @@ impl SessionManager {
             allow_net: self.allow_net,
             allow_dri: self.allow_dri,
             env: self.env.clone(),
+            default_command: self.default_command.clone(),
         };
         tracing::info!(
             client = client_id,

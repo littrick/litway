@@ -244,7 +244,12 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
         pixels,
     };
 
-    let fps = app.config.lock().expect("app config poisoned").fps.max(1);
+    let fps = state
+        .window
+        .and_then(|window| app.window(window))
+        .map(|window| window.config.lock().expect("window config poisoned").fps)
+        .unwrap_or_else(|| app.config.lock().expect("app config poisoned").fps)
+        .max(1);
     let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
     let now = Instant::now();
     let due = state

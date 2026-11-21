@@ -92,3 +92,92 @@ async fn two_windows_are_sent_independently() {
     assert_eq!(opened, vec![101, 102]);
     assert_eq!(frames, vec![101, 102]);
 }
+
+#[tokio::test]
+async fn window_config_and_resize_roundtrip() {
+    let registry = Arc::new(AppRegistry::new());
+    let app = registry.add(
+        1,
+        AppConfig {
+            width: 320,
+            height: 240,
+            fps: 30,
+        },
+    );
+    app.add_window(201);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
+    tokio::spawn(serve(listener, registry, None, cmd_tx, None));
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    write_control(
+        &mut stream,
+        &ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    write_control(
+        &mut stream,
+        &ClientMsg::ConfigureWindow {
+            window: 201,
+            width: 640,
+            height: 480,
+            fps: 15,
+        },
+    )
+    .await
+    .unwrap();
+    let config = timeout(Duration::from_secs(3), async {
+        loop {
+            let framed = read_framed(&mut stream, MAX_FRAME_BYTES).await.unwrap();
+            if framed.kind == KIND_CONTROL
+                && let ServerMsg::WindowConfig {
+                    window,
+                    width,
+                    height,
+                    fps,
+                } = decode_control(&framed.body).unwrap()
+            {
+                return (window, width, height, fps);
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for WindowConfig");
+    assert_eq!(config, (201, 640, 480, 15));
+
+    write_control(
+        &mut stream,
+        &ClientMsg::WindowResize {
+            window: 201,
+            width: 800,
+            height: 600,
+        },
+    )
+    .await
+    .unwrap();
+    let config = timeout(Duration::from_secs(3), async {
+        loop {
+            let framed = read_framed(&mut stream, MAX_FRAME_BYTES).await.unwrap();
+            if framed.kind == KIND_CONTROL
+                && let ServerMsg::WindowConfig {
+                    window,
+                    width,
+                    height,
+                    ..
+                } = decode_control(&framed.body).unwrap()
+            {
+                return (window, width, height);
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for resize WindowConfig");
+    assert_eq!(config, (201, 800, 600));
+}

@@ -63,6 +63,10 @@ struct Cli {
     #[arg(long, value_enum, default_value = "none")]
     sandbox: SandboxArg,
 
+    /// client 没有携带命令时启动的默认 shell。
+    #[arg(long, default_value = "/bin/sh")]
+    default_command: String,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -184,6 +188,7 @@ async fn main() -> Result<()> {
         false,
         false,
         gpu_env,
+        vec![cli.default_command.clone()],
     ));
 
     let tcp = TcpListener::bind(&cli.listen)

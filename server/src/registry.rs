@@ -26,16 +26,18 @@ pub struct WindowState {
     pub id: WindowId,
     pub app: AppId,
     pub title: Mutex<Option<String>>,
+    pub config: Mutex<AppConfig>,
     pub latest: ArcSwapOption<Frame>,
     serial: AtomicU64,
 }
 
 impl WindowState {
-    fn new(id: WindowId, app: AppId) -> Self {
+    fn new(id: WindowId, app: AppId, config: AppConfig) -> Self {
         Self {
             id,
             app,
             title: Mutex::new(None),
+            config: Mutex::new(config),
             latest: ArcSwapOption::empty(),
             serial: AtomicU64::new(0),
         }
@@ -85,7 +87,8 @@ impl AppState {
     }
 
     pub fn add_window(&self, id: WindowId) -> Arc<WindowState> {
-        let window = Arc::new(WindowState::new(id, self.id));
+        let config = *self.config.lock().expect("app config poisoned");
+        let window = Arc::new(WindowState::new(id, self.id, config));
         self.windows
             .lock()
             .expect("windows poisoned")
@@ -206,6 +209,15 @@ impl AppRegistry {
             .values()
             .cloned()
             .collect()
+    }
+
+    pub fn find_window(&self, window: WindowId) -> Option<(Arc<AppState>, Arc<WindowState>)> {
+        for app in self.list() {
+            if let Some(window_state) = app.window(window) {
+                return Some((app, window_state));
+            }
+        }
+        None
     }
 
     pub fn remove_owner(&self, owner: SessionId) {

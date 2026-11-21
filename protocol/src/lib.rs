@@ -86,6 +86,19 @@ pub enum ClientMsg {
         height: u32,
         fps: u16,
     },
+    /// 调整单个窗口的尺寸/fps。
+    ConfigureWindow {
+        window: WindowId,
+        width: u32,
+        height: u32,
+        fps: u16,
+    },
+    /// client 窗口被用户 resize，通知 server。
+    WindowResize {
+        window: WindowId,
+        width: u32,
+        height: u32,
+    },
     ListApps,
     /// 请求 server 立即回一份流量快照。
     GetTraffic,
@@ -102,6 +115,11 @@ pub enum ServerMsg {
     /// Launch 已被 server 接受并 spawn；session 当前为 0（会话隔离后续接入）。
     LaunchAccepted {
         session: u64,
+    },
+    /// client 启动的（直接）进程已退出。
+    LaunchExited {
+        session: u64,
+        code: Option<i32>,
     },
     AppOpened {
         app: AppId,
@@ -135,6 +153,13 @@ pub enum ServerMsg {
         window: WindowId,
         width: u32,
         height: u32,
+    },
+    /// server 应用了窗口配置。
+    WindowConfig {
+        window: WindowId,
+        width: u32,
+        height: u32,
+        fps: u16,
     },
     WindowClosed {
         window: WindowId,

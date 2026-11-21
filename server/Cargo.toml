@@ -10,7 +10,7 @@ calloop = "0.14"
 clap = { version = "4", features = ["derive"] }
 litway-protocol = { path = "../protocol" }
 memmap2 = "0.9"
-nix = { version = "0.30", features = ["socket", "uio", "fs", "sched", "mount", "user", "process", "hostname"] }
+nix = { version = "0.30", features = ["socket", "uio", "fs", "sched", "mount", "user", "process", "hostname", "signal"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

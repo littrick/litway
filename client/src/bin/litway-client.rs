@@ -36,6 +36,10 @@ enum Command {
         #[arg(long)]
         gui: bool,
 
+        /// 不发送 Launch；只观察 server 上已有的 app（回归/调试模式）。
+        #[arg(long)]
+        no_launch: bool,
+
         /// 在 server 沙盒内启动的命令；放在 `--` 之后。
         #[arg(last = true, num_args = 0..)]
         command: Vec<String>,
@@ -144,6 +148,7 @@ async fn run_network(
     control_path: PathBuf,
     state: Arc<litway_client::store::ClientState>,
     command: Vec<String>,
+    launch: bool,
 ) -> anyhow::Result<()> {
     let stream = litway_client::net::connect(connect, token).await?;
 
@@ -163,7 +168,7 @@ async fn run_network(
     let reader_task = tokio::spawn(litway_client::net::read_loop(reader_half, state.clone()));
     let writer_task = tokio::spawn(litway_client::net::write_loop(writer_half, server_rx));
 
-    if !command.is_empty() {
+    if launch {
         launch_tx
             .send(litway_protocol::ClientMsg::Launch { command })
             .await
@@ -177,6 +182,9 @@ async fn run_network(
         result = reader_task => { result??; }
         result = writer_task => { result??; }
         result = control_task => { result??; }
+        _ = state.wait_launch_exited(), if launch => {
+            tracing::info!(code = state.launch_code(), "client launch process exited");
+        }
     }
     let _ = std::fs::remove_file(&control_path);
     Ok(())
@@ -189,6 +197,7 @@ fn spawn_network_thread(
     control_path: PathBuf,
     state: Arc<litway_client::store::ClientState>,
     command: Vec<String>,
+    launch: bool,
 ) -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("litway-client-net".into())
@@ -203,9 +212,14 @@ fn spawn_network_thread(
                     return;
                 }
             };
-            if let Err(error) =
-                runtime.block_on(run_network(&connect, token, control_path, state, command))
-            {
+            if let Err(error) = runtime.block_on(run_network(
+                &connect,
+                token,
+                control_path,
+                state,
+                command,
+                launch,
+            )) {
                 tracing::error!(%error, "client 网络循环退出");
             }
         })?;
@@ -223,6 +237,7 @@ async fn main() -> anyhow::Result<()> {
             connect,
             token,
             gui,
+            no_launch,
             command,
         } => {
             tracing::info!(
@@ -244,8 +259,9 @@ async fn main() -> anyhow::Result<()> {
                         control_path.clone(),
                         state.clone(),
                         command.clone(),
+                        !*no_launch,
                     )?;
-                    return litway_client::ui::run(state, !command.is_empty());
+                    return litway_client::ui::run(state, !*no_launch);
                 }
                 #[cfg(not(feature = "gpui"))]
                 {
@@ -262,6 +278,7 @@ async fn main() -> anyhow::Result<()> {
                 control_path.clone(),
                 state,
                 command.clone(),
+                !*no_launch,
             )
             .await?;
         }

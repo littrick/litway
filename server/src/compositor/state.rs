@@ -62,7 +62,54 @@ impl CompositorState {
                 button,
                 pressed,
             } => self.pointer_motion(window, x, y, Some((button, pressed))),
+            CompositorCmd::ApplyWindowConfig {
+                window,
+                width,
+                height,
+                fps,
+            } => self.apply_window_config(window, width, height, fps),
+            CompositorCmd::ResizeWindow {
+                window,
+                width,
+                height,
+            } => {
+                let fps = self
+                    .registry
+                    .find_window(window)
+                    .map(|(_, window)| window.config.lock().expect("window config poisoned").fps)
+                    .unwrap_or(60);
+                self.apply_window_config(window, width, height, fps);
+            }
         }
+    }
+
+    fn apply_window_config(
+        &self,
+        window: litway_protocol::WindowId,
+        width: u32,
+        height: u32,
+        fps: u16,
+    ) {
+        let Some((app, window_state)) = self.registry.find_window(window) else {
+            return;
+        };
+        *window_state.config.lock().expect("window config poisoned") =
+            AppConfig { width, height, fps };
+        let handles = self
+            .apps
+            .lock()
+            .expect("app handles poisoned")
+            .get(&app.id)
+            .cloned();
+        if let Some(handles) = handles {
+            if let Some(toplevel) = &handles.toplevel {
+                toplevel.configure(width as i32, height as i32, Vec::new());
+            }
+            if let Some(surface) = &handles.xdg_surface {
+                surface.configure(self.next_configure_serial());
+            }
+        }
+        tracing::info!(window, app = app.id, width, height, fps, "应用窗口配置");
     }
 
     fn pointer_motion(
@@ -183,7 +230,12 @@ impl CompositorState {
                 continue;
             };
 
-            let fps = app.config.lock().expect("app config poisoned").fps.max(1);
+            let fps = state
+                .window
+                .and_then(|window| app.window(window))
+                .map(|window| window.config.lock().expect("window config poisoned").fps)
+                .unwrap_or_else(|| app.config.lock().expect("app config poisoned").fps)
+                .max(1);
             let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
             let now = Instant::now();
 

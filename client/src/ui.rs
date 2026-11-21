@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Application, Bounds, Context, ImageSource, IntoElement, MouseButton, MouseDownEvent,
@@ -22,11 +22,18 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
         let state = state.clone();
         cx.spawn(async move |cx| {
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
-            let started = std::time::Instant::now();
             let mut saw_window = false;
             let mut empty_since: Option<std::time::Instant> = None;
             loop {
                 let current = state.windows();
+                if exit_when_empty && state.launch_exited() {
+                    tracing::info!(
+                        code = state.launch_code(),
+                        "launch process exited; exiting client"
+                    );
+                    let _ = cx.update(|cx| cx.quit());
+                    return;
+                }
                 if !current.is_empty() {
                     saw_window = true;
                     empty_since = None;
@@ -37,10 +44,6 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                         let _ = cx.update(|cx| cx.quit());
                         return;
                     }
-                } else if exit_when_empty && started.elapsed() >= Duration::from_secs(15) {
-                    tracing::warn!("no window appeared within 15s; exiting client");
-                    let _ = cx.update(|cx| cx.quit());
-                    return;
                 }
 
                 for (id, slot) in &current {
@@ -82,6 +85,7 @@ pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()>
                     let _ = handle.update(cx, |view, window, cx| {
                         view.refresh();
                         view.apply_size(window);
+                        view.detect_user_resize(window);
                         cx.notify();
                     });
                 }
@@ -115,6 +119,8 @@ struct WindowView {
     title: SharedString,
     size: (u32, u32),
     applied_size: (u32, u32),
+    resize_grace: Instant,
+    last_requested: Option<(u32, u32)>,
 }
 
 impl WindowView {
@@ -128,6 +134,8 @@ impl WindowView {
             title,
             size: slot.size(),
             applied_size: slot.size(),
+            resize_grace: Instant::now() + Duration::from_millis(300),
+            last_requested: None,
         };
         view.refresh();
         view
@@ -154,6 +162,31 @@ impl WindowView {
         if width > 0 && height > 0 && self.applied_size != self.size {
             window.resize(size(px(width as f32), px(height as f32)));
             self.applied_size = self.size;
+            self.resize_grace = Instant::now() + Duration::from_millis(300);
+        }
+    }
+
+    fn detect_user_resize(&mut self, window: &Window) {
+        if Instant::now() < self.resize_grace {
+            return;
+        }
+        let bounds = window.bounds().size;
+        let width = f32::from(bounds.width).round() as u32;
+        let height = f32::from(bounds.height).round() as u32;
+        if width == 0 || height == 0 {
+            return;
+        }
+        if (width, height) == self.size {
+            self.last_requested = None;
+            return;
+        }
+        if self.last_requested != Some((width, height)) {
+            self.last_requested = Some((width, height));
+            self.state.send_input(ClientMsg::WindowResize {
+                window: self.window,
+                width,
+                height,
+            });
         }
     }
 
@@ -192,18 +225,21 @@ impl WindowView {
             return String::new();
         };
         let (width, height) = slot.size();
-        let config = self
-            .state
-            .get(slot.app)
-            .map(|app| *app.config.lock().expect("app config poisoned"))
-            .unwrap_or_default();
+        let fps = if slot.fps() > 0 {
+            slot.fps()
+        } else {
+            self.state
+                .get(slot.app)
+                .map(|app| app.config.lock().expect("app config poisoned").fps)
+                .unwrap_or(0)
+        };
         let traffic = self.state.traffic();
         format!(
             "window {} · {}x{} @ {}fps  |  APP→S {}  S→APP {}  CLIENT→S {}  S→CLIENT {}",
             self.window,
             width,
             height,
-            config.fps,
+            fps,
             traffic.app_to_server,
             traffic.server_to_app,
             traffic.client_to_server,

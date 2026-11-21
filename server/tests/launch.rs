@@ -55,6 +55,7 @@ async fn launch_spawns_command_and_acknowledges() {
         false,
         false,
         Vec::new(),
+        vec!["/bin/true".into()],
     ));
     tokio::spawn(serve(
         listener,
@@ -87,10 +88,23 @@ async fn launch_spawns_command_and_acknowledges() {
     )
     .await
     .unwrap();
-    let session = match next_msg(&mut stream).await {
-        ServerMsg::LaunchAccepted { session } => session,
-        other => panic!("unexpected {other:?}"),
-    };
+    let mut session = None;
+    let mut exited = false;
+    for _ in 0..10 {
+        match next_msg(&mut stream).await {
+            ServerMsg::LaunchAccepted { session: id } => session = Some(id),
+            ServerMsg::LaunchExited { code, .. } => {
+                assert_eq!(code, Some(0));
+                exited = true;
+            }
+            _ => break,
+        }
+        if session.is_some() && exited {
+            break;
+        }
+    }
+    let session = session.expect("LaunchAccepted missing");
+    assert!(exited, "LaunchExited missing");
     assert!(sessions.runtime_dir(session).is_some());
 
     drop(stream);

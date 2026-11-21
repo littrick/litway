@@ -9,39 +9,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use arc_swap::ArcSwapOption;
 use tokio::sync::watch;
 
-use crate::protocol::{AppId, FrameMeta};
+use crate::protocol::AppId;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct AppMeta {
-    /// `xdg_toplevel.set_app_id`。
-    pub app_id: Option<String>,
-    /// `xdg_toplevel.set_title`。
-    pub title: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AppConfig {
-    pub width: u32,
-    pub height: u32,
-    pub fps: u16,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            width: 1280,
-            height: 720,
-            fps: 30,
-        }
-    }
-}
-
-/// 已发布的帧：紧凑像素，4 字节/像素。
-#[derive(Debug, Clone)]
-pub struct Frame {
-    pub meta: FrameMeta,
-    pub pixels: Arc<[u8]>,
-}
+// 兼容旧调用点：共享类型已经下沉到 protocol，但 server 内部与测试仍可从
+// registry 引用。
+pub use crate::protocol::{AppConfig, AppMeta, Frame};
 
 /// 单个 app 的可变状态。
 #[derive(Debug)]

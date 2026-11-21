@@ -9,8 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 
-use crate::protocol::PixelFormat;
-use crate::server::registry::Frame;
+use crate::protocol::{Frame, PixelFormat};
 
 /// 把一帧写入 PNG 文件：同目录临时文件 + rename。
 pub fn write_screenshot(path: &Path, frame: &Frame) -> anyhow::Result<()> {

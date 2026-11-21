@@ -14,8 +14,7 @@ use crate::protocol::codec::{
     CodecError, KIND_CONTROL, KIND_FRAME, MAX_FRAME_BYTES, decode_control, read_framed,
     split_frame, write_control,
 };
-use crate::protocol::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
-use crate::server::registry::{AppConfig, Frame};
+use crate::protocol::{AppConfig, ClientMsg, Frame, PROTOCOL_VERSION, ServerMsg};
 
 /// 连接 server 并完成 Hello/Welcome；返回已握手的 TCP 流。
 pub async fn connect(addr: &str, token: Option<String>) -> anyhow::Result<TcpStream> {

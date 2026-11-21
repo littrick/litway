@@ -74,6 +74,21 @@ fn frame_meta(width: u32, height: u32) -> FrameMeta {
 }
 
 #[test]
+fn shared_frame_types_clone_shares_pixels() {
+    let config = AppConfig::default();
+    assert_eq!((config.width, config.height, config.fps), (1280, 720, 30));
+
+    let meta = frame_meta(2, 2);
+    let frame = Frame {
+        meta,
+        pixels: vec![7u8; 16].into(),
+    };
+    let clone = frame.clone();
+    assert!(std::sync::Arc::ptr_eq(&frame.pixels, &clone.pixels));
+    assert_eq!(clone.pixels.len(), 16);
+}
+
+#[test]
 fn client_msg_postcard_roundtrip() {
     for msg in client_msgs() {
         let bytes = postcard::to_stdvec(&msg).unwrap();

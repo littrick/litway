@@ -8,6 +8,8 @@
 
 pub mod codec;
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible wire change.
@@ -15,6 +17,40 @@ pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
+
+/// app 的展示元信息。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AppMeta {
+    /// `xdg_toplevel.set_app_id`。
+    pub app_id: Option<String>,
+    /// `xdg_toplevel.set_title`。
+    pub title: Option<String>,
+}
+
+/// server 向 app 建议的分辨率/帧率。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u16,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: 30,
+        }
+    }
+}
+
+/// 已发布的帧：紧凑像素，4 字节/像素。
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub meta: FrameMeta,
+    pub pixels: Arc<[u8]>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {

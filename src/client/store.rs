@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::ArcSwapOption;
 
-use crate::protocol::AppId;
-use crate::server::registry::{AppConfig, AppMeta, Frame};
+use crate::protocol::{AppConfig, AppId, AppMeta, Frame};
 
 #[derive(Debug)]
 pub struct AppSlot {

@@ -346,6 +346,21 @@ async fn pointer_forwards_to_server_channel() {
 }
 
 #[tokio::test]
+async fn close_window_forwards_to_server_channel() {
+    let mut h = Harness::start().await;
+    let mut rx = h.take_rx();
+    assert_eq!(
+        h.request(CtlReq::CloseWindow { window: 7 }).await,
+        CtlRes::Ok
+    );
+    let msg = timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("close forward timeout")
+        .expect("channel closed");
+    assert!(matches!(msg, ClientMsg::CloseWindow { window: 7 }));
+}
+
+#[tokio::test]
 async fn key_forwards_to_server_channel() {
     let mut h = Harness::start().await;
     let mut rx = h.take_rx();

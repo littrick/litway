@@ -335,6 +335,12 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
             Ok(()) => CtlRes::Ok,
             Err(error) => CtlRes::Err(format!("failed to forward key: {error}")),
         },
+        CtlReq::CloseWindow { window } => {
+            match ctx.server_tx.send(ClientMsg::CloseWindow { window }).await {
+                Ok(()) => CtlRes::Ok,
+                Err(error) => CtlRes::Err(format!("failed to forward close: {error}")),
+            }
+        }
         CtlReq::Traffic => {
             let before = ctx.state.traffic_epoch();
             if ctx.server_tx.send(ClientMsg::GetTraffic).await.is_err() {

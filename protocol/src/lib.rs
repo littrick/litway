@@ -326,6 +326,10 @@ pub enum CtlReq {
         pressed: bool,
         modifiers: u32,
     },
+    /// 请求关闭某个远端窗口（测试/调试）。
+    CloseWindow {
+        window: WindowId,
+    },
     /// 返回 client 最近一次从 server 收到的流量快照。
     Traffic,
     Shutdown,

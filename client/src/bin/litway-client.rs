@@ -67,6 +67,9 @@ enum Command {
         fps: u16,
     },
 
+    /// Ask the remote APP to close a window (testing/remote control).
+    CloseWindow { window: u64 },
+
     /// Inject a keyboard event into a window (testing/remote control).
     Key {
         window: u64,
@@ -475,6 +478,11 @@ async fn main() -> anyhow::Result<()> {
                 },
             )
             .await?;
+            print_res(res)?;
+        }
+        Command::CloseWindow { window } => {
+            let res =
+                control::request(&control_path, CtlReq::CloseWindow { window: *window }).await?;
             print_res(res)?;
         }
         Command::Key {

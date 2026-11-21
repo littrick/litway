@@ -12,10 +12,10 @@ use wayland_server::protocol::wl_surface;
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
 use crate::registry::AppRegistry;
-use litway_protocol::AppId;
+use litway_protocol::{AppId, WindowId};
 
 use super::state::{AppClientData, CompositorState};
-use super::surface::{SurfaceRole, set_role};
+use super::surface::{SurfaceRole, set_role, set_window};
 
 /// `xdg_wm_base` 全局。
 pub(super) fn create_globals(handle: &DisplayHandle) {
@@ -39,6 +39,7 @@ pub(super) struct PositionerState {
 /// xdg_toplevel 保存的上下文，用于更新 app 元信息。
 pub(super) struct XdgToplevelState {
     pub app_id: AppId,
+    pub window: WindowId,
     pub registry: Option<Arc<AppRegistry>>,
 }
 
@@ -137,10 +138,22 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     .unwrap_or_default();
 
                 set_role(&data.surface, SurfaceRole::Toplevel);
+                let window = data
+                    .registry
+                    .as_ref()
+                    .map(|registry| registry.alloc_window_id())
+                    .unwrap_or(0);
+                if let Some(registry) = &data.registry
+                    && let Some(app) = registry.get(data.app_id)
+                {
+                    app.add_window(window);
+                }
+                set_window(&data.surface, window);
                 let toplevel = data_init.init(
                     id,
                     XdgToplevelState {
                         app_id: data.app_id,
+                        window,
                         registry: data.registry.clone(),
                     },
                 );
@@ -213,7 +226,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
 
         match request {
             xdg_toplevel::Request::SetTitle { title } => {
-                app.meta.lock().expect("app meta poisoned").title = Some(title);
+                app.meta.lock().expect("app meta poisoned").title = Some(title.clone());
+                if let Some(window) = app.window(data.window) {
+                    *window.title.lock().expect("window title poisoned") = Some(title);
+                }
                 if let Some(registry) = &data.registry {
                     registry.bump();
                 }

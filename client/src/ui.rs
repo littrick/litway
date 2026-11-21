@@ -1,63 +1,76 @@
 //! GPUI 客户端窗口。
 //!
-//! 每个 app 一个窗口；窗口内容来自 `ClientState` 中该 app 的最新帧，
-//! 不做合成，也不依赖 Wayland。
+//! 每个 toplevel 窗口一个 GPUI window；窗口内容来自 `ClientState` 中该
+//! window 的最新帧，不做合成，也不依赖 Wayland。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Application, Context, ImageSource, IntoElement, Render, RenderImage, SharedString, Window,
-    WindowHandle, WindowOptions, div, img, prelude::*, rgb,
+    App, Application, Bounds, Context, ImageSource, IntoElement, Render, RenderImage, SharedString,
+    Window, WindowBounds, WindowHandle, WindowOptions, div, img, point, prelude::*, px, rgb, size,
 };
-use litway_protocol::{AppId, Frame, PixelFormat};
+use litway_protocol::{Frame, PixelFormat, WindowId};
 
-use crate::store::{AppSlot, ClientState};
+use crate::store::{ClientState, WindowSlot};
 
 /// 启动 GPUI 主循环。调用方应在主线程调用，tokio 网络任务在后台运行。
 pub fn run(state: Arc<ClientState>) -> anyhow::Result<()> {
     Application::new().run(move |cx: &mut App| {
         let state = state.clone();
         cx.spawn(async move |cx| {
-            let mut windows: HashMap<AppId, WindowHandle<AppView>> = HashMap::new();
+            let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
             loop {
-                let apps = state.list();
+                let current = state.windows();
 
-                for (id, slot) in &apps {
+                for (id, slot) in &current {
                     if windows.contains_key(id) {
                         continue;
                     }
                     let id = *id;
                     let slot = slot.clone();
                     let view_state = state.clone();
-                    match cx.open_window(WindowOptions::default(), move |_, cx| {
-                        cx.new(|_| AppView::new(view_state, id, slot))
+                    let (width, height) = slot.size();
+                    let bounds = Bounds::new(
+                        point(px(80.), px(80.)),
+                        size(
+                            px(if width > 0 { width as f32 } else { 800. }),
+                            px(if height > 0 { height as f32 } else { 600. }),
+                        ),
+                    );
+                    let options = WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    };
+                    match cx.open_window(options, move |_, cx| {
+                        cx.new(|_| WindowView::new(view_state, id, slot))
                     }) {
                         Ok(handle) => {
                             let _ = handle.update(cx, |view, window, _| {
                                 window.set_window_title(&view.title());
                             });
                             windows.insert(id, handle);
-                            tracing::info!(app = id, "opened GPUI window");
+                            tracing::info!(window = id, "opened GPUI window");
                         }
                         Err(error) => {
-                            tracing::warn!(app = id, %error, "打开 GPUI 窗口失败");
+                            tracing::warn!(window = id, %error, "打开 GPUI 窗口失败");
                         }
                     }
                 }
 
                 for handle in windows.values() {
-                    let _ = handle.update(cx, |view, _, cx| {
+                    let _ = handle.update(cx, |view, window, cx| {
                         view.refresh();
+                        view.apply_size(window);
                         cx.notify();
                     });
                 }
 
-                let removed: Vec<AppId> = windows
+                let removed: Vec<WindowId> = windows
                     .keys()
                     .copied()
-                    .filter(|id| !apps.iter().any(|(app, _)| app == id))
+                    .filter(|id| !current.iter().any(|(window, _)| window == id))
                     .collect();
                 for id in removed {
                     if let Some(handle) = windows.remove(&id) {
@@ -75,33 +88,38 @@ pub fn run(state: Arc<ClientState>) -> anyhow::Result<()> {
     Ok(())
 }
 
-struct AppView {
+struct WindowView {
     state: Arc<ClientState>,
-    app: AppId,
+    window: WindowId,
     image: Option<Arc<RenderImage>>,
     serial: u64,
     title: SharedString,
+    size: (u32, u32),
+    applied_size: (u32, u32),
 }
 
-impl AppView {
-    fn new(state: Arc<ClientState>, app: AppId, slot: Arc<AppSlot>) -> Self {
-        let title = slot_title(app, &slot);
+impl WindowView {
+    fn new(state: Arc<ClientState>, window: WindowId, slot: Arc<WindowSlot>) -> Self {
+        let title = window_title(window, &slot);
         let mut view = Self {
             state,
-            app,
+            window,
             image: None,
             serial: 0,
             title,
+            size: slot.size(),
+            applied_size: slot.size(),
         };
         view.refresh();
         view
     }
 
     fn refresh(&mut self) {
-        let Some(slot) = self.state.get(self.app) else {
+        let Some(slot) = self.state.window(self.window) else {
             return;
         };
-        self.title = slot_title(self.app, &slot);
+        self.title = window_title(self.window, &slot);
+        self.size = slot.size();
         let Some(frame) = slot.latest.load_full() else {
             return;
         };
@@ -112,20 +130,34 @@ impl AppView {
         self.image = frame_image(&frame);
     }
 
+    fn apply_size(&mut self, window: &mut Window) {
+        let (width, height) = self.size;
+        if width > 0 && height > 0 && self.applied_size != self.size {
+            window.resize(size(px(width as f32), px(height as f32)));
+            self.applied_size = self.size;
+        }
+    }
+
     fn title(&self) -> String {
         self.title.to_string()
     }
 
     fn meta_text(&self) -> String {
-        let Some(slot) = self.state.get(self.app) else {
+        let Some(slot) = self.state.window(self.window) else {
             return String::new();
         };
-        let config = *slot.config.lock().expect("app config poisoned");
+        let (width, height) = slot.size();
+        let config = self
+            .state
+            .get(slot.app)
+            .map(|app| *app.config.lock().expect("app config poisoned"))
+            .unwrap_or_default();
         let traffic = self.state.traffic();
         format!(
-            "{}x{} @ {}fps  |  APP→S {}  S→APP {}  CLIENT→S {}  S→CLIENT {}",
-            config.width,
-            config.height,
+            "window {} · {}x{} @ {}fps  |  APP→S {}  S→APP {}  CLIENT→S {}  S→CLIENT {}",
+            self.window,
+            width,
+            height,
             config.fps,
             traffic.app_to_server,
             traffic.server_to_app,
@@ -135,7 +167,7 @@ impl AppView {
     }
 }
 
-impl Render for AppView {
+impl Render for WindowView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let image = self.image.clone();
         div()
@@ -174,12 +206,8 @@ impl Render for AppView {
     }
 }
 
-fn slot_title(app: AppId, slot: &AppSlot) -> SharedString {
-    let meta = slot.meta.lock().expect("app meta poisoned").clone();
-    let name = meta
-        .title
-        .or(meta.app_id)
-        .unwrap_or_else(|| format!("app {app}"));
+fn window_title(window: WindowId, slot: &WindowSlot) -> SharedString {
+    let name = slot.title().unwrap_or_else(|| format!("window {window}"));
     format!("litway · {name}").into()
 }
 
@@ -211,12 +239,14 @@ fn frame_image(frame: &Frame) -> Option<Arc<RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use litway_protocol::AppId;
 
     #[test]
     fn converts_xrgb_to_bgra_with_opaque_alpha() {
         let frame = Frame {
             meta: litway_protocol::FrameMeta {
-                app: 1,
+                app: 1 as AppId,
+                window: 1,
                 serial: 1,
                 width: 1,
                 height: 1,

@@ -10,7 +10,7 @@ use wayland_server::protocol::{wl_buffer, wl_callback, wl_compositor, wl_region,
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
 use crate::registry::{AppRegistry, AppState, Frame};
-use litway_protocol::{AppId, FrameMeta, PixelFormat};
+use litway_protocol::{AppId, FrameMeta, PixelFormat, WindowId};
 
 use super::shm::BufferData;
 use super::state::{AppClientData, CompositorState};
@@ -28,6 +28,7 @@ pub(super) struct SurfaceState {
     pub app_id: AppId,
     pub registry: Option<Arc<AppRegistry>>,
     pub role: SurfaceRole,
+    pub window: Option<WindowId>,
     pub current_buffer: Option<wl_buffer::WlBuffer>,
     pub pending_attach: Option<Option<wl_buffer::WlBuffer>>,
     pub scale: u8,
@@ -53,6 +54,7 @@ impl SurfaceState {
             app_id,
             registry,
             role: SurfaceRole::None,
+            window: None,
             current_buffer: None,
             pending_attach: None,
             scale: 1,
@@ -68,6 +70,12 @@ impl SurfaceState {
 pub(super) fn set_role(surface: &wl_surface::WlSurface, role: SurfaceRole) {
     if let Some(data) = surface.data::<Arc<Mutex<SurfaceState>>>() {
         data.lock().expect("surface poisoned").role = role;
+    }
+}
+
+pub(super) fn set_window(surface: &wl_surface::WlSurface, window: WindowId) {
+    if let Some(data) = surface.data::<Arc<Mutex<SurfaceState>>>() {
+        data.lock().expect("surface poisoned").window = Some(window);
     }
 }
 
@@ -245,7 +253,8 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
         .unwrap_or(true);
 
     if due {
-        publish_pending(&mut state, &app, pending);
+        let window = state.window;
+        publish_pending(&mut state, &app, window, pending);
         if let Some(registry) = &state.registry {
             registry.bump();
         }
@@ -258,10 +267,22 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
 }
 
 /// 把 pending 帧写入 app 的最新帧，并推进 serial。
-pub(super) fn publish_pending(state: &mut SurfaceState, app: &AppState, pending: PendingFrame) {
+pub(super) fn publish_pending(
+    state: &mut SurfaceState,
+    app: &AppState,
+    window: Option<WindowId>,
+    pending: PendingFrame,
+) {
+    let Some(window_id) = window else {
+        return;
+    };
+    let Some(window) = app.window(window_id) else {
+        return;
+    };
     let meta = FrameMeta {
         app: state.app_id,
-        serial: app.next_serial(),
+        window: window_id,
+        serial: window.next_serial(),
         width: pending.width as u32,
         height: pending.height as u32,
         format: pending.format,
@@ -269,11 +290,13 @@ pub(super) fn publish_pending(state: &mut SurfaceState, app: &AppState, pending:
         scale: pending.scale,
         pixel_len: pending.pixels.len() as u32,
     };
-    let frame = Frame {
+    let frame = Arc::new(Frame {
         meta,
         pixels: pending.pixels.into(),
-    };
-    app.latest.store(Some(Arc::new(frame)));
+    });
+    window.latest.store(Some(frame.clone()));
+    // app.latest 保留给 list/screenshot 兼容：取最近发布的窗口帧。
+    app.latest.store(Some(frame));
     state.last_publish = Some(Instant::now());
 }
 

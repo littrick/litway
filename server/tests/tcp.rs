@@ -76,6 +76,7 @@ fn seed_registry(registry: &AppRegistry) {
     };
     let meta = FrameMeta {
         app: 1,
+        window: 0,
         serial: 1,
         width: 4,
         height: 4,

@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use crate::compositor::CompositorCmd;
 use crate::traffic::TrafficCounters;
-use litway_protocol::AppId;
+use litway_protocol::{AppId, WindowId};
 
 /// server 内部 client 标识；每个 TCP 连接一个。
 pub type SessionId = u64;
@@ -19,6 +19,32 @@ pub type SessionId = u64;
 // 兼容旧调用点：共享类型已经下沉到 protocol，但 server 内部与测试仍可从
 // registry 引用。
 pub use litway_protocol::{AppConfig, AppMeta, Frame};
+
+/// 单个 toplevel 窗口的可变状态。
+#[derive(Debug)]
+pub struct WindowState {
+    pub id: WindowId,
+    pub app: AppId,
+    pub title: Mutex<Option<String>>,
+    pub latest: ArcSwapOption<Frame>,
+    serial: AtomicU64,
+}
+
+impl WindowState {
+    fn new(id: WindowId, app: AppId) -> Self {
+        Self {
+            id,
+            app,
+            title: Mutex::new(None),
+            latest: ArcSwapOption::empty(),
+            serial: AtomicU64::new(0),
+        }
+    }
+
+    pub fn next_serial(&self) -> u64 {
+        self.serial.fetch_add(1, Ordering::SeqCst) + 1
+    }
+}
 
 /// 单个 app 的可变状态。
 #[derive(Debug)]
@@ -32,6 +58,7 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub latest: ArcSwapOption<Frame>,
     pub serial: AtomicU64,
+    pub windows: Mutex<BTreeMap<WindowId, Arc<WindowState>>>,
 }
 
 impl AppState {
@@ -49,11 +76,42 @@ impl AppState {
             config: Mutex::new(config),
             latest: ArcSwapOption::empty(),
             serial: AtomicU64::new(0),
+            windows: Mutex::new(BTreeMap::new()),
         }
     }
 
     pub fn next_serial(&self) -> u64 {
         self.serial.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn add_window(&self, id: WindowId) -> Arc<WindowState> {
+        let window = Arc::new(WindowState::new(id, self.id));
+        self.windows
+            .lock()
+            .expect("windows poisoned")
+            .insert(id, window.clone());
+        window
+    }
+
+    pub fn window(&self, id: WindowId) -> Option<Arc<WindowState>> {
+        self.windows
+            .lock()
+            .expect("windows poisoned")
+            .get(&id)
+            .cloned()
+    }
+
+    pub fn windows(&self) -> Vec<Arc<WindowState>> {
+        self.windows
+            .lock()
+            .expect("windows poisoned")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn remove_window(&self, id: WindowId) {
+        self.windows.lock().expect("windows poisoned").remove(&id);
     }
 }
 
@@ -61,6 +119,7 @@ impl AppState {
 pub struct AppRegistry {
     apps: RwLock<BTreeMap<AppId, Arc<AppState>>>,
     next_app: AtomicU64,
+    next_window: AtomicU64,
     epoch: watch::Sender<u64>,
     pub traffic: Arc<TrafficCounters>,
 }
@@ -71,6 +130,7 @@ impl AppRegistry {
         Self {
             apps: RwLock::new(BTreeMap::new()),
             next_app: AtomicU64::new(1),
+            next_window: AtomicU64::new(1),
             epoch,
             traffic: Arc::new(TrafficCounters::default()),
         }
@@ -79,6 +139,10 @@ impl AppRegistry {
     /// 全局唯一的 app id；多个 per-client compositor 共用。
     pub fn alloc_app_id(&self) -> AppId {
         self.next_app.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub fn alloc_window_id(&self) -> WindowId {
+        self.next_window.fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn traffic_snapshot(&self) -> litway_protocol::Traffic {

@@ -131,7 +131,8 @@ impl CompositorState {
                     .map(|last| now.saturating_duration_since(last) >= interval)
                     .unwrap_or(true);
                 if due {
-                    publish_pending(&mut state, &app, pending);
+                    let window = state.window;
+                    publish_pending(&mut state, &app, window, pending);
                     self.registry.bump();
                 } else {
                     state.pending_frame = Some(pending);

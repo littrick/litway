@@ -37,6 +37,7 @@ fn xrgb_frame(app: AppId, serial: u64, width: u32, height: u32, pixels: Vec<u8>)
     Frame {
         meta: FrameMeta {
             app,
+            window: 0,
             serial,
             width,
             height,

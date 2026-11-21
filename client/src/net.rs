@@ -93,8 +93,38 @@ where
                         *slot.config.lock().expect("app config poisoned") =
                             AppConfig { width, height, fps };
                     }
+                    ServerMsg::WindowOpened {
+                        window,
+                        app,
+                        title,
+                        width,
+                        height,
+                    } => {
+                        state.open_window(window, app, title, width, height);
+                    }
+                    ServerMsg::WindowMeta { window, title } => {
+                        if let Some(slot) = state.window(window) {
+                            *slot.title.lock().expect("window title poisoned") = title;
+                        }
+                    }
+                    ServerMsg::WindowResized {
+                        window,
+                        width,
+                        height,
+                    } => {
+                        if let Some(slot) = state.window(window) {
+                            slot.width
+                                .store(width, std::sync::atomic::Ordering::Relaxed);
+                            slot.height
+                                .store(height, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    ServerMsg::WindowClosed { window } => {
+                        state.remove_window(window);
+                    }
                     ServerMsg::AppClosed { app } => {
                         state.remove(app);
+                        state.remove_app_windows(app);
                     }
                     ServerMsg::Apps { apps } => {
                         for summary in apps {
@@ -124,11 +154,24 @@ where
             }
             KIND_FRAME => {
                 let (meta, pixels) = split_frame(&framed.body).context("bad frame")?;
-                let slot = state.open(meta.app);
-                slot.latest.store(Some(Arc::new(Frame {
+                let frame = Arc::new(Frame {
                     meta,
                     pixels: pixels.into(),
-                })));
+                });
+                let slot = state.open(frame.meta.app);
+                slot.latest.store(Some(frame.clone()));
+                if frame.meta.window != 0 {
+                    let window = state.window(frame.meta.window).unwrap_or_else(|| {
+                        state.open_window(
+                            frame.meta.window,
+                            frame.meta.app,
+                            None,
+                            frame.meta.width,
+                            frame.meta.height,
+                        )
+                    });
+                    window.latest.store(Some(frame));
+                }
             }
             other => bail!("unexpected message kind {other}"),
         }

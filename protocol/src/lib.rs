@@ -18,6 +18,9 @@ pub const PROTOCOL_VERSION: u16 = 3;
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
 
+/// 每个 xdg_toplevel 的稳定窗口标识。
+pub type WindowId = u64;
+
 /// app 的展示元信息。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppMeta {
@@ -103,6 +106,25 @@ pub enum ServerMsg {
     AppClosed {
         app: AppId,
     },
+    WindowOpened {
+        window: WindowId,
+        app: AppId,
+        title: Option<String>,
+        width: u32,
+        height: u32,
+    },
+    WindowMeta {
+        window: WindowId,
+        title: Option<String>,
+    },
+    WindowResized {
+        window: WindowId,
+        width: u32,
+        height: u32,
+    },
+    WindowClosed {
+        window: WindowId,
+    },
     Apps {
         apps: Vec<AppSummary>,
     },
@@ -178,7 +200,9 @@ impl PixelFormat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameMeta {
     pub app: AppId,
-    /// Monotonic per app; gaps mean intermediate frames were superseded.
+    /// 所属窗口；0 表示旧版 per-app frame（兼容测试）。
+    pub window: WindowId,
+    /// Monotonic per window; gaps mean intermediate frames were superseded.
     pub serial: u64,
     pub width: u32,
     pub height: u32,

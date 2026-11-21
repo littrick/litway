@@ -152,6 +152,7 @@ async fn bench_case(width: u32, height: u32, fps: u16, seconds: f64) -> anyhow::
                 serial += 1;
                 let meta = FrameMeta {
                     app: 1,
+                    window: 0,
                     serial,
                     width,
                     height,

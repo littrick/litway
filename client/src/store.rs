@@ -3,12 +3,12 @@
 //! reader 整帧替换 `ArcSwapOption`，截图/控制读取同一份 `Arc`，不会看到半帧。
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 
-use litway_protocol::{AppConfig, AppId, AppMeta, Frame, Traffic};
+use litway_protocol::{AppConfig, AppId, AppMeta, Frame, Traffic, WindowId};
 
 #[derive(Debug)]
 pub struct AppSlot {
@@ -27,10 +27,44 @@ impl AppSlot {
     }
 }
 
-/// 所有已知 app 的最新帧 + 最近一次流量快照。
+/// 单个 toplevel 窗口在 client 侧的状态。
+#[derive(Debug)]
+pub struct WindowSlot {
+    pub app: AppId,
+    pub title: Mutex<Option<String>>,
+    pub width: AtomicU32,
+    pub height: AtomicU32,
+    pub latest: ArcSwapOption<Frame>,
+}
+
+impl WindowSlot {
+    fn new(app: AppId, title: Option<String>, width: u32, height: u32) -> Self {
+        Self {
+            app,
+            title: Mutex::new(title),
+            width: AtomicU32::new(width),
+            height: AtomicU32::new(height),
+            latest: ArcSwapOption::empty(),
+        }
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.title.lock().expect("window title poisoned").clone()
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (
+            self.width.load(Ordering::Relaxed),
+            self.height.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// 所有已知 app/window 的最新帧 + 最近一次流量快照。
 #[derive(Debug)]
 pub struct ClientState {
     apps: RwLock<BTreeMap<AppId, Arc<AppSlot>>>,
+    windows: RwLock<BTreeMap<WindowId, Arc<WindowSlot>>>,
     traffic: ArcSwap<Traffic>,
     traffic_epoch: AtomicU64,
 }
@@ -39,6 +73,7 @@ impl Default for ClientState {
     fn default() -> Self {
         Self {
             apps: RwLock::new(BTreeMap::new()),
+            windows: RwLock::new(BTreeMap::new()),
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
         }
@@ -48,6 +83,57 @@ impl Default for ClientState {
 impl ClientState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn open_window(
+        &self,
+        window: WindowId,
+        app: AppId,
+        title: Option<String>,
+        width: u32,
+        height: u32,
+    ) -> Arc<WindowSlot> {
+        let mut windows = self.windows.write().expect("client state poisoned");
+        if let Some(slot) = windows.get(&window) {
+            *slot.title.lock().expect("window title poisoned") = title;
+            slot.width.store(width, Ordering::Relaxed);
+            slot.height.store(height, Ordering::Relaxed);
+            return slot.clone();
+        }
+        let slot = Arc::new(WindowSlot::new(app, title, width, height));
+        windows.insert(window, slot.clone());
+        slot
+    }
+
+    pub fn window(&self, window: WindowId) -> Option<Arc<WindowSlot>> {
+        self.windows
+            .read()
+            .expect("client state poisoned")
+            .get(&window)
+            .cloned()
+    }
+
+    pub fn windows(&self) -> Vec<(WindowId, Arc<WindowSlot>)> {
+        self.windows
+            .read()
+            .expect("client state poisoned")
+            .iter()
+            .map(|(id, slot)| (*id, slot.clone()))
+            .collect()
+    }
+
+    pub fn remove_window(&self, window: WindowId) -> Option<Arc<WindowSlot>> {
+        self.windows
+            .write()
+            .expect("client state poisoned")
+            .remove(&window)
+    }
+
+    pub fn remove_app_windows(&self, app: AppId) {
+        self.windows
+            .write()
+            .expect("client state poisoned")
+            .retain(|_, slot| slot.app != app);
     }
 
     pub fn set_traffic(&self, traffic: Traffic) {

@@ -78,6 +78,7 @@ fn server_msgs() -> Vec<ServerMsg> {
 fn frame_meta(width: u32, height: u32) -> FrameMeta {
     FrameMeta {
         app: 1,
+        window: 0,
         serial: 7,
         width,
         height,

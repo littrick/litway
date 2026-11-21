@@ -38,6 +38,7 @@ fn seed_state() -> Arc<ClientState> {
     slot.latest.store(Some(Arc::new(Frame {
         meta: FrameMeta {
             app: 1,
+            window: 0,
             serial: 3,
             width: 2,
             height: 2,

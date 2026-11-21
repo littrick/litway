@@ -25,7 +25,9 @@ use litway_protocol::codec::{
     CodecError, KIND_CONTROL, MAX_FRAME_BYTES, decode_control, read_framed, write_control,
     write_frame,
 };
-use litway_protocol::{AppId, AppSummary, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg};
+use litway_protocol::{
+    AppId, AppSummary, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg, WindowId,
+};
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -348,6 +350,15 @@ struct SentState {
     serial: u64,
     meta: AppMeta,
     config: AppConfig,
+    windows: HashMap<WindowId, WindowSent>,
+}
+
+#[derive(Clone, PartialEq)]
+struct WindowSent {
+    serial: u64,
+    title: Option<String>,
+    width: u32,
+    height: u32,
 }
 
 async fn writer_loop<W>(
@@ -465,6 +476,8 @@ where
         let config = *app.config.lock().expect("app config poisoned");
         let latest: Option<Arc<Frame>> = app.latest.load_full();
         let serial = latest.as_ref().map(|frame| frame.meta.serial).unwrap_or(0);
+        let windows = app.windows();
+        let mut window_state: HashMap<WindowId, WindowSent> = HashMap::new();
 
         match known.get(&id) {
             None => {
@@ -494,7 +507,9 @@ where
                 )
                 .await
                 .map_err(io_err)?;
-                if let Some(frame) = &latest {
+                if windows.is_empty()
+                    && let Some(frame) = &latest
+                {
                     write_frame(writer, &frame.meta, &frame.pixels)
                         .await
                         .map_err(io_err)?;
@@ -526,12 +541,106 @@ where
                     .await
                     .map_err(io_err)?;
                 }
-                if let Some(frame) = latest.as_ref().filter(|_| serial > sent.serial) {
+                if windows.is_empty()
+                    && let Some(frame) = latest.as_ref().filter(|_| serial > sent.serial)
+                {
                     write_frame(writer, &frame.meta, &frame.pixels)
                         .await
                         .map_err(io_err)?;
                 }
+                for window_id in sent.windows.keys() {
+                    if !windows.iter().any(|window| window.id == *window_id) {
+                        write_control(writer, &ServerMsg::WindowClosed { window: *window_id })
+                            .await
+                            .map_err(io_err)?;
+                    }
+                }
             }
+        }
+
+        for window in windows {
+            let window_latest = window.latest.load_full();
+            let title = window
+                .title
+                .lock()
+                .expect("window title poisoned")
+                .clone()
+                .or_else(|| meta.title.clone());
+            let width = window_latest
+                .as_ref()
+                .map(|frame| frame.meta.width)
+                .unwrap_or(config.width);
+            let height = window_latest
+                .as_ref()
+                .map(|frame| frame.meta.height)
+                .unwrap_or(config.height);
+            let window_serial = window_latest
+                .as_ref()
+                .map(|frame| frame.meta.serial)
+                .unwrap_or(0);
+            let previous = known.get(&id).and_then(|sent| sent.windows.get(&window.id));
+            match previous {
+                None => {
+                    write_control(
+                        writer,
+                        &ServerMsg::WindowOpened {
+                            window: window.id,
+                            app: id,
+                            title: title.clone(),
+                            width,
+                            height,
+                        },
+                    )
+                    .await
+                    .map_err(io_err)?;
+                    if let Some(frame) = &window_latest {
+                        write_frame(writer, &frame.meta, &frame.pixels)
+                            .await
+                            .map_err(io_err)?;
+                    }
+                }
+                Some(previous) => {
+                    if previous.title != title {
+                        write_control(
+                            writer,
+                            &ServerMsg::WindowMeta {
+                                window: window.id,
+                                title: title.clone(),
+                            },
+                        )
+                        .await
+                        .map_err(io_err)?;
+                    }
+                    if (previous.width, previous.height) != (width, height) {
+                        write_control(
+                            writer,
+                            &ServerMsg::WindowResized {
+                                window: window.id,
+                                width,
+                                height,
+                            },
+                        )
+                        .await
+                        .map_err(io_err)?;
+                    }
+                    if window_serial > previous.serial
+                        && let Some(frame) = &window_latest
+                    {
+                        write_frame(writer, &frame.meta, &frame.pixels)
+                            .await
+                            .map_err(io_err)?;
+                    }
+                }
+            }
+            window_state.insert(
+                window.id,
+                WindowSent {
+                    serial: window_serial,
+                    title,
+                    width,
+                    height,
+                },
+            );
         }
 
         current.insert(
@@ -540,6 +649,7 @@ where
                 serial,
                 meta,
                 config,
+                windows: window_state,
             },
         );
     }

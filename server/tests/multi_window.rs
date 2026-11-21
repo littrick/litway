@@ -1,0 +1,94 @@
+//! 多窗口：同一 app 的两个 WindowState 应分别产生 WindowOpened + frame。
+
+use std::sync::Arc;
+
+use litway_protocol::codec::{
+    KIND_CONTROL, KIND_FRAME, MAX_FRAME_BYTES, decode_control, read_framed, split_frame,
+    write_control,
+};
+use litway_protocol::{ClientMsg, FrameMeta, PROTOCOL_VERSION, PixelFormat, ServerMsg, WindowId};
+use litway_server::compositor::CompositorCmd;
+use litway_server::net::serve;
+use litway_server::{AppConfig, AppRegistry, Frame};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{Duration, timeout};
+
+fn frame(app: u64, window: WindowId, serial: u64) -> Frame {
+    Frame {
+        meta: FrameMeta {
+            app,
+            window,
+            serial,
+            width: 2,
+            height: 2,
+            format: PixelFormat::Xrgb8888,
+            transform: 0,
+            scale: 1,
+            pixel_len: 16,
+        },
+        pixels: vec![serial as u8; 16].into(),
+    }
+}
+
+#[tokio::test]
+async fn two_windows_are_sent_independently() {
+    let registry = Arc::new(AppRegistry::new());
+    let app = registry.add(
+        1,
+        AppConfig {
+            width: 2,
+            height: 2,
+            fps: 30,
+        },
+    );
+    let first = app.add_window(101);
+    first.latest.store(Some(Arc::new(frame(1, 101, 1))));
+    let second = app.add_window(102);
+    second.latest.store(Some(Arc::new(frame(1, 102, 1))));
+    registry.bump();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
+    tokio::spawn(serve(listener, registry, None, cmd_tx, None));
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    write_control(
+        &mut stream,
+        &ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut opened = Vec::new();
+    let mut frames = Vec::new();
+    timeout(Duration::from_secs(3), async {
+        while opened.len() < 2 || frames.len() < 2 {
+            let framed = read_framed(&mut stream, MAX_FRAME_BYTES).await.unwrap();
+            match framed.kind {
+                KIND_CONTROL => {
+                    if let ServerMsg::WindowOpened { window, .. } =
+                        decode_control(&framed.body).unwrap()
+                    {
+                        opened.push(window);
+                    }
+                }
+                KIND_FRAME => {
+                    let (meta, _) = split_frame(&framed.body).unwrap();
+                    frames.push(meta.window);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for windows");
+
+    opened.sort_unstable();
+    frames.sort_unstable();
+    assert_eq!(opened, vec![101, 102]);
+    assert_eq!(frames, vec![101, 102]);
+}

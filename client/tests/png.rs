@@ -19,6 +19,7 @@ fn frame(format: PixelFormat, pixels: Vec<u8>) -> Frame {
     Frame {
         meta: FrameMeta {
             app: 1,
+            window: 0,
             serial: 1,
             width: 2,
             height: 2,

@@ -14,6 +14,7 @@ use tokio::time::timeout;
 fn frame_meta() -> FrameMeta {
     FrameMeta {
         app: 1,
+        window: 0,
         serial: 1,
         width: 2,
         height: 2,

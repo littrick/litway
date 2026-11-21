@@ -66,9 +66,19 @@ fn control_path(explicit: &Option<PathBuf>) -> PathBuf {
         return path.clone();
     }
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("litway-client.sock");
+        let name = if cfg!(windows) {
+            "litway-client.port"
+        } else {
+            "litway-client.sock"
+        };
+        return PathBuf::from(dir).join(name);
     }
-    std::env::temp_dir().join("litway-client.sock")
+    let name = if cfg!(windows) {
+        "litway-client.port"
+    } else {
+        "litway-client.sock"
+    };
+    std::env::temp_dir().join(name)
 }
 
 fn print_res(res: CtlRes) -> anyhow::Result<()> {

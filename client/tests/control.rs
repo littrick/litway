@@ -1,4 +1,5 @@
 //! 本地控制 socket 的端到端测试：List / Screenshot / Configure / 权限 / 未知 app。
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

@@ -1,19 +1,24 @@
 //! client 本地控制 socket：List / Screenshot / Configure / Shutdown。
 //!
-//! daemon 在 Unix socket 上接受单次请求-响应；请求/响应沿用 TCP 通道的
-//! postcard + 长度前缀 framing（`kind=0` 控制消息）。
+//! Unix 用 Unix socket；Windows 用 loopback TCP + 端口文件。请求/响应沿用
+//! TCP 通道的 postcard + 长度前缀 framing（`kind=0` 控制消息）。
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use tokio::io::AsyncWriteExt;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(windows)]
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 
 use crate::png::write_screenshot;
 use crate::store::{AppSlot, ClientState};
@@ -35,10 +40,11 @@ pub struct ControlContext {
     pub shutdown: Arc<tokio::sync::Notify>,
 }
 
-/// 启动控制 socket 并持续接受连接。
+/// 启动控制 socket 并持续接受连接（Unix）。
 ///
 /// 启动前会清理陈旧 socket：若路径上的 socket 仍可连接，则说明已有实例，
 /// 返回 `AddrInUse`；否则删除残留文件后重新 bind。
+#[cfg(unix)]
 pub async fn serve(path: PathBuf, ctx: ControlContext) -> std::io::Result<()> {
     if path.exists() {
         match UnixStream::connect(&path).await {
@@ -72,28 +78,96 @@ pub async fn serve(path: PathBuf, ctx: ControlContext) -> std::io::Result<()> {
     }
 }
 
-/// 连接控制 socket，发送一个请求并等待响应；超时 5 秒。
+/// 启动控制服务（Windows）：loopback TCP，端口写入 `path` 文件。
+#[cfg(windows)]
+pub async fn serve(path: PathBuf, ctx: ControlContext) -> std::io::Result<()> {
+    if path.exists() {
+        if let Ok(port) = read_port_file(&path)
+            && TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("control endpoint {} already has a listener", path.display()),
+            ));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    std::fs::write(&path, port.to_string())?;
+
+    loop {
+        match listener.accept().await {
+            Ok((stream, _addr)) => {
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    serve_connection(stream, ctx).await;
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to accept control connection");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_port_file(path: &Path) -> io::Result<u16> {
+    let text = std::fs::read_to_string(path)?;
+    text.trim()
+        .parse()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// 连接控制 socket，发送一个请求并等待响应；超时 5 秒（Unix）。
+#[cfg(unix)]
 pub async fn request(path: &Path, req: CtlReq) -> anyhow::Result<CtlRes> {
     timeout(REQUEST_TIMEOUT, async {
         let mut stream = UnixStream::connect(path)
             .await
             .with_context(|| format!("failed to connect {}", path.display()))?;
-        write_control(&mut stream, &req)
-            .await
-            .context("failed to send control request")?;
-        let framed = read_framed(&mut stream, MAX_FRAME_BYTES)
-            .await
-            .context("failed to read control response")?;
-        if framed.kind != KIND_CONTROL {
-            bail!("unexpected control response kind {}", framed.kind);
-        }
-        decode_control::<CtlRes>(&framed.body).context("bad control response")
+        exchange(&mut stream, req).await
     })
     .await
     .context("control request timed out")?
 }
 
-async fn serve_connection(mut stream: UnixStream, ctx: ControlContext) {
+/// 连接控制服务，发送一个请求并等待响应；超时 5 秒（Windows）。
+#[cfg(windows)]
+pub async fn request(path: &Path, req: CtlReq) -> anyhow::Result<CtlRes> {
+    timeout(REQUEST_TIMEOUT, async {
+        let port = read_port_file(path)
+            .with_context(|| format!("failed to read control endpoint {}", path.display()))?;
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .with_context(|| format!("failed to connect control endpoint {}", path.display()))?;
+        exchange(&mut stream, req).await
+    })
+    .await
+    .context("control request timed out")?
+}
+
+async fn exchange<S>(stream: &mut S, req: CtlReq) -> anyhow::Result<CtlRes>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_control(stream, &req)
+        .await
+        .context("failed to send control request")?;
+    let framed = read_framed(stream, MAX_FRAME_BYTES)
+        .await
+        .context("failed to read control response")?;
+    if framed.kind != KIND_CONTROL {
+        bail!("unexpected control response kind {}", framed.kind);
+    }
+    decode_control::<CtlRes>(&framed.body).context("bad control response")
+}
+
+async fn serve_connection<S>(mut stream: S, ctx: ControlContext)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let response = match read_request(&mut stream).await {
         Ok(req) => handle(&ctx, req).await,
         Err(error) => {
@@ -108,7 +182,10 @@ async fn serve_connection(mut stream: UnixStream, ctx: ControlContext) {
     let _ = stream.shutdown().await;
 }
 
-async fn read_request(stream: &mut UnixStream) -> anyhow::Result<CtlReq> {
+async fn read_request<S>(stream: &mut S) -> anyhow::Result<CtlReq>
+where
+    S: AsyncRead + Unpin,
+{
     let framed = read_framed(stream, MAX_FRAME_BYTES)
         .await
         .context("failed to read control request")?;

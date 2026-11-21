@@ -18,6 +18,7 @@ fn client_msgs() -> Vec<ClientMsg> {
             fps: 30,
         },
         ClientMsg::ListApps,
+        ClientMsg::GetTraffic,
         ClientMsg::Ping { nonce: 42 },
     ]
 }
@@ -51,6 +52,16 @@ fn server_msgs() -> Vec<ServerMsg> {
                 has_frame: true,
                 last_serial: 7,
             }],
+        },
+        ServerMsg::Traffic {
+            traffic: Traffic {
+                app_to_server: 1,
+                server_to_app: 2,
+                client_to_server: 3,
+                server_to_client: 4,
+                system_read: 5,
+                system_write: 6,
+            },
         },
         ServerMsg::Error {
             code: ErrorCode::BadMessage,

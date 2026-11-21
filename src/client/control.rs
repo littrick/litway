@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use tokio::io::AsyncWriteExt;
@@ -187,6 +187,17 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
                     CtlRes::Err(format!("failed to forward Configure to server: {error}"))
                 }
             }
+        }
+        CtlReq::Traffic => {
+            let before = ctx.state.traffic_epoch();
+            if ctx.server_tx.send(ClientMsg::GetTraffic).await.is_err() {
+                return CtlRes::Err("failed to request traffic from server".to_string());
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while ctx.state.traffic_epoch() == before && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            CtlRes::Traffic(ctx.state.traffic())
         }
         CtlReq::Shutdown => CtlRes::Ok,
     }

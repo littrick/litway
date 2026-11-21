@@ -36,6 +36,9 @@ enum Command {
     /// List known applications.
     List,
 
+    /// Show the latest traffic snapshot pushed by the server.
+    Traffic,
+
     /// Write the latest frame of one app as PNG.
     Screenshot { app: String, out: PathBuf },
 
@@ -80,6 +83,14 @@ fn print_res(res: CtlRes) -> anyhow::Result<()> {
                     app.last_serial,
                 );
             }
+        }
+        CtlRes::Traffic(traffic) => {
+            println!("APP→SERVER        {} bytes", traffic.app_to_server);
+            println!("SERVER→APP        {} bytes", traffic.server_to_app);
+            println!("CLIENT→SERVER     {} bytes", traffic.client_to_server);
+            println!("SERVER→CLIENT     {} bytes", traffic.server_to_client);
+            println!("SYSTEM READ       {} bytes", traffic.system_read);
+            println!("SYSTEM WRITE      {} bytes", traffic.system_write);
         }
         CtlRes::Ok => println!("ok"),
         CtlRes::Err(error) => bail!("{error}"),
@@ -129,6 +140,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::List => {
             let res = control::request(&control_path, CtlReq::List).await?;
+            print_res(res)?;
+        }
+        Command::Traffic => {
+            let res = control::request(&control_path, CtlReq::Traffic).await?;
             print_res(res)?;
         }
         Command::Screenshot { app, out } => {

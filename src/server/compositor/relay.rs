@@ -9,6 +9,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 
 use nix::errno::Errno;
 use nix::sys::socket::{
@@ -16,6 +17,7 @@ use nix::sys::socket::{
 };
 
 use crate::protocol::AppId;
+use crate::server::traffic::TrafficCounters;
 
 /// 读缓冲大小，也是单个 `recvmsg` 转发的最大 payload。
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -46,7 +48,11 @@ impl Direction {
 /// `DisplayHandle::insert_client`）。这里会把 app socket 切回阻塞模式，
 /// 因为 relay 使用阻塞 `recvmsg`/`sendmsg`；随后两个 detached 线程双向搬运
 /// 字节与 fd。
-pub fn spawn_relay(app: UnixStream, app_id: AppId) -> io::Result<UnixStream> {
+pub fn spawn_relay(
+    app: UnixStream,
+    app_id: AppId,
+    traffic: Arc<TrafficCounters>,
+) -> io::Result<UnixStream> {
     let (relay_end, wayland_end) = UnixStream::pair()?;
 
     // acceptor 可能把 app socket 留成 nonblocking；relay 需要阻塞模式。
@@ -60,9 +66,10 @@ pub fn spawn_relay(app: UnixStream, app_id: AppId) -> io::Result<UnixStream> {
         relay_end.try_clone()?,
         app_id,
         Direction::C2s,
+        traffic.clone(),
     )?;
     // S2C：读 relay 端，写 app socket。
-    spawn_direction(relay_end, app, app_id, Direction::S2c)?;
+    spawn_direction(relay_end, app, app_id, Direction::S2c, traffic)?;
 
     Ok(wayland_end)
 }
@@ -74,11 +81,12 @@ fn spawn_direction(
     writer: UnixStream,
     app_id: AppId,
     dir: Direction,
+    traffic: Arc<TrafficCounters>,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name(dir.name().into())
         .spawn(move || {
-            match relay_direction(&reader, &writer) {
+            match relay_direction(&reader, &writer, dir, &traffic) {
                 Ok(()) => tracing::debug!(app = app_id, ?dir, "relay 方向关闭"),
                 Err(error) => {
                     tracing::debug!(app = app_id, ?dir, %error, "relay 方向失败");
@@ -92,7 +100,12 @@ fn spawn_direction(
 }
 
 /// 单向搬运，直到 EOF 或错误。
-fn relay_direction(reader: &UnixStream, writer: &UnixStream) -> io::Result<()> {
+fn relay_direction(
+    reader: &UnixStream,
+    writer: &UnixStream,
+    dir: Direction,
+    traffic: &TrafficCounters,
+) -> io::Result<()> {
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut cmsg_buffer = nix::cmsg_space!([RawFd; SCM_MAX_FD]);
 
@@ -107,6 +120,10 @@ fn relay_direction(reader: &UnixStream, writer: &UnixStream) -> io::Result<()> {
             return Ok(());
         }
 
+        match dir {
+            Direction::C2s => traffic.add_app_to_server(len as u64),
+            Direction::S2c => traffic.add_server_to_app(len as u64),
+        }
         send_chunk(writer, &buffer[..len], &fds)?;
         // `fds` 在这里 drop：内核在 sendmsg 时已经复制过它们。
     }

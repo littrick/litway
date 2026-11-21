@@ -110,6 +110,9 @@ where
                             };
                         }
                     }
+                    ServerMsg::Traffic { traffic } => {
+                        state.set_traffic(traffic);
+                    }
                     ServerMsg::Error { code, message } => {
                         bail!("server error: {code:?} {message}");
                     }

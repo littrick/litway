@@ -10,6 +10,7 @@ use arc_swap::ArcSwapOption;
 use tokio::sync::watch;
 
 use crate::protocol::AppId;
+use crate::server::traffic::TrafficCounters;
 
 // 兼容旧调用点：共享类型已经下沉到 protocol，但 server 内部与测试仍可从
 // registry 引用。
@@ -45,6 +46,7 @@ impl AppState {
 pub struct AppRegistry {
     apps: RwLock<BTreeMap<AppId, Arc<AppState>>>,
     epoch: watch::Sender<u64>,
+    pub traffic: Arc<TrafficCounters>,
 }
 
 impl AppRegistry {
@@ -53,7 +55,12 @@ impl AppRegistry {
         Self {
             apps: RwLock::new(BTreeMap::new()),
             epoch,
+            traffic: Arc::new(TrafficCounters::default()),
         }
+    }
+
+    pub fn traffic_snapshot(&self) -> crate::protocol::Traffic {
+        self.traffic.snapshot()
     }
 
     /// 标记 app 列表/元信息/配置/帧发生变化。

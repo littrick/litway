@@ -153,6 +153,17 @@ async fn tcp_handshake_snapshot_and_control() {
     let pong = next_msg(&mut stream, |msg| matches!(msg, ServerMsg::Pong { .. })).await;
     assert!(matches!(pong, ServerMsg::Pong { nonce: 42 }));
 
+    write_control(&mut stream, &ClientMsg::GetTraffic)
+        .await
+        .unwrap();
+    let traffic = next_msg(&mut stream, |msg| matches!(msg, ServerMsg::Traffic { .. })).await;
+    match traffic {
+        ServerMsg::Traffic { traffic } => {
+            assert!(traffic.client_to_server > 0);
+        }
+        _ => unreachable!(),
+    }
+
     write_control(
         &mut stream,
         &ClientMsg::Configure {

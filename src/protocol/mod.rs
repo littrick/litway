@@ -66,6 +66,8 @@ pub enum ClientMsg {
         fps: u16,
     },
     ListApps,
+    /// 请求 server 立即回一份流量快照。
+    GetTraffic,
     Ping {
         nonce: u64,
     },
@@ -96,6 +98,10 @@ pub enum ServerMsg {
     Apps {
         apps: Vec<AppSummary>,
     },
+    /// 三类双向流量快照；server 每秒推送一次，也可由 GetTraffic 触发。
+    Traffic {
+        traffic: Traffic,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -103,6 +109,23 @@ pub enum ServerMsg {
     Pong {
         nonce: u64,
     },
+}
+
+/// 流量统计，单位字节。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Traffic {
+    /// app → server（Wayland socket 收到的字节）。
+    pub app_to_server: u64,
+    /// server → app（Wayland socket 发出的字节）。
+    pub server_to_app: u64,
+    /// client → server（私有协议 TCP 收到的字节）。
+    pub client_to_server: u64,
+    /// server → client（私有协议 TCP 发出的字节）。
+    pub server_to_client: u64,
+    /// server 从系统/硬件读取的字节（Linux `/proc/self/io` read_bytes）。
+    pub system_read: u64,
+    /// server 写入系统/硬件的字节（Linux `/proc/self/io` write_bytes）。
+    pub system_write: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +197,8 @@ pub enum CtlReq {
         height: u32,
         fps: u16,
     },
+    /// 返回 client 最近一次从 server 收到的流量快照。
+    Traffic,
     Shutdown,
 }
 
@@ -181,6 +206,7 @@ pub enum CtlReq {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CtlRes {
     Apps(Vec<AppSummary>),
+    Traffic(Traffic),
     Ok,
     Err(String),
 }

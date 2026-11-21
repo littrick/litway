@@ -7,9 +7,11 @@ use std::io::{self, IoSlice, IoSliceMut, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use litway::server::compositor::relay::spawn_relay;
+use litway::server::traffic::TrafficCounters;
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -18,10 +20,11 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// `(app, app_relay)` 是 app 到 relay 的连接；relay 插在 `app_relay` 上，
 /// 返回 wayland-server 端。
-fn make_relay() -> (UnixStream, UnixStream) {
+fn make_relay() -> (UnixStream, UnixStream, Arc<TrafficCounters>) {
     let (app_relay, app) = UnixStream::pair().unwrap();
-    let wayland = spawn_relay(app_relay, 1).unwrap();
-    (app, wayland)
+    let traffic = Arc::new(TrafficCounters::default());
+    let wayland = spawn_relay(app_relay, 1, traffic.clone()).unwrap();
+    (app, wayland, traffic)
 }
 
 fn set_timeouts(stream: &UnixStream) {
@@ -39,7 +42,7 @@ fn temp_path(tag: &str) -> PathBuf {
 
 #[test]
 fn relays_bytes_in_both_directions() {
-    let (mut app, mut wayland) = make_relay();
+    let (mut app, mut wayland, _traffic) = make_relay();
     set_timeouts(&app);
     set_timeouts(&wayland);
 
@@ -55,8 +58,33 @@ fn relays_bytes_in_both_directions() {
 }
 
 #[test]
+fn counts_app_traffic() {
+    let (mut app, mut wayland, traffic) = make_relay();
+    set_timeouts(&app);
+    set_timeouts(&wayland);
+
+    app.write_all(b"abc").unwrap();
+    let mut buf = [0u8; 3];
+    wayland.read_exact(&mut buf).unwrap();
+
+    wayland.write_all(b"defgh").unwrap();
+    let mut buf = [0u8; 5];
+    app.read_exact(&mut buf).unwrap();
+
+    let start = std::time::Instant::now();
+    loop {
+        let snapshot = traffic.snapshot();
+        if snapshot.app_to_server >= 3 && snapshot.server_to_app >= 5 {
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "relay 流量计数未更新");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn forwards_scm_rights_fd() {
-    let (app, wayland) = make_relay();
+    let (app, wayland, _traffic) = make_relay();
     set_timeouts(&wayland);
 
     let path = temp_path("fd");
@@ -107,7 +135,7 @@ fn forwards_scm_rights_fd() {
 
 #[test]
 fn propagates_eof_without_hanging() {
-    let (app, mut wayland) = make_relay();
+    let (app, mut wayland, _traffic) = make_relay();
     wayland.set_read_timeout(Some(TIMEOUT)).unwrap();
 
     drop(app);

@@ -96,7 +96,11 @@ impl LoopData {
                     self.state.next_app = self.state.next_app.wrapping_add(1);
                     self.state.registry.add(app_id, self.state.default_config);
 
-                    let wayland_stream = match relay::spawn_relay(stream, app_id) {
+                    let wayland_stream = match relay::spawn_relay(
+                        stream,
+                        app_id,
+                        self.state.registry.traffic.clone(),
+                    ) {
                         Ok(stream) => stream,
                         Err(error) => {
                             self.state.registry.remove(app_id);

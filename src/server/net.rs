@@ -5,14 +5,16 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use calloop::channel::Sender;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
-use tokio::time::timeout;
+use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::protocol::codec::{
     CodecError, KIND_CONTROL, MAX_FRAME_BYTES, decode_control, read_framed, write_control,
@@ -21,6 +23,7 @@ use crate::protocol::codec::{
 use crate::protocol::{AppId, AppSummary, ClientMsg, PROTOCOL_VERSION, ServerMsg};
 use crate::server::compositor::CompositorCmd;
 use crate::server::registry::{AppConfig, AppMeta, AppRegistry, AppState, Frame};
+use crate::server::traffic::TrafficCounters;
 
 /// 启动 TCP accept 循环。
 pub async fn serve(
@@ -123,15 +126,28 @@ async fn handle_connection(
 
     let (read_half, write_half) = stream.into_split();
     let (control_tx, control_rx) = mpsc::channel(64);
+    let traffic = registry.traffic.clone();
 
     let writer = tokio::spawn(writer_loop(
-        write_half,
+        CountingWriter {
+            inner: write_half,
+            traffic: traffic.clone(),
+        },
         registry.clone(),
         epoch_rx,
         control_rx,
     ));
 
-    let result = reader_loop(read_half, registry, control_tx, cmd_tx).await;
+    let result = reader_loop(
+        CountingReader {
+            inner: read_half,
+            traffic,
+        },
+        registry,
+        control_tx,
+        cmd_tx,
+    )
+    .await;
     writer.abort();
     result
 }
@@ -143,12 +159,15 @@ where
     let _ = write_control(writer, msg).await;
 }
 
-async fn reader_loop(
-    mut reader: OwnedReadHalf,
+async fn reader_loop<R>(
+    mut reader: R,
     registry: Arc<AppRegistry>,
     control_tx: mpsc::Sender<ServerMsg>,
     cmd_tx: Sender<CompositorCmd>,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
     loop {
         let framed = match read_framed(&mut reader, MAX_FRAME_BYTES).await {
             Ok(framed) => framed,
@@ -238,6 +257,10 @@ async fn reader_loop(
                 let apps = registry.list().into_iter().map(summary).collect();
                 let _ = control_tx.send(ServerMsg::Apps { apps }).await;
             }
+            ClientMsg::GetTraffic => {
+                let traffic = registry.traffic_snapshot();
+                let _ = control_tx.send(ServerMsg::Traffic { traffic }).await;
+            }
             ClientMsg::Ping { nonce } => {
                 let _ = control_tx.send(ServerMsg::Pong { nonce }).await;
             }
@@ -270,14 +293,19 @@ struct SentState {
     config: AppConfig,
 }
 
-async fn writer_loop(
-    mut writer: OwnedWriteHalf,
+async fn writer_loop<W>(
+    mut writer: W,
     registry: Arc<AppRegistry>,
     mut epoch_rx: watch::Receiver<u64>,
     mut control_rx: mpsc::Receiver<ServerMsg>,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     tracing::info!("tcp writer started");
     let mut known: HashMap<AppId, SentState> = HashMap::new();
+    let mut traffic_tick = interval(Duration::from_secs(1));
+    traffic_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     scan_and_send(&mut writer, &registry, &mut known).await?;
 
     loop {
@@ -288,6 +316,12 @@ async fn writer_loop(
                     Some(msg) => write_control(&mut writer, &msg).await.map_err(io_err)?,
                     None => break,
                 }
+            }
+            _ = traffic_tick.tick() => {
+                let traffic = registry.traffic_snapshot();
+                write_control(&mut writer, &ServerMsg::Traffic { traffic })
+                    .await
+                    .map_err(io_err)?;
             }
             changed = epoch_rx.changed() => {
                 if changed.is_err() {
@@ -301,11 +335,64 @@ async fn writer_loop(
     Ok(())
 }
 
-async fn scan_and_send(
-    writer: &mut OwnedWriteHalf,
+/// 统计 TCP 实际读到的私有协议字节。
+struct CountingReader<R> {
+    inner: R,
+    traffic: Arc<TrafficCounters>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let read = buf.filled().len().saturating_sub(before);
+            self.traffic.add_client_to_server(read as u64);
+        }
+        poll
+    }
+}
+
+/// 统计 TCP 实际写出的私有协议字节。
+struct CountingWriter<W> {
+    inner: W,
+    traffic: Arc<TrafficCounters>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = &poll {
+            self.traffic.add_server_to_client(*written as u64);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn scan_and_send<W>(
+    writer: &mut W,
     registry: &AppRegistry,
     known: &mut HashMap<AppId, SentState>,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     let apps = registry.list();
     let mut current: HashMap<AppId, SentState> = HashMap::with_capacity(apps.len());
 

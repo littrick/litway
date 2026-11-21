@@ -126,6 +126,12 @@ pub struct ClientState {
     launch_code: AtomicI32,
     launch_notify: tokio::sync::Notify,
     launch_error: Mutex<Option<String>>,
+    /// LaunchAccepted 返回的 session id；未 Launch 时为 0。
+    session: AtomicU64,
+    /// 最近一次发出、尚未收到 Pong 的 nonce 和发送时刻。
+    ping: Mutex<Option<(u64, Instant)>>,
+    /// 最近一次测得的 TCP 往返时延（µs）。
+    rtt_us: AtomicU64,
     traffic: ArcSwap<Traffic>,
     traffic_epoch: AtomicU64,
     metrics: ArcSwap<Metrics>,
@@ -143,6 +149,9 @@ impl Default for ClientState {
             launch_code: AtomicI32::new(0),
             launch_notify: tokio::sync::Notify::new(),
             launch_error: Mutex::new(None),
+            session: AtomicU64::new(0),
+            ping: Mutex::new(None),
+            rtt_us: AtomicU64::new(0),
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
             metrics: ArcSwap::from_pointee(Metrics::default()),
@@ -284,6 +293,35 @@ impl ClientState {
             return;
         }
         self.launch_notify.notified().await;
+    }
+
+    pub fn set_session(&self, session: u64) {
+        self.session.store(session, Ordering::Release);
+    }
+
+    pub fn session(&self) -> u64 {
+        self.session.load(Ordering::Acquire)
+    }
+
+    /// 记录一次 Ping 的 nonce 和发送时刻；新的 Ping 会覆盖未完成的旧 Ping。
+    pub fn begin_ping(&self, nonce: u64) {
+        *self.ping.lock().expect("ping poisoned") = Some((nonce, Instant::now()));
+    }
+
+    /// 收到 Pong 时更新 RTT；迟到的旧 nonce 直接忽略。
+    pub fn note_pong(&self, nonce: u64) {
+        let mut guard = self.ping.lock().expect("ping poisoned");
+        if let Some((sent, at)) = *guard
+            && sent == nonce
+        {
+            self.rtt_us
+                .store(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+            *guard = None;
+        }
+    }
+
+    pub fn rtt_us(&self) -> u64 {
+        self.rtt_us.load(Ordering::Relaxed)
     }
 
     pub fn set_traffic(&self, traffic: Traffic) {

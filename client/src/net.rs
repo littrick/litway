@@ -152,6 +152,7 @@ where
                         }
                     }
                     ServerMsg::LaunchAccepted { session } => {
+                        state.set_session(session);
                         tracing::info!(session, "server accepted Launch");
                     }
                     ServerMsg::LaunchExited { session, code } => {
@@ -167,7 +168,10 @@ where
                     ServerMsg::Error { code, message } => {
                         bail!("server error: {code:?} {message}");
                     }
-                    ServerMsg::Welcome { .. } | ServerMsg::Pong { .. } => {}
+                    ServerMsg::Pong { nonce } => {
+                        state.note_pong(nonce);
+                    }
+                    ServerMsg::Welcome { .. } => {}
                 }
             }
             KIND_FRAME => {

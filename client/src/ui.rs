@@ -14,7 +14,7 @@ use gpui::{
     WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, canvas, div,
     img, point, prelude::*, px, rgb, size,
 };
-use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId};
+use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId, format_latency, format_rate};
 
 use crate::store::{ClientState, WindowSlot};
 
@@ -213,6 +213,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                         .update(cx, |view, window, cx| {
                             let mut changed = view.refresh(Some(window), upload_interval);
                             changed |= view.apply_size(window);
+                            changed |= view.refresh_meta();
                             view.detect_user_resize(window);
                             if changed {
                                 cx.notify();
@@ -289,6 +290,9 @@ struct WindowView {
     last_user_activity: Instant,
     user_resizing: bool,
     last_upload: Instant,
+    /// 上次重绘时看到的流量 epoch / RTT，用于静态画面下也更新标题栏。
+    last_traffic_epoch: u64,
+    last_rtt_us: u64,
     focus_handle: FocusHandle,
 }
 
@@ -315,6 +319,8 @@ impl WindowView {
             last_user_activity: Instant::now(),
             user_resizing: false,
             last_upload: Instant::now(),
+            last_traffic_epoch: 0,
+            last_rtt_us: 0,
             focus_handle: cx.focus_handle(),
         };
         // 首帧不受预算限制；否则窗口打开后会先空白 100ms。
@@ -381,6 +387,18 @@ impl WindowView {
         if let Some(slot) = self.state.window(self.window) {
             slot.record_rendered();
         }
+        true
+    }
+
+    /// 流量/RTT 更新时触发重绘；画面静止时标题栏也能刷新。
+    fn refresh_meta(&mut self) -> bool {
+        let epoch = self.state.traffic_epoch();
+        let rtt = self.state.rtt_us();
+        if epoch == self.last_traffic_epoch && rtt == self.last_rtt_us {
+            return false;
+        }
+        self.last_traffic_epoch = epoch;
+        self.last_rtt_us = rtt;
         true
     }
 
@@ -541,17 +559,36 @@ impl WindowView {
                 .map(|app| app.config.lock().expect("app config poisoned").fps)
                 .unwrap_or(0)
         };
+        let session_id = self.state.session();
+        let session = if session_id > 0 {
+            session_id.to_string()
+        } else {
+            "-".to_string()
+        };
+        let rtt = self.state.rtt_us();
+        let latency = if rtt > 0 {
+            format_latency(rtt)
+        } else {
+            "-".to_string()
+        };
+        // 优先使用本 session 的 S→C 速率；没有 session 指标时退回全局快照。
         let traffic = self.state.traffic();
+        let server_to_client_bps = self
+            .state
+            .metrics()
+            .sessions
+            .iter()
+            .find(|metrics| metrics.session == session_id)
+            .map(|metrics| metrics.server_to_client_bps)
+            .unwrap_or(traffic.server_to_client_bps);
         format!(
-            "window {} · {}x{} @ {}fps  |  APP→S {}  S→APP {}  CLIENT→S {}  S→CLIENT {}",
-            self.window,
+            "session {} · S→C {} · 延迟 {}  |  {}x{} @ {}fps",
+            session,
+            format_rate(server_to_client_bps),
+            latency,
             width,
             height,
-            fps,
-            traffic.app_to_server,
-            traffic.server_to_app,
-            traffic.client_to_server,
-            traffic.server_to_client
+            fps
         )
     }
 }

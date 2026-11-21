@@ -445,6 +445,19 @@ async fn run_network_loop(
         stdin_rx,
     ));
 
+    // 每秒发一次 Ping，用于标题栏显示 TCP 往返延迟。
+    let ping_state = state.clone();
+    tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            ticker.tick().await;
+            let nonce = start.elapsed().as_micros() as u64 + 1;
+            ping_state.begin_ping(nonce);
+            ping_state.send_input(ClientMsg::Ping { nonce });
+        }
+    });
+
     if launch {
         spawn_stdin_relay(stdin_tx);
         if tty.is_some() {

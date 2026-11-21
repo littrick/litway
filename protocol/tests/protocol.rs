@@ -159,6 +159,14 @@ fn traffic_units_are_adaptive() {
 }
 
 #[test]
+fn latency_units_are_adaptive() {
+    assert_eq!(format_latency(0), "0 µs");
+    assert_eq!(format_latency(999), "999 µs");
+    assert_eq!(format_latency(1_500), "1.50 ms");
+    assert_eq!(format_latency(1_500_000), "1.50 s");
+}
+
+#[test]
 fn client_msg_postcard_roundtrip() {
     for msg in client_msgs() {
         let bytes = postcard::to_stdvec(&msg).unwrap();

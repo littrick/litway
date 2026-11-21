@@ -113,7 +113,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                 for (id, handle) in &windows {
                     if handle
                         .update(cx, |view, window, cx| {
-                            view.refresh();
+                            view.refresh(Some(window));
                             view.apply_size(window);
                             view.detect_user_resize(window);
                             cx.notify();
@@ -132,7 +132,10 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool) {
                     .collect();
                 for id in removed {
                     if let Some(handle) = windows.remove(&id) {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        let _ = handle.update(cx, |view, window, _| {
+                            view.drop_image(window);
+                            window.remove_window();
+                        });
                     }
                 }
 
@@ -198,11 +201,11 @@ impl WindowView {
             last_requested: None,
             focus_handle: cx.focus_handle(),
         };
-        view.refresh();
+        view.refresh(None);
         view
     }
 
-    fn refresh(&mut self) {
+    fn refresh(&mut self, window: Option<&mut Window>) {
         let Some(slot) = self.state.window(self.window) else {
             return;
         };
@@ -214,8 +217,24 @@ impl WindowView {
         if frame.meta.serial == self.serial {
             return;
         }
+        let Some(image) = frame_image(&frame) else {
+            return;
+        };
+        if let Some(window) = window
+            && let Some(old) = self.image.take()
+        {
+            // RenderImage 不实现 Drop 清理 atlas；必须显式移除旧 tile，
+            // 否则每帧都会累积 GPU 纹理。
+            let _ = window.drop_image(old);
+        }
         self.serial = frame.meta.serial;
-        self.image = frame_image(&frame);
+        self.image = Some(image);
+    }
+
+    fn drop_image(&mut self, window: &mut Window) {
+        if let Some(image) = self.image.take() {
+            let _ = window.drop_image(image);
+        }
     }
 
     fn apply_size(&mut self, window: &mut Window) {
@@ -390,6 +409,7 @@ impl Render for WindowView {
                                     window: this.window,
                                 });
                                 this.state.mark_window_closed(this.window);
+                                this.drop_image(window);
                                 window.remove_window();
                             })),
                     ),

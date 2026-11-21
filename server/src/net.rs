@@ -323,8 +323,9 @@ where
         }
     }
 
-    for child in &mut children {
+    for mut child in children {
         let _ = child.start_kill();
+        let _ = child.wait().await;
     }
     Ok(())
 }

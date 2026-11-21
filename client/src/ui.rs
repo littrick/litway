@@ -16,13 +16,31 @@ use litway_protocol::{Frame, PixelFormat, WindowId};
 use crate::store::{ClientState, WindowSlot};
 
 /// 启动 GPUI 主循环。调用方应在主线程调用，tokio 网络任务在后台运行。
-pub fn run(state: Arc<ClientState>) -> anyhow::Result<()> {
+pub fn run(state: Arc<ClientState>, exit_when_empty: bool) -> anyhow::Result<()> {
     Application::new().run(move |cx: &mut App| {
         let state = state.clone();
         cx.spawn(async move |cx| {
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
+            let started = std::time::Instant::now();
+            let mut saw_window = false;
+            let mut empty_since: Option<std::time::Instant> = None;
             loop {
                 let current = state.windows();
+                if !current.is_empty() {
+                    saw_window = true;
+                    empty_since = None;
+                } else if saw_window {
+                    let since = *empty_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= Duration::from_millis(500) {
+                        tracing::info!("all GPUI windows closed; exiting client");
+                        let _ = cx.update(|cx| cx.quit());
+                        return;
+                    }
+                } else if exit_when_empty && started.elapsed() >= Duration::from_secs(15) {
+                    tracing::warn!("no window appeared within 15s; exiting client");
+                    let _ = cx.update(|cx| cx.quit());
+                    return;
+                }
 
                 for (id, slot) in &current {
                     if windows.contains_key(id) {

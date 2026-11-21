@@ -231,7 +231,7 @@ async fn main() -> anyhow::Result<()> {
                         state.clone(),
                         command.clone(),
                     )?;
-                    return litway_client::ui::run(state);
+                    return litway_client::ui::run(state, !command.is_empty());
                 }
                 #[cfg(not(feature = "gpui"))]
                 {

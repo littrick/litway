@@ -3,6 +3,7 @@
 pub mod compositor;
 pub mod net;
 pub mod registry;
+pub mod sandbox;
 pub mod traffic;
 
 pub use compositor::{WaylandHandle, start};

@@ -10,7 +10,6 @@ use litway_protocol::codec::{
 };
 use litway_protocol::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
 use litway_server::compositor::CompositorCmd;
-use litway_server::sandbox::SandboxKind;
 use litway_server::session::SessionManager;
 use litway_server::{AppConfig, AppRegistry, net::serve};
 use tokio::net::{TcpListener, TcpStream};
@@ -58,10 +57,6 @@ async fn app_stdio_is_relayed_both_ways() {
         dir.clone(),
         registry.clone(),
         AppConfig::default(),
-        SandboxKind::None,
-        Vec::new(),
-        false,
-        false,
         Vec::new(),
         vec!["/bin/true".into()],
     ));

@@ -16,16 +16,12 @@ use litway_protocol::TerminalSize;
 use crate::compositor::{WaylandHandle, start_owned};
 use crate::launch::LaunchContext;
 use crate::registry::{AppConfig, AppRegistry, SessionId};
-use crate::sandbox::{SandboxKind, Spawned};
+use crate::sandbox::Spawned;
 
 pub struct SessionManager {
     root: PathBuf,
     registry: Arc<AppRegistry>,
     default_config: AppConfig,
-    sandbox: SandboxKind,
-    ro_binds: Vec<PathBuf>,
-    allow_net: bool,
-    allow_dri: bool,
     env: Vec<(String, String)>,
     default_command: Vec<String>,
     sessions: Mutex<HashMap<SessionId, Session>>,
@@ -38,15 +34,10 @@ struct Session {
 }
 
 impl SessionManager {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         root: PathBuf,
         registry: Arc<AppRegistry>,
         default_config: AppConfig,
-        sandbox: SandboxKind,
-        ro_binds: Vec<PathBuf>,
-        allow_net: bool,
-        allow_dri: bool,
         env: Vec<(String, String)>,
         default_command: Vec<String>,
     ) -> Self {
@@ -54,10 +45,6 @@ impl SessionManager {
             root,
             registry,
             default_config,
-            sandbox,
-            ro_binds,
-            allow_net,
-            allow_dri,
             env,
             default_command,
             sessions: Mutex::new(HashMap::new()),
@@ -89,10 +76,6 @@ impl SessionManager {
         let launch = LaunchContext {
             runtime_dir: runtime_dir.clone(),
             wayland_display: "wayland-0".into(),
-            sandbox: self.sandbox,
-            ro_binds: self.ro_binds.clone(),
-            allow_net: self.allow_net,
-            allow_dri: self.allow_dri,
             env: self.env.clone(),
             default_command: self.default_command.clone(),
         };

@@ -8,23 +8,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 
-use litway_server::sandbox::SandboxKind;
 use litway_server::session::SessionManager;
 use litway_server::{AppConfig, AppRegistry, WaylandHandle, start};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum SandboxArg {
     None,
-    Unshare,
-}
-
-impl From<SandboxArg> for SandboxKind {
-    fn from(value: SandboxArg) -> Self {
-        match value {
-            SandboxArg::None => Self::None,
-            SandboxArg::Unshare => Self::Unshare,
-        }
-    }
 }
 
 #[derive(Debug, Parser)]
@@ -58,10 +47,9 @@ struct Cli {
     #[arg(long, default_value = "litway-0")]
     socket_name: String,
 
-    /// 隔离实现；第四阶段默认是逻辑会话隔离（none）。
-    /// unshare 仅作为可选 OS 沙盒实验。
-    #[arg(long, value_enum, default_value = "none")]
-    sandbox: SandboxArg,
+    /// 兼容参数；当前只支持 none（直接 exec，不做 OS 隔离）。
+    #[arg(long = "sandbox", value_enum, default_value = "none")]
+    _sandbox: SandboxArg,
 
     /// client 没有携带命令时启动的默认 shell；缺省为 $SHELL，
     /// 再回退到 /bin/bash、/bin/sh。
@@ -204,10 +192,6 @@ async fn main() -> Result<()> {
             height: cli.height,
             fps: cli.fps,
         },
-        cli.sandbox.into(),
-        Vec::new(),
-        false,
-        false,
         gpu_env,
         vec![cli.default_command.clone().unwrap_or_else(default_shell)],
     ));

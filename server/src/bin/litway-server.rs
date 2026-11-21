@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use tokio::net::TcpListener;
 
 use litway_server::session::SessionManager;
@@ -46,20 +46,6 @@ struct Cli {
     /// 再回退到 /bin/bash、/bin/sh。
     #[arg(long)]
     default_command: Option<String>,
-
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Create the Wayland socket and wait for applications.
-    Serve,
-    /// Create the Wayland socket, spawn one command, and serve it.
-    Run {
-        #[arg(last = true, required = true, num_args = 1..)]
-        cmd: Vec<String>,
-    },
 }
 
 fn server_runtime_dir() -> Result<PathBuf> {
@@ -196,45 +182,10 @@ async fn main() -> Result<()> {
         litway_server::net::serve(tcp, registry, cli.token.clone(), cmd_tx, Some(sessions));
     tokio::pin!(server);
 
-    match &cli.command {
-        Command::Serve => {
-            tracing::info!("serving; press Ctrl-C to stop");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                result = &mut server => { result?; }
-            }
-        }
-        Command::Run { cmd } => {
-            tracing::info!(?cmd, "spawning application");
-            let mut child = tokio::process::Command::new(&cmd[0])
-                .args(&cmd[1..])
-                .env("WAYLAND_DISPLAY", &cli.socket_name)
-                .env("XDG_RUNTIME_DIR", &runtime_dir)
-                .spawn()
-                .with_context(|| format!("failed to spawn {}", cmd[0]))?;
-
-            let server_error = tokio::select! {
-                result = &mut server => Some(result),
-                result = tokio::signal::ctrl_c() => {
-                    result?;
-                    tracing::info!("Ctrl-C; stopping application");
-                    None
-                }
-                status = child.wait() => {
-                    match status {
-                        Ok(status) => tracing::info!(?status, "application exited"),
-                        Err(error) => tracing::warn!(%error, "failed to wait for application"),
-                    }
-                    None
-                }
-            };
-
-            if let Some(result) = server_error {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                result?;
-            }
-        }
+    tracing::info!("serving; press Ctrl-C to stop");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        result = &mut server => { result?; }
     }
 
     handle.stop();

@@ -141,6 +141,8 @@ pub struct ClientState {
     input_tx: Mutex<Option<tokio::sync::mpsc::Sender<ClientMsg>>>,
     /// 收到的 APP 音频块，交给本地播放器。
     audio_tx: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    /// 本地播放队列满而丢弃的音频块数（诊断用）。
+    audio_dropped: AtomicU64,
     /// 已经在本地关闭的窗口；GPUI 重启后不能把这些窗口重新打开。
     closed_windows: Mutex<BTreeSet<WindowId>>,
     /// server 连接已断开的原因；GUI 主循环据此退出。
@@ -167,6 +169,7 @@ impl Default for ClientState {
             windows: RwLock::new(BTreeMap::new()),
             input_tx: Mutex::new(None),
             audio_tx: Mutex::new(None),
+            audio_dropped: AtomicU64::new(0),
             closed_windows: Mutex::new(BTreeSet::new()),
             connection_error: Mutex::new(None),
             launch_exited: AtomicBool::new(false),
@@ -268,8 +271,16 @@ impl ClientState {
     /// 非阻塞投递音频块；播放器跟不上时丢弃，保证画面/输入优先。
     pub fn send_audio(&self, data: Vec<u8>) {
         let guard = self.audio_tx.lock().expect("audio sender poisoned");
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.try_send(data);
+        if let Some(tx) = guard.as_ref()
+            && tx.try_send(data).is_err()
+        {
+            let count = self.audio_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if count == 1 || count.is_multiple_of(100) {
+                tracing::warn!(
+                    audio_dropped = count,
+                    "local audio queue full; chunk dropped"
+                );
+            }
         }
     }
 

@@ -1016,16 +1016,33 @@ where
     if registry.video_codec() == FrameCodec::H264 && frame.meta.window != 0 {
         let width = frame.meta.width;
         let height = frame.meta.height;
-        let encoder = encoders
-            .entry(frame.meta.window)
-            .or_insert_with(|| H264Encoder::new(bitrate_for(width, height)));
-        if let Some(encoder) = encoder.as_mut()
-            && let Some((width, height, data, _keyframe)) =
+        let encoder = encoders.entry(frame.meta.window).or_insert_with(|| {
+            let encoder = H264Encoder::new(bitrate_for(width, height));
+            if encoder.is_none() {
+                tracing::warn!(
+                    window = frame.meta.window,
+                    "h264 encoder unavailable; falling back to raw frames"
+                );
+            }
+            encoder
+        });
+        if let Some(encoder) = encoder.as_mut() {
+            if let Some((width, height, data, _keyframe)) =
                 encoder.encode(width, height, &frame.pixels, frame.meta.format)
-        {
-            let meta = encoded_meta(&frame.meta, width, height, data.len());
-            write_frame(writer, &meta, &data).await.map_err(io_err)?;
-            return Ok(true);
+            {
+                let meta = encoded_meta(&frame.meta, width, height, data.len());
+                write_frame(writer, &meta, &data).await.map_err(io_err)?;
+                return Ok(true);
+            }
+            // 编码器这帧没有输出（码率控制跳帧或输入无效），直接丢弃。
+            // 绝不能回退到 raw：raw 720p 一帧约 3.6 MiB，会占满链路，
+            // 把排在后面的音频包卡住，表现为音频每秒断续。
+            tracing::debug!(
+                window = frame.meta.window,
+                serial = frame.meta.serial,
+                "h264 frame produced no output; dropped"
+            );
+            return Ok(false);
         }
     }
     write_frame(writer, &frame.meta, &frame.pixels)
@@ -1419,4 +1436,91 @@ where
 
 fn io_err(error: CodecError) -> io::Error {
     io::Error::other(error)
+}
+
+#[cfg(all(test, not(target_env = "musl")))]
+mod tests {
+    use super::*;
+    use litway_protocol::{FrameMeta, PixelFormat};
+
+    /// H.264 编码器无法输出时，必须丢弃这帧；不能回退到 raw 全帧。
+    ///
+    /// raw 720p 一帧约 3.6 MiB，会把 TCP 链路占满，导致排在后面的音频包
+    /// 被阻塞、客户端每秒断续。
+    #[tokio::test]
+    async fn h264_without_output_does_not_fall_back_to_raw() {
+        let registry = AppRegistry::new();
+        registry.set_video_codec(FrameCodec::H264);
+        let (width, height) = (1280u32, 720u32);
+        let meta = FrameMeta {
+            app: 1,
+            window: 1,
+            serial: 1,
+            width,
+            height,
+            format: PixelFormat::Argb8888,
+            transform: 0,
+            scale: 1,
+            pixel_len: width * height * 4,
+            codec: FrameCodec::Raw,
+        };
+        // 像素长度与 meta 不符，编码器只能返回 None。
+        let frame = Frame {
+            meta,
+            pixels: Arc::from(vec![0u8; 16]),
+        };
+        let Some(encoder) = H264Encoder::new(bitrate_for(width, height)) else {
+            return;
+        };
+        let mut encoders: EncoderMap = Default::default();
+        encoders.insert(1, Some(encoder));
+
+        let mut wire = Vec::new();
+        let sent = send_video_frame(&mut wire, &registry, &mut encoders, &frame)
+            .await
+            .expect("send");
+        assert!(!sent, "encoder produced nothing; frame must not be sent");
+        assert!(wire.is_empty(), "must not fall back to a raw pixel frame");
+    }
+
+    /// 正常帧必须走 H.264，线上字节数远小于 raw 像素。
+    #[tokio::test]
+    async fn h264_with_output_sends_encoded_frame() {
+        let registry = AppRegistry::new();
+        registry.set_video_codec(FrameCodec::H264);
+        let (width, height) = (64u32, 64u32);
+        let meta = FrameMeta {
+            app: 1,
+            window: 1,
+            serial: 1,
+            width,
+            height,
+            format: PixelFormat::Argb8888,
+            transform: 0,
+            scale: 1,
+            pixel_len: width * height * 4,
+            codec: FrameCodec::Raw,
+        };
+        let frame = Frame {
+            meta,
+            pixels: Arc::from(vec![0u8; (width * height * 4) as usize]),
+        };
+        let Some(encoder) = H264Encoder::new(bitrate_for(width, height)) else {
+            return;
+        };
+        let mut encoders: EncoderMap = Default::default();
+        encoders.insert(1, Some(encoder));
+
+        let mut wire = Vec::new();
+        let sent = send_video_frame(&mut wire, &registry, &mut encoders, &frame)
+            .await
+            .expect("send");
+        assert!(sent, "encoded frame should be sent");
+        assert!(!wire.is_empty());
+        assert!(
+            wire.len() < (width * height * 4) as usize,
+            "encoded frame ({} B) should be much smaller than raw",
+            wire.len()
+        );
+    }
 }

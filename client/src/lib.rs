@@ -3,6 +3,9 @@
 //! 本模块按 SF 逐步补齐；当前只包含连接握手。
 
 pub mod audio;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod audio_buffer;
 #[cfg(windows)]
 mod audio_windows;
 pub mod control;

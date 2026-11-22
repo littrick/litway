@@ -74,7 +74,18 @@ fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<
             return;
         };
         while let Some((meta, data)) = rx.recv().await {
-            if let Some(frame) = decoder.decode(&meta, &data) {
+            let started = std::time::Instant::now();
+            let decoded = decoder.decode(&meta, &data);
+            let elapsed = started.elapsed();
+            if elapsed > std::time::Duration::from_millis(30) {
+                tracing::debug!(
+                    window = meta.window,
+                    serial = meta.serial,
+                    ms = elapsed.as_millis(),
+                    "slow h264 decode"
+                );
+            }
+            if let Some(frame) = decoded {
                 store_frame(&state, Arc::new(frame));
             }
         }
@@ -111,6 +122,7 @@ where
         HashMap::new();
     let mut audio_decoder: Option<litway_protocol::opus::OpusDecoder> = None;
     let mut audio_chunks = 0u64;
+    let mut last_audio = std::time::Instant::now();
     loop {
         let framed = match read_framed(&mut stream, MAX_FRAME_BYTES).await {
             Ok(framed) => framed,
@@ -281,6 +293,11 @@ where
                 );
             }
             KIND_AUDIO => {
+                let gap = last_audio.elapsed();
+                last_audio = std::time::Instant::now();
+                if gap > Duration::from_millis(80) {
+                    tracing::debug!(gap_ms = gap.as_millis(), "audio arrival gap");
+                }
                 let (codec, data) = split_audio(&framed.body).context("bad audio")?;
                 audio_chunks += 1;
                 if audio_chunks == 1 || audio_chunks.is_multiple_of(500) {

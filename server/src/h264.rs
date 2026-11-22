@@ -46,7 +46,16 @@ impl H264Encoder {
         pixels: &[u8],
         format: PixelFormat,
     ) -> Option<(u32, u32, Vec<u8>, bool)> {
-        let rgba = frame_to_rgba(width, height, pixels, format)?;
+        let Some(rgba) = frame_to_rgba(width, height, pixels, format) else {
+            tracing::warn!(
+                width,
+                height,
+                ?format,
+                pixels = pixels.len(),
+                "invalid h264 input"
+            );
+            return None;
+        };
         let (width, height) = even_dimensions(width, height);
         if width == 0 || height == 0 {
             return None;
@@ -58,10 +67,18 @@ impl H264Encoder {
             self.encoder.force_intra_frame();
             self.force_keyframe = false;
         }
-        let stream = self.encoder.encode(&yuv).ok()?;
+        let stream = match self.encoder.encode(&yuv) {
+            Ok(stream) => stream,
+            Err(error) => {
+                tracing::warn!(?error, "openh264 encode failed; requesting keyframe");
+                self.force_keyframe = true;
+                return None;
+            }
+        };
         let keyframe = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
         let data = stream.to_vec();
         if data.is_empty() {
+            // 码率控制跳过了这一帧；调用方应丢弃，而不是发 raw 全帧。
             return None;
         }
         Some((width, height, data, keyframe))

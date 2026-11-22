@@ -8,6 +8,7 @@
 //! 协议不传输 Wayland 字节，client 也不依赖 Wayland 类型。
 
 pub mod codec;
+pub mod opus;
 
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -392,6 +393,16 @@ pub enum ErrorCode {
     BadMessage = 3,
     AppNotFound = 4,
     Internal = 5,
+}
+
+/// 音频负载格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioCodec {
+    /// 交错 s16le PCM。
+    #[default]
+    Raw = 0,
+    /// Opus 包。
+    Opus = 1,
 }
 
 /// 帧负载格式。

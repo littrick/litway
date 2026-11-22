@@ -3181,6 +3181,7 @@ dependencies = [
 name = "litway-protocol"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "postcard",
  "serde",
  "thiserror 2.0.21",

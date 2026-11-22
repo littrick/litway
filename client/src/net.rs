@@ -18,10 +18,12 @@ use crate::h264::H264Decoder;
 use crate::store::{ClientState, WindowRequest};
 use litway_protocol::codec::{
     CodecError, KIND_AUDIO, KIND_CONTROL, KIND_FRAME, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR,
-    STDIO_STDIN, STDIO_STDOUT, decode_control, read_framed, split_frame, split_stdio,
+    STDIO_STDIN, STDIO_STDOUT, decode_control, read_framed, split_audio, split_frame, split_stdio,
     write_control, write_stdio,
 };
-use litway_protocol::{AppConfig, ClientMsg, Frame, FrameCodec, PROTOCOL_VERSION, ServerMsg};
+use litway_protocol::{
+    AppConfig, AudioCodec, ClientMsg, Frame, FrameCodec, PROTOCOL_VERSION, ServerMsg,
+};
 
 /// 连接 server 并完成 Hello/Welcome；返回已握手的 TCP 流。
 pub async fn connect(addr: &str, token: Option<String>) -> anyhow::Result<TcpStream> {
@@ -70,6 +72,7 @@ where
 {
     #[cfg(not(target_env = "musl"))]
     let mut decoders: HashMap<litway_protocol::WindowId, H264Decoder> = HashMap::new();
+    let mut audio_decoder: Option<litway_protocol::opus::OpusDecoder> = None;
     loop {
         let framed = match read_framed(&mut stream, MAX_FRAME_BYTES).await {
             Ok(framed) => framed,
@@ -255,7 +258,22 @@ where
                 }
             }
             KIND_AUDIO => {
-                state.send_audio(framed.body);
+                let (codec, data) = split_audio(&framed.body).context("bad audio")?;
+                match codec {
+                    AudioCodec::Raw => state.send_audio(data.to_vec()),
+                    AudioCodec::Opus => {
+                        if audio_decoder.is_none() {
+                            audio_decoder = litway_protocol::opus::OpusDecoder::new();
+                        }
+                        if let Some(decoder) = audio_decoder.as_mut()
+                            && let Some(pcm) = decoder.decode(data)
+                        {
+                            let bytes: Vec<u8> =
+                                pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+                            state.send_audio(bytes);
+                        }
+                    }
+                }
             }
             KIND_STDIO => {
                 let (stream, data) = split_stdio(&framed.body).context("bad stdio message")?;

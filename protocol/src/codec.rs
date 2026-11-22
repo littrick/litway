@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::FrameMeta;
+use super::{AudioCodec, FrameMeta};
 
 pub const KIND_CONTROL: u8 = 0;
 pub const KIND_FRAME: u8 = 1;
@@ -39,9 +39,9 @@ pub const MAX_AUDIO_CHUNK: usize = 64 * 1024;
 /// 音频格式：s16le、48kHz、双声道。
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u8 = 2;
-/// 20ms 一块，便于低延迟传输。
+/// 10ms 一块，便于低延迟传输。
 pub const AUDIO_CHUNK_BYTES: usize =
-    (AUDIO_SAMPLE_RATE as usize / 50) * AUDIO_CHANNELS as usize * 2;
+    (AUDIO_SAMPLE_RATE as usize / 100) * AUDIO_CHANNELS as usize * 2;
 
 /// Upper bound for a single framed message.
 ///
@@ -69,6 +69,8 @@ pub enum CodecError {
     BadDimensions { width: u32, height: u32 },
     #[error("invalid stdio stream: {0}")]
     BadStdioStream(u8),
+    #[error("invalid audio codec: {0}")]
+    BadAudioCodec(u8),
     #[error("pixel length mismatch: declared={declared}, expected={expected}, actual={actual}")]
     PixelLenMismatch {
         declared: u32,
@@ -179,7 +181,11 @@ where
 }
 
 /// 写一块 PCM 音频。
-pub async fn write_audio<W>(writer: &mut W, data: &[u8]) -> Result<(), CodecError>
+pub async fn write_audio<W>(
+    writer: &mut W,
+    codec: AudioCodec,
+    data: &[u8],
+) -> Result<(), CodecError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -192,7 +198,26 @@ where
             max: MAX_AUDIO_CHUNK,
         });
     }
-    write_framed(writer, KIND_AUDIO, data, &[]).await
+    write_framed(writer, KIND_AUDIO, &[codec as u8], data).await
+}
+
+/// 拆出 audio codec 与负载。
+pub fn split_audio(body: &[u8]) -> Result<(AudioCodec, &[u8]), CodecError> {
+    let Some((&codec, data)) = body.split_first() else {
+        return Err(CodecError::EmptyMessage);
+    };
+    let codec = match codec {
+        0 => AudioCodec::Raw,
+        1 => AudioCodec::Opus,
+        other => return Err(CodecError::BadAudioCodec(other)),
+    };
+    if data.len() > MAX_AUDIO_CHUNK {
+        return Err(CodecError::MessageTooLarge {
+            len: body.len(),
+            max: 1 + MAX_AUDIO_CHUNK,
+        });
+    }
+    Ok((codec, data))
 }
 
 /// 拆出 `kind=2` body 的 stream 与数据。

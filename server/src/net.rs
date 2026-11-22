@@ -46,7 +46,7 @@ use litway_protocol::codec::{
     write_control, write_frame, write_stdio,
 };
 use litway_protocol::{
-    AppId, AppSummary, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg, WindowId,
+    AppId, AppSummary, AudioCodec, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg, WindowId,
 };
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -55,7 +55,7 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 enum WriterEvent {
     Stdio { stream: u8, data: Vec<u8> },
     Control(ServerMsg),
-    Audio(Vec<u8>),
+    Audio { codec: AudioCodec, data: Vec<u8> },
 }
 
 /// APP 的输入端：普通管道或 PTY master。
@@ -788,7 +788,7 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
                 "--format=s16",
                 "--rate=48000",
                 "--channels=2",
-                "--latency=20ms",
+                "--latency=10ms",
                 "-",
             ],
         ),
@@ -800,7 +800,7 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
                 "--rate=48000",
                 "--channels=2",
                 "--raw",
-                "--latency-msec=20",
+                "--latency-msec=10",
             ],
         ),
         (
@@ -811,7 +811,7 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
                 "--rate=48000",
                 "--channels=2",
                 "--raw",
-                "--latency-msec=20",
+                "--latency-msec=10",
             ],
         ),
     ];
@@ -854,6 +854,7 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
         return;
     };
 
+    let mut encoder = litway_protocol::opus::OpusEncoder::new(96_000);
     let mut buffer = vec![0u8; AUDIO_CHUNK_BYTES];
     loop {
         tokio::select! {
@@ -862,8 +863,31 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
                 if result.is_err() {
                     break;
                 }
+                let event = if let Some(encoder) = encoder.as_mut() {
+                    let pcm: Vec<i16> = buffer
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| i16::from_le_bytes(*bytes))
+                        .collect();
+                    match encoder.encode(&pcm) {
+                        Some(packet) => WriterEvent::Audio {
+                            codec: AudioCodec::Opus,
+                            data: packet,
+                        },
+                        None => WriterEvent::Audio {
+                            codec: AudioCodec::Raw,
+                            data: buffer.clone(),
+                        },
+                    }
+                } else {
+                    WriterEvent::Audio {
+                        codec: AudioCodec::Raw,
+                        data: buffer.clone(),
+                    }
+                };
                 // 队列满时丢弃这一块，避免音频拖慢画面。
-                let _ = tx.try_send(WriterEvent::Audio(buffer.clone()));
+                let _ = tx.try_send(event);
             }
         }
     }
@@ -1044,8 +1068,8 @@ where
                     Some(WriterEvent::Control(msg)) => {
                         write_control(&mut writer, &msg).await.map_err(io_err)?;
                     }
-                    Some(WriterEvent::Audio(data)) => {
-                        write_audio(&mut writer, &data).await.map_err(io_err)?;
+                    Some(WriterEvent::Audio { codec, data }) => {
+                        write_audio(&mut writer, codec, &data).await.map_err(io_err)?;
                     }
                     None => stdio_closed = true,
                 }

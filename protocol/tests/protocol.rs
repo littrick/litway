@@ -1,6 +1,6 @@
 use litway_protocol::codec::{
     self, CodecError, KIND_AUDIO, KIND_FRAME, KIND_STDIO, MAX_FRAME_BYTES, MAX_STDIO_CHUNK,
-    STDIO_STDERR, STDIO_STDIN, decode_control, read_framed, split_frame, split_stdio,
+    STDIO_STDERR, STDIO_STDIN, decode_control, read_framed, split_audio, split_frame, split_stdio,
     validate_frame_meta, write_audio, write_control, write_frame, write_framed, write_stdio,
 };
 use litway_protocol::*;
@@ -249,11 +249,13 @@ async fn audio_roundtrip_over_framing() {
     let (mut tx, mut rx) = duplex(4096);
     let data = vec![1u8, 2, 3, 4, 5, 6];
 
-    write_audio(&mut tx, &data).await.unwrap();
+    write_audio(&mut tx, AudioCodec::Raw, &data).await.unwrap();
 
     let framed = read_framed(&mut rx, MAX_FRAME_BYTES).await.unwrap();
     assert_eq!(framed.kind, KIND_AUDIO);
-    assert_eq!(framed.body, data);
+    let (codec, got) = split_audio(&framed.body).unwrap();
+    assert_eq!(codec, AudioCodec::Raw);
+    assert_eq!(got, data);
 }
 
 #[tokio::test]

@@ -1038,12 +1038,23 @@ where
             }
             encoder
         });
-        if let Some(encoder) = encoder.as_mut() {
-            if let Some((width, height, data, _keyframe)) =
-                encoder.encode(width, height, &frame.pixels, frame.meta.format)
-            {
+        if let Some(taken) = encoder.take() {
+            // 编码是同步 CPU 工作，放到 blocking 池里做，避免长期占用
+            // tokio worker；否则多窗口时独立 audio writer 任务会被饿死，
+            // client 收到的音频速率下降并持续 underrun。
+            let pixels = frame.pixels.clone();
+            let meta = frame.meta.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let mut encoder = taken;
+                let encoded = encoder.encode(meta.width, meta.height, &pixels, meta.format);
+                (encoder, encoded)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            let (taken, encoded) = result;
+            *encoder = Some(taken);
+            if let Some((width, height, data, _keyframe)) = encoded {
                 let meta = encoded_meta(&frame.meta, width, height, data.len());
-                // 编码不持锁，音频 writer 可以在这期间照常发送。
                 let mut writer = writer.lock().await;
                 write_frame(&mut *writer, &meta, &data)
                     .await

@@ -40,11 +40,12 @@ const TITLE_ICON_SIZE: f32 = 16.0;
 /// 单个窗口两次上传图像的最小间隔；单窗口最高 60fps，降低显示延迟。
 const MIN_UPLOAD_INTERVAL: Duration = Duration::from_micros(16_667);
 
-/// 所有窗口共享的 GPU 上传预算：约 60 次/秒。
+/// 所有窗口共享的 GPU 上传预算：约 240 帧/秒。
 ///
-/// 每个 RenderImage 都会在 GPUI atlas 里分配纹理；窗口多时用
-/// `窗口数 × 16.7ms` 作为单窗口间隔，使总上传速率保持在 60/s 左右。
-const UPLOAD_BUDGET_INTERVAL: Duration = Duration::from_micros(16_667);
+/// 每个 RenderImage 都会在 GPUI atlas 里分配纹理；窗口多时按
+/// `1s × 窗口数 / 240` 作为单窗口间隔，8 窗口时每窗口仍有约 30fps
+/// 的显示上限（原先 60/s 总预算会让 8 窗口只剩 ~7.5fps）。
+const MAX_UPLOADS_PER_SECOND: u32 = 240;
 
 /// 远端画面最小尺寸。
 ///
@@ -55,7 +56,10 @@ const MIN_CONTENT_WIDTH: u32 = 160;
 const MIN_CONTENT_HEIGHT: u32 = 120;
 
 fn upload_interval(window_count: usize) -> Duration {
-    MIN_UPLOAD_INTERVAL.max(UPLOAD_BUDGET_INTERVAL * window_count.max(1) as u32)
+    let windows = window_count.max(1) as u64;
+    MIN_UPLOAD_INTERVAL.max(Duration::from_micros(
+        1_000_000 * windows / MAX_UPLOADS_PER_SECOND as u64,
+    ))
 }
 
 /// 启动 GPUI 主循环。调用方应在主线程调用，tokio 网络任务在后台运行。
@@ -1272,10 +1276,13 @@ mod tests {
 
     #[test]
     fn upload_budget_scales_with_window_count() {
-        // 单窗口最高 60fps；窗口变多后总上传速率封顶在约 60/s。
+        // 单窗口最高 60fps；窗口变多后总上传速率封顶在约 240/s。
         assert_eq!(upload_interval(0), MIN_UPLOAD_INTERVAL);
         assert_eq!(upload_interval(1), MIN_UPLOAD_INTERVAL);
-        assert_eq!(upload_interval(10), UPLOAD_BUDGET_INTERVAL * 10);
+        assert_eq!(
+            upload_interval(10),
+            Duration::from_micros(1_000_000 * 10 / MAX_UPLOADS_PER_SECOND as u64)
+        );
     }
 
     #[test]

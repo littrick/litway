@@ -11,9 +11,9 @@ use tokio::time::timeout;
 
 use crate::store::{ClientState, WindowRequest};
 use litway_protocol::codec::{
-    CodecError, KIND_CONTROL, KIND_FRAME, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR, STDIO_STDIN,
-    STDIO_STDOUT, decode_control, read_framed, split_frame, split_stdio, write_control,
-    write_stdio,
+    CodecError, KIND_AUDIO, KIND_CONTROL, KIND_FRAME, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR,
+    STDIO_STDIN, STDIO_STDOUT, decode_control, read_framed, split_frame, split_stdio,
+    write_control, write_stdio,
 };
 use litway_protocol::{AppConfig, ClientMsg, Frame, PROTOCOL_VERSION, ServerMsg};
 
@@ -219,6 +219,9 @@ where
                     window.record_received(frame.meta.serial);
                     window.latest.store(Some(frame));
                 }
+            }
+            KIND_AUDIO => {
+                state.send_audio(framed.body);
             }
             KIND_STDIO => {
                 let (stream, data) = split_stdio(&framed.body).context("bad stdio message")?;

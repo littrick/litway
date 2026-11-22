@@ -29,6 +29,16 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum AudioMode {
+    /// 连接本机 server 时关闭（声音已在同一台机器），远端时开启。
+    Auto,
+    /// 总是推流并在 client 本地播放。
+    On,
+    /// 从不推流。
+    Off,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Connect to a litway-server and keep the latest frame per app.
@@ -50,6 +60,10 @@ enum Command {
         /// 显示 client 自绘标题栏/菜单栏。默认不显示；APP 没有自带菜单时加上。
         #[arg(long)]
         titlebar: bool,
+
+        /// 音频推流：auto 在连接远端 server 时开启，本机连接关闭。
+        #[arg(long, value_enum, default_value = "auto")]
+        audio: AudioMode,
 
         /// 在 server 沙盒内启动的命令；放在 `--` 之后。
         #[arg(last = true, num_args = 0..)]
@@ -388,9 +402,18 @@ async fn run_network(
     state: Arc<litway_client::store::ClientState>,
     command: Vec<String>,
     launch: bool,
+    audio: AudioMode,
 ) -> anyhow::Result<()> {
-    let result =
-        run_network_loop(connect, token, control_path, state.clone(), command, launch).await;
+    let result = run_network_loop(
+        connect,
+        token,
+        control_path,
+        state.clone(),
+        command,
+        launch,
+        audio,
+    )
+    .await;
     if !state.launch_exited() {
         let reason = match &result {
             Ok(()) => "server connection closed".to_string(),
@@ -410,6 +433,7 @@ async fn run_network_loop(
     state: Arc<litway_client::store::ClientState>,
     command: Vec<String>,
     launch: bool,
+    audio: AudioMode,
 ) -> anyhow::Result<()> {
     let stream = litway_client::net::connect(connect, token).await?;
 
@@ -426,6 +450,19 @@ async fn run_network_loop(
     let launch_tx = server_tx.clone();
     let resize_tx = server_tx.clone();
     state.set_input_sender(server_tx.clone());
+    let audio_enabled = match audio {
+        AudioMode::On => true,
+        AudioMode::Off => false,
+        AudioMode::Auto => !is_loopback_connect(connect),
+    };
+    if audio_enabled {
+        if let Some(audio_tx) = litway_client::audio::spawn_player().await {
+            state.set_audio_sender(audio_tx);
+            let _ = server_tx.send(ClientMsg::SetAudio { enabled: true }).await;
+        }
+    } else {
+        tracing::info!(?audio, "audio streaming disabled");
+    }
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let control_task = match control_path.clone() {
         Some(path) => tokio::spawn(control::serve(
@@ -632,6 +669,7 @@ fn spawn_network_thread(
     state: Arc<litway_client::store::ClientState>,
     command: Vec<String>,
     launch: bool,
+    audio: AudioMode,
 ) -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("litway-client-net".into())
@@ -653,11 +691,22 @@ fn spawn_network_thread(
                 state,
                 command,
                 launch,
+                audio,
             )) {
                 tracing::error!(%error, "client 网络循环退出");
             }
         })?;
     Ok(())
+}
+
+/// server 在 localhost 时声音本来就在同一台机器，不需要推流。
+fn is_loopback_connect(addr: &str) -> bool {
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        addr.rsplit_once(':').map(|(host, _)| host).unwrap_or(addr)
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 fn main() -> anyhow::Result<()> {
@@ -704,6 +753,7 @@ async fn async_main() -> anyhow::Result<()> {
             headless,
             no_launch,
             titlebar,
+            audio,
             command,
         } => {
             let gui = !*headless;
@@ -712,6 +762,7 @@ async fn async_main() -> anyhow::Result<()> {
                 token = token.is_some(),
                 gui,
                 titlebar = *titlebar,
+                audio = ?audio,
                 command = ?command,
                 control = ?run_control,
                 "litway-client run"
@@ -726,6 +777,7 @@ async fn async_main() -> anyhow::Result<()> {
                     state.clone(),
                     command.clone(),
                     !*no_launch,
+                    *audio,
                 )?;
                 return litway_client::ui::run(state, !*no_launch, *titlebar);
             }
@@ -738,6 +790,7 @@ async fn async_main() -> anyhow::Result<()> {
                 state,
                 command.clone(),
                 !*no_launch,
+                *audio,
             )
             .await?;
         }
@@ -849,9 +902,19 @@ async fn async_main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::is_loopback_connect;
     use super::log_filter_spec;
     #[cfg(target_os = "linux")]
     use super::should_use_software_vulkan;
+
+    #[test]
+    fn detects_loopback_connect_addresses() {
+        assert!(is_loopback_connect("127.0.0.1:7878"));
+        assert!(is_loopback_connect("localhost:7878"));
+        assert!(is_loopback_connect("[::1]:7878"));
+        assert!(!is_loopback_connect("192.168.1.10:7878"));
+        assert!(!is_loopback_connect("example.com:7878"));
+    }
 
     #[test]
     fn software_vulkan_only_when_needed() {

@@ -89,7 +89,7 @@ fn is_executable(path: &Path) -> bool {
 /// server 可能使用自定义 XDG_RUNTIME_DIR（例如测试脚本），此时
 /// `$XDG_RUNTIME_DIR/pulse/native` 不存在；再回退到标准的
 /// `/run/user/<uid>`，那里通常有桌面会话的 PulseAudio/PipeWire socket。
-fn audio_runtime_dir() -> Option<PathBuf> {
+pub(crate) fn audio_runtime_dir() -> Option<PathBuf> {
     let has_pulse = |dir: &Path| dir.join("pulse/native").exists();
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
         let runtime = PathBuf::from(runtime);

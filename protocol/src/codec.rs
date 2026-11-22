@@ -20,6 +20,8 @@ pub const KIND_CONTROL: u8 = 0;
 pub const KIND_FRAME: u8 = 1;
 /// stdio 字节流：body = `[stream: u8][data...]`。
 pub const KIND_STDIO: u8 = 2;
+/// 音频 PCM：body = raw s16le 48kHz stereo。
+pub const KIND_AUDIO: u8 = 3;
 
 /// client → server：APP 的 stdin。
 pub const STDIO_STDIN: u8 = 0;
@@ -30,6 +32,16 @@ pub const STDIO_STDERR: u8 = 2;
 
 /// 单条 stdio 消息的最大数据量，避免一次分配过大。
 pub const MAX_STDIO_CHUNK: usize = 64 * 1024;
+
+/// 单条音频消息上限（约 0.3 秒 s16le 立体声 48kHz）。
+pub const MAX_AUDIO_CHUNK: usize = 64 * 1024;
+
+/// 音频格式：s16le、48kHz、双声道。
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: u8 = 2;
+/// 20ms 一块，便于低延迟传输。
+pub const AUDIO_CHUNK_BYTES: usize =
+    (AUDIO_SAMPLE_RATE as usize / 50) * AUDIO_CHANNELS as usize * 2;
 
 /// Upper bound for a single framed message.
 ///
@@ -164,6 +176,23 @@ where
         });
     }
     write_framed(writer, KIND_STDIO, &[stream], data).await
+}
+
+/// 写一块 PCM 音频。
+pub async fn write_audio<W>(writer: &mut W, data: &[u8]) -> Result<(), CodecError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if data.is_empty() {
+        return Ok(());
+    }
+    if data.len() > MAX_AUDIO_CHUNK {
+        return Err(CodecError::MessageTooLarge {
+            len: data.len(),
+            max: MAX_AUDIO_CHUNK,
+        });
+    }
+    write_framed(writer, KIND_AUDIO, data, &[]).await
 }
 
 /// 拆出 `kind=2` body 的 stream 与数据。

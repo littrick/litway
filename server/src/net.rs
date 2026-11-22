@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
@@ -31,8 +32,9 @@ use crate::registry::{
 use crate::session::SessionManager;
 use crate::traffic::TrafficCounters;
 use litway_protocol::codec::{
-    CodecError, KIND_CONTROL, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR, STDIO_STDIN, STDIO_STDOUT,
-    decode_control, read_framed, split_stdio, write_control, write_frame, write_stdio,
+    AUDIO_CHUNK_BYTES, CodecError, KIND_CONTROL, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR,
+    STDIO_STDIN, STDIO_STDOUT, decode_control, read_framed, split_stdio, write_audio,
+    write_control, write_frame, write_stdio,
 };
 use litway_protocol::{
     AppId, AppSummary, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg, WindowId,
@@ -44,6 +46,7 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 enum WriterEvent {
     Stdio { stream: u8, data: Vec<u8> },
     Control(ServerMsg),
+    Audio(Vec<u8>),
 }
 
 /// APP 的输入端：普通管道或 PTY master。
@@ -224,6 +227,12 @@ async fn handle_connection(
         stdio_rx,
     ));
 
+    // APP 音频从 server 的默认 sink monitor 采集，经 writer 推给 client。
+    // client 发送 SetAudio 后才真正启动采集，避免无音频客户端白跑。
+    let (audio_start_tx, audio_start_rx) = mpsc::channel(1);
+    let audio_tx = stdio_tx.clone();
+    let audio_task = tokio::spawn(capture_audio(audio_tx, audio_start_rx));
+
     let result = reader_loop(
         CountingReader {
             inner: read_half,
@@ -234,11 +243,13 @@ async fn handle_connection(
         client_id,
         control_tx,
         stdio_tx,
+        audio_start_tx,
         cmd_tx,
         sessions.clone(),
     )
     .await;
     writer.abort();
+    audio_task.abort();
     if let Some(sessions) = &sessions {
         sessions.remove(client_id);
     }
@@ -253,12 +264,14 @@ where
     let _ = write_control(writer, msg).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reader_loop<R>(
     mut reader: R,
     registry: Arc<AppRegistry>,
     client_id: SessionId,
     control_tx: mpsc::Sender<ServerMsg>,
     stdio_tx: mpsc::Sender<WriterEvent>,
+    audio_start_tx: mpsc::Sender<()>,
     cmd_tx: Sender<CompositorCmd>,
     sessions: Option<Arc<SessionManager>>,
 ) -> io::Result<()>
@@ -681,6 +694,11 @@ where
                 let apps = registry.list().into_iter().map(summary).collect();
                 let _ = control_tx.send(ServerMsg::Apps { apps }).await;
             }
+            ClientMsg::SetAudio { enabled } => {
+                if enabled {
+                    let _ = audio_start_tx.try_send(());
+                }
+            }
             ClientMsg::GetTraffic => {
                 let mut traffic = registry.traffic_snapshot();
                 // 字节数返回实时值；速度沿用最近一次 2s 采样。
@@ -726,6 +744,107 @@ fn split_pty(master: OwnedFd) -> io::Result<(AsyncFd<OwnedFd>, AsyncFd<OwnedFd>)
 }
 
 /// 读 PTY master；slave 全部关闭时 Linux 返回 EIO。
+/// 从 server 的默认音频 sink monitor 采集 PCM，推给当前 client。
+async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiver<()>) {
+    tokio::select! {
+        _ = tx.closed() => return,
+        started = start_rx.recv() => {
+            if started.is_none() {
+                return;
+            }
+        }
+    }
+
+    const CAPTURE_COMMANDS: &[(&str, &[&str])] = &[
+        (
+            "pw-record",
+            &[
+                "--target=@DEFAULT_AUDIO_SINK@",
+                "--format=s16",
+                "--rate=48000",
+                "--channels=2",
+                "--latency=20ms",
+                "-",
+            ],
+        ),
+        (
+            "parec",
+            &[
+                "--device=@DEFAULT_MONITOR@",
+                "--format=s16le",
+                "--rate=48000",
+                "--channels=2",
+                "--raw",
+                "--latency-msec=20",
+            ],
+        ),
+        (
+            "pacat",
+            &[
+                "--device=@DEFAULT_MONITOR@",
+                "--format=s16le",
+                "--rate=48000",
+                "--channels=2",
+                "--raw",
+                "--latency-msec=20",
+            ],
+        ),
+    ];
+
+    let audio_runtime = crate::sandbox::audio_runtime_dir();
+    let mut child = None;
+    for (program, args) in CAPTURE_COMMANDS {
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(*args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(runtime) = &audio_runtime {
+            command.env("PIPEWIRE_RUNTIME_DIR", runtime);
+            command.env("XDG_RUNTIME_DIR", runtime);
+            let pulse = runtime.join("pulse/native");
+            if pulse.exists() {
+                command.env("PULSE_SERVER", format!("unix:{}", pulse.display()));
+            }
+        }
+        match command.spawn() {
+            Ok(spawned) => {
+                tracing::info!(program, "audio capture started");
+                child = Some(spawned);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(program, %error, "failed to start audio capture");
+            }
+        }
+    }
+    let Some(mut child) = child else {
+        tracing::info!("audio capture unavailable; continuing without audio");
+        return;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        return;
+    };
+
+    let mut buffer = vec![0u8; AUDIO_CHUNK_BYTES];
+    loop {
+        tokio::select! {
+            _ = tx.closed() => break,
+            result = stdout.read_exact(&mut buffer) => {
+                if result.is_err() {
+                    break;
+                }
+                // 队列满时丢弃这一块，避免音频拖慢画面。
+                let _ = tx.try_send(WriterEvent::Audio(buffer.clone()));
+            }
+        }
+    }
+    let _ = child.kill().await;
+}
+
 async fn relay_pty(read: AsyncFd<OwnedFd>, stream: u8, tx: mpsc::Sender<WriterEvent>) {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
@@ -846,6 +965,9 @@ where
                     }
                     Some(WriterEvent::Control(msg)) => {
                         write_control(&mut writer, &msg).await.map_err(io_err)?;
+                    }
+                    Some(WriterEvent::Audio(data)) => {
+                        write_audio(&mut writer, &data).await.map_err(io_err)?;
                     }
                     None => stdio_closed = true,
                 }

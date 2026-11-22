@@ -1,7 +1,7 @@
 use litway_protocol::codec::{
-    self, CodecError, KIND_FRAME, KIND_STDIO, MAX_FRAME_BYTES, MAX_STDIO_CHUNK, STDIO_STDERR,
-    STDIO_STDIN, decode_control, read_framed, split_frame, split_stdio, validate_frame_meta,
-    write_control, write_frame, write_framed, write_stdio,
+    self, CodecError, KIND_AUDIO, KIND_FRAME, KIND_STDIO, MAX_FRAME_BYTES, MAX_STDIO_CHUNK,
+    STDIO_STDERR, STDIO_STDIN, decode_control, read_framed, split_frame, split_stdio,
+    validate_frame_meta, write_audio, write_control, write_frame, write_framed, write_stdio,
 };
 use litway_protocol::*;
 use tokio::io::{AsyncWriteExt, duplex};
@@ -56,6 +56,7 @@ fn client_msgs() -> Vec<ClientMsg> {
         ClientMsg::CloseWindow { window: 1 },
         ClientMsg::ListApps,
         ClientMsg::GetTraffic,
+        ClientMsg::SetAudio { enabled: true },
         ClientMsg::Ping { nonce: 42 },
     ]
 }
@@ -235,6 +236,18 @@ async fn stdio_roundtrip_over_framing() {
     let (stream, got) = split_stdio(&framed.body).unwrap();
     assert_eq!(stream, STDIO_STDERR);
     assert_eq!(got, data);
+}
+
+#[tokio::test]
+async fn audio_roundtrip_over_framing() {
+    let (mut tx, mut rx) = duplex(4096);
+    let data = vec![1u8, 2, 3, 4, 5, 6];
+
+    write_audio(&mut tx, &data).await.unwrap();
+
+    let framed = read_framed(&mut rx, MAX_FRAME_BYTES).await.unwrap();
+    assert_eq!(framed.kind, KIND_AUDIO);
+    assert_eq!(framed.body, data);
 }
 
 #[tokio::test]

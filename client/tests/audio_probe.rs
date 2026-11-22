@@ -123,9 +123,17 @@ async fn audio_stream_is_continuous() {
     }
 
     let elapsed = started.elapsed();
-    // 前 10 块属于连接/采集启动阶段，不参与到达间隔统计。
+    // 前 10 块属于连接/采集启动阶段，不参与稳态统计（否则短测的
+    // 解码采样数会平白少几个百分点）。
     let warmup = 10.min(chunks.len());
-    let mut gaps: Vec<Duration> = chunks[warmup..]
+    let steady = &chunks[warmup..];
+    assert!(!steady.is_empty(), "没有收到音频块");
+    let steady_elapsed = {
+        let first = steady.first().expect("steady first");
+        let last = steady.last().expect("steady last");
+        last.at.duration_since(first.at) + Duration::from_millis(10)
+    };
+    let mut gaps: Vec<Duration> = steady
         .windows(2)
         .map(|pair| pair[1].at.duration_since(pair[0].at))
         .collect();
@@ -133,20 +141,20 @@ async fn audio_stream_is_continuous() {
     let max_gap = gaps.last().copied().unwrap_or_default();
     let p95_gap = gaps.get(gaps.len() * 95 / 100).copied().unwrap_or_default();
 
-    let total_frames: usize = chunks.iter().map(|chunk| chunk.frames).sum();
-    let expected_frames = (48_000.0 * elapsed.as_secs_f64()) as usize;
+    let total_frames: usize = steady.iter().map(|chunk| chunk.frames).sum();
+    let expected_frames = (48_000.0 * steady_elapsed.as_secs_f64()) as usize;
     let decoded_ratio = total_frames as f64 / expected_frames as f64;
-    let rate = chunks.len() as f64 / elapsed.as_secs_f64();
-    let silent = chunks
+    let rate = steady.len() as f64 / steady_elapsed.as_secs_f64();
+    let silent = steady
         .iter()
         .filter(|chunk| chunk.rms < SILENCE_RMS)
         .count();
-    let silent_ratio = silent as f64 / chunks.len().max(1) as f64;
-    let overall_rms = (chunks
+    let silent_ratio = silent as f64 / steady.len().max(1) as f64;
+    let overall_rms = (steady
         .iter()
         .map(|chunk| chunk.rms * chunk.rms)
         .sum::<f64>()
-        / chunks.len().max(1) as f64)
+        / steady.len().max(1) as f64)
         .sqrt();
 
     println!("== audio probe ==");
@@ -162,7 +170,7 @@ async fn audio_stream_is_continuous() {
         "frames/chunk   : {:?} (expect {} mostly)",
         frame_histogram, AUDIO_FRAMES_PER_CHUNK
     );
-    println!("decoded frames : {total_frames} ({decoded_ratio:.3} of wall clock)");
+    println!("decoded frames : {total_frames} ({decoded_ratio:.3} of steady window)");
     println!(
         "gaps           : p95={:.1}ms max={:.1}ms (limit {}ms)",
         p95_gap.as_secs_f64() * 1000.0,
@@ -172,7 +180,7 @@ async fn audio_stream_is_continuous() {
     println!("overall rms    : {overall_rms:.1} (silence < {SILENCE_RMS})");
     println!(
         "silent chunks  : {silent}/{} ({:.1}%)",
-        chunks.len(),
+        steady.len(),
         silent_ratio * 100.0
     );
 

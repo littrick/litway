@@ -243,9 +243,11 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                                 }
                             }
                             let mut changed = view.refresh(Some(window), upload_interval);
+                            // 先检测用户/合成器改尺寸，再应用 server 尺寸；
+                            // 最大化/还原的第一帧不会被滞后配置回写。
+                            view.detect_user_resize(window);
                             changed |= view.apply_size(window);
                             changed |= view.refresh_meta();
-                            view.detect_user_resize(window);
                             if changed {
                                 cx.notify();
                             }
@@ -315,6 +317,8 @@ struct WindowView {
     title: SharedString,
     size: (u32, u32),
     applied_size: (u32, u32),
+    /// server 主动下发了新的窗口尺寸，等待 apply_size 应用。
+    server_size_pending: bool,
     resize_grace: Instant,
     last_requested: Option<(u32, u32)>,
     last_bounds: (u32, u32),
@@ -348,6 +352,7 @@ impl WindowView {
             title,
             size: slot.size(),
             applied_size: slot.size(),
+            server_size_pending: false,
             resize_grace: Instant::now() + Duration::from_millis(300),
             last_requested: None,
             last_bounds: slot.size(),
@@ -371,7 +376,11 @@ impl WindowView {
         let title = window_title(self.window, &slot);
         let title_changed = title != self.title;
         self.title = title;
-        self.size = slot.size();
+        let slot_size = slot.size();
+        if slot_size != self.size {
+            self.server_size_pending = true;
+        }
+        self.size = slot_size;
         let Some(frame) = slot.latest.load_full() else {
             return title_changed;
         };
@@ -441,12 +450,17 @@ impl WindowView {
         // 用户拖动期间不要用 server 回传的（可能滞后的）尺寸回写窗口，
         // 否则窗口会被拉回旧尺寸，表现为跳变/卡死。
         if self.user_resizing {
+            if self.applied_size == self.size {
+                self.server_size_pending = false;
+            }
             return false;
         }
         // 最大化/全屏时窗口尺寸由本地合成器控制；此时再调用
         // window.resize 会让 GPUI 把 set_window_geometry 设成旧尺寸，
         // Weston 等合成器会以 invalid_surface_state 断开连接。
         if window.is_maximized() || window.is_fullscreen() {
+            self.applied_size = self.size;
+            self.server_size_pending = false;
             return false;
         }
         let (width, height) = self.size;
@@ -458,9 +472,11 @@ impl WindowView {
                 px(height.max(MIN_CONTENT_HEIGHT) as f32 + self.header_height()),
             ));
             self.applied_size = self.size;
+            self.server_size_pending = false;
             self.resize_grace = Instant::now() + Duration::from_millis(300);
             return true;
         }
+        self.server_size_pending = false;
         false
     }
 
@@ -474,14 +490,17 @@ impl WindowView {
         if width == 0 || height == 0 {
             return;
         }
-        // 最大化/全屏造成的 bounds 变化由本地合成器处理，不当成用户拖动，
-        // 也不要向 server 回写尺寸。
-        if window.is_maximized() || window.is_fullscreen() {
-            self.last_bounds = (width, height);
-            self.last_user_activity = now;
-            self.user_resizing = false;
-            self.last_requested = None;
-            return;
+        // server 主动改尺寸时，不要把这帧的旧 bounds 当成用户拖动回写。
+        // 如果新尺寸已经应用（applied_size 或 bounds 与 server 一致），
+        // 就清掉 pending 并继续走正常流程，避免 pending/user_resizing 互锁。
+        if self.server_size_pending {
+            if self.applied_size == self.size || (width, height) == self.size {
+                self.server_size_pending = false;
+            } else {
+                self.last_bounds = (width, height);
+                self.last_user_activity = now;
+                return;
+            }
         }
         if (width, height) != self.last_bounds {
             self.last_bounds = (width, height);
@@ -802,7 +821,23 @@ impl Render for WindowView {
                                         (_, true, _) => Some(ResizeEdge::Right),
                                         _ => None,
                                     };
+                                    tracing::trace!(
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                        ?edge,
+                                        "content mouse down"
+                                    );
                                     if let Some(edge) = edge {
+                                        // 最大化/全屏时部分合成器不允许从边缘
+                                        // resize；先把窗口还原，再开始拖拽。
+                                        if window.is_fullscreen() {
+                                            window.toggle_fullscreen();
+                                        }
+                                        if window.is_maximized() {
+                                            restore_window(window);
+                                        }
                                         window.start_window_resize(edge);
                                     } else {
                                         this.pointer(event.position, Some(MouseButton::Left), true);

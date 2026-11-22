@@ -20,7 +20,7 @@ use nix::unistd::Pid;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::compositor::CompositorCmd;
@@ -55,7 +55,12 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 enum WriterEvent {
     Stdio { stream: u8, data: Vec<u8> },
     Control(ServerMsg),
-    Audio { codec: AudioCodec, data: Vec<u8> },
+}
+
+/// 采集到的一块音频；由独立的 audio writer 任务直接写 TCP。
+struct AudioChunk {
+    codec: AudioCodec,
+    data: Vec<u8>,
 }
 
 /// APP 的输入端：普通管道或 PTY master。
@@ -223,12 +228,15 @@ async fn handle_connection(
     let session_traffic = registry.session_traffic(client_id);
     let registry_cleanup = registry.clone();
 
+    // 音频用独立的 writer 任务，和视频/控制共享同一把写锁。视频编码在
+    // writer 里是同步的；多窗口时如果音频也排在同一条队列后面会被饿死。
+    let shared_writer = Arc::new(tokio::sync::Mutex::new(CountingWriter {
+        inner: write_half,
+        traffic: traffic.clone(),
+        session: session_traffic.clone(),
+    }));
     let writer = tokio::spawn(writer_loop(
-        CountingWriter {
-            inner: write_half,
-            traffic: traffic.clone(),
-            session: session_traffic.clone(),
-        },
+        shared_writer.clone(),
         registry.clone(),
         client_id,
         epoch_rx,
@@ -236,10 +244,13 @@ async fn handle_connection(
         stdio_rx,
     ));
 
-    // APP 音频从 server 的默认 sink monitor 采集，经 writer 推给 client。
-    // client 发送 SetAudio 后才真正启动采集，避免无音频客户端白跑。
+    // APP 音频从 server 的默认 sink monitor 采集，经独立 audio writer 推给
+    // client。client 发送 SetAudio 后才真正启动采集，避免无音频客户端白跑。
     let (audio_start_tx, audio_start_rx) = mpsc::channel::<bool>(1);
-    let audio_tx = stdio_tx.clone();
+    // 5 秒音频缓冲：多窗口时 writer 偶尔会被视频写阻塞，用队列吸收抖动；
+    // 音频由独立 writer 发送，不再排在 H.264 编码后面。
+    let (audio_tx, audio_rx) = mpsc::channel::<AudioChunk>(512);
+    let audio_writer = tokio::spawn(audio_writer(audio_rx, shared_writer));
     let audio_task = tokio::spawn(capture_audio(audio_tx, audio_start_rx));
 
     let result = reader_loop(
@@ -259,6 +270,7 @@ async fn handle_connection(
     .await;
     writer.abort();
     audio_task.abort();
+    audio_writer.abort();
     if let Some(sessions) = &sessions {
         sessions.remove(client_id);
     }
@@ -770,7 +782,7 @@ fn split_pty(master: OwnedFd) -> io::Result<(AsyncFd<OwnedFd>, AsyncFd<OwnedFd>)
 }
 
 /// 从 server 的默认音频 sink monitor 采集 PCM，推给当前 client。
-async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiver<bool>) {
+async fn capture_audio(tx: mpsc::Sender<AudioChunk>, mut start_rx: mpsc::Receiver<bool>) {
     let use_opus = tokio::select! {
         _ = tx.closed() => return,
         started = start_rx.recv() => match started {
@@ -876,17 +888,17 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
                         .map(|bytes| i16::from_le_bytes(*bytes))
                         .collect();
                     match encoder.encode(&pcm) {
-                        Some(packet) => WriterEvent::Audio {
+                        Some(packet) => AudioChunk {
                             codec: AudioCodec::Opus,
                             data: packet,
                         },
-                        None => WriterEvent::Audio {
+                        None => AudioChunk {
                             codec: AudioCodec::Raw,
                             data: buffer.clone(),
                         },
                     }
                 } else {
-                    WriterEvent::Audio {
+                    AudioChunk {
                         codec: AudioCodec::Raw,
                         data: buffer.clone(),
                     }
@@ -1005,7 +1017,7 @@ struct WindowSent {
 /// 返回 false 表示编码器跳过了这一帧（没有数据可发）。
 #[cfg(not(target_env = "musl"))]
 async fn send_video_frame<W>(
-    writer: &mut W,
+    writer: &Arc<Mutex<W>>,
     registry: &AppRegistry,
     encoders: &mut EncoderMap,
     frame: &Frame,
@@ -1031,7 +1043,11 @@ where
                 encoder.encode(width, height, &frame.pixels, frame.meta.format)
             {
                 let meta = encoded_meta(&frame.meta, width, height, data.len());
-                write_frame(writer, &meta, &data).await.map_err(io_err)?;
+                // 编码不持锁，音频 writer 可以在这期间照常发送。
+                let mut writer = writer.lock().await;
+                write_frame(&mut *writer, &meta, &data)
+                    .await
+                    .map_err(io_err)?;
                 return Ok(true);
             }
             // 编码器这帧没有输出（码率控制跳帧或输入无效），直接丢弃。
@@ -1045,7 +1061,8 @@ where
             return Ok(false);
         }
     }
-    write_frame(writer, &frame.meta, &frame.pixels)
+    let mut writer = writer.lock().await;
+    write_frame(&mut *writer, &frame.meta, &frame.pixels)
         .await
         .map_err(io_err)?;
     Ok(true)
@@ -1053,7 +1070,7 @@ where
 
 #[cfg(target_env = "musl")]
 async fn send_video_frame<W>(
-    writer: &mut W,
+    writer: &Arc<Mutex<W>>,
     _registry: &AppRegistry,
     _encoders: &mut EncoderMap,
     frame: &Frame,
@@ -1062,14 +1079,15 @@ where
     W: AsyncWrite + Unpin,
 {
     // 静态 musl server 不带 OpenH264，回退到 raw。
-    write_frame(writer, &frame.meta, &frame.pixels)
+    let mut writer = writer.lock().await;
+    write_frame(&mut *writer, &frame.meta, &frame.pixels)
         .await
         .map_err(io_err)?;
     Ok(true)
 }
 
 async fn writer_loop<W>(
-    mut writer: W,
+    writer: Arc<Mutex<W>>,
     registry: Arc<AppRegistry>,
     client_id: SessionId,
     mut epoch_rx: watch::Receiver<u64>,
@@ -1077,13 +1095,12 @@ async fn writer_loop<W>(
     mut stdio_rx: mpsc::Receiver<WriterEvent>,
 ) -> io::Result<()>
 where
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send,
 {
     tracing::info!("tcp writer started");
     let mut known: HashMap<AppId, SentState> = HashMap::new();
     // 每个窗口一个 H.264 编码器；按 client 连接独立保存。
     let mut encoders: EncoderMap = Default::default();
-    let mut written_audio = 0u64;
     let mut stdio_closed = false;
     let mut previous_traffic = registry.traffic_snapshot();
     let mut previous_at = Instant::now();
@@ -1091,31 +1108,25 @@ where
     let mut previous_metrics_at = Instant::now();
     let mut traffic_tick = interval(Duration::from_secs(2));
     traffic_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    scan_and_send(&mut writer, &registry, client_id, &mut known, &mut encoders).await?;
+    scan_and_send(&writer, &registry, client_id, &mut known, &mut encoders).await?;
 
     loop {
         tokio::select! {
             event = stdio_rx.recv(), if !stdio_closed => {
                 match event {
                     Some(WriterEvent::Stdio { stream, data }) => {
-                        write_stdio(&mut writer, stream, &data).await.map_err(io_err)?;
+                        let mut writer = writer.lock().await;
+                        write_stdio(&mut *writer, stream, &data).await.map_err(io_err)?;
                     }
                     Some(WriterEvent::Control(msg)) => {
-                        write_control(&mut writer, &msg).await.map_err(io_err)?;
-                    }
-                    Some(WriterEvent::Audio { codec, data }) => {
-                        write_audio(&mut writer, codec, &data).await.map_err(io_err)?;
-                        written_audio += 1;
-                        if written_audio.is_multiple_of(500) {
-                            tracing::info!(written_audio, "audio writer stats");
-                        }
+                        write_control_locked(&writer, &msg).await?;
                     }
                     None => stdio_closed = true,
                 }
             }
             msg = control_rx.recv() => {
                 match msg {
-                    Some(msg) => write_control(&mut writer, &msg).await.map_err(io_err)?,
+                    Some(msg) => write_control_locked(&writer, &msg).await?,
                     None => break,
                 }
             }
@@ -1130,9 +1141,7 @@ where
                 previous_traffic = current;
                 previous_at = now;
                 registry.traffic.store_latest(traffic);
-                write_control(&mut writer, &ServerMsg::Traffic { traffic })
-                    .await
-                    .map_err(io_err)?;
+                write_control_locked(&writer, &ServerMsg::Traffic { traffic }).await?;
 
                 let current_metrics = registry.metrics_snapshot();
                 let metrics_now = Instant::now();
@@ -1143,20 +1152,49 @@ where
                 );
                 previous_metrics = current_metrics;
                 previous_metrics_at = metrics_now;
-                write_control(&mut writer, &ServerMsg::Metrics { metrics })
-                    .await
-                    .map_err(io_err)?;
+                write_control_locked(&writer, &ServerMsg::Metrics { metrics }).await?;
             }
             changed = epoch_rx.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                scan_and_send(&mut writer, &registry, client_id, &mut known, &mut encoders).await?;
+                scan_and_send(&writer, &registry, client_id, &mut known, &mut encoders).await?;
             }
         }
     }
 
     Ok(())
+}
+
+/// 独立音频 writer：只做拆包写 TCP，不参与视频编码。
+async fn audio_writer<W>(
+    mut rx: mpsc::Receiver<AudioChunk>,
+    writer: Arc<Mutex<W>>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut written_audio = 0u64;
+    while let Some(chunk) = rx.recv().await {
+        let mut writer = writer.lock().await;
+        write_audio(&mut *writer, chunk.codec, &chunk.data)
+            .await
+            .map_err(io_err)?;
+        drop(writer);
+        written_audio += 1;
+        if written_audio.is_multiple_of(500) {
+            tracing::info!(written_audio, "audio writer stats");
+        }
+    }
+    Ok(())
+}
+
+async fn write_control_locked<W>(writer: &Arc<Mutex<W>>, msg: &ServerMsg) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut writer = writer.lock().await;
+    write_control(&mut *writer, msg).await.map_err(io_err)
 }
 
 /// 统计 TCP 实际读到的私有协议字节。
@@ -1214,7 +1252,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
 }
 
 async fn scan_and_send<W>(
-    writer: &mut W,
+    writer: &Arc<Mutex<W>>,
     registry: &AppRegistry,
     client_id: SessionId,
     known: &mut HashMap<AppId, SentState>,
@@ -1241,11 +1279,9 @@ where
 
         match known.get(&id) {
             None => {
-                write_control(writer, &ServerMsg::AppOpened { app: id })
-                    .await
-                    .map_err(io_err)?;
+                write_control_locked(writer, &ServerMsg::AppOpened { app: id }).await?;
                 if meta != AppMeta::default() {
-                    write_control(
+                    write_control_locked(
                         writer,
                         &ServerMsg::AppMeta {
                             app: id,
@@ -1253,10 +1289,9 @@ where
                             title: meta.title.clone(),
                         },
                     )
-                    .await
-                    .map_err(io_err)?;
+                    .await?;
                 }
-                write_control(
+                write_control_locked(
                     writer,
                     &ServerMsg::AppConfig {
                         app: id,
@@ -1265,8 +1300,7 @@ where
                         fps: config.fps,
                     },
                 )
-                .await
-                .map_err(io_err)?;
+                .await?;
                 if windows.is_empty()
                     && let Some(frame) = &latest
                 {
@@ -1275,7 +1309,7 @@ where
             }
             Some(sent) => {
                 if sent.meta != meta {
-                    write_control(
+                    write_control_locked(
                         writer,
                         &ServerMsg::AppMeta {
                             app: id,
@@ -1283,11 +1317,10 @@ where
                             title: meta.title.clone(),
                         },
                     )
-                    .await
-                    .map_err(io_err)?;
+                    .await?;
                 }
                 if sent.config != config {
-                    write_control(
+                    write_control_locked(
                         writer,
                         &ServerMsg::AppConfig {
                             app: id,
@@ -1296,8 +1329,7 @@ where
                             fps: config.fps,
                         },
                     )
-                    .await
-                    .map_err(io_err)?;
+                    .await?;
                 }
                 if windows.is_empty()
                     && let Some(frame) = latest.as_ref().filter(|_| serial > sent.serial)
@@ -1306,9 +1338,11 @@ where
                 }
                 for window_id in sent.windows.keys() {
                     if !windows.iter().any(|window| window.id == *window_id) {
-                        write_control(writer, &ServerMsg::WindowClosed { window: *window_id })
-                            .await
-                            .map_err(io_err)?;
+                        write_control_locked(
+                            writer,
+                            &ServerMsg::WindowClosed { window: *window_id },
+                        )
+                        .await?;
                     }
                 }
             }
@@ -1337,7 +1371,7 @@ where
             let previous = known.get(&id).and_then(|sent| sent.windows.get(&window.id));
             match previous {
                 None => {
-                    write_control(
+                    write_control_locked(
                         writer,
                         &ServerMsg::WindowOpened {
                             window: window.id,
@@ -1347,8 +1381,7 @@ where
                             height,
                         },
                     )
-                    .await
-                    .map_err(io_err)?;
+                    .await?;
                     if let Some(frame) = &window_latest
                         && send_video_frame(writer, registry, encoders, frame).await?
                     {
@@ -1357,18 +1390,17 @@ where
                 }
                 Some(previous) => {
                     if previous.title != title {
-                        write_control(
+                        write_control_locked(
                             writer,
                             &ServerMsg::WindowMeta {
                                 window: window.id,
                                 title: title.clone(),
                             },
                         )
-                        .await
-                        .map_err(io_err)?;
+                        .await?;
                     }
                     if (previous.width, previous.height) != (width, height) {
-                        write_control(
+                        write_control_locked(
                             writer,
                             &ServerMsg::WindowResized {
                                 window: window.id,
@@ -1376,8 +1408,7 @@ where
                                 height,
                             },
                         )
-                        .await
-                        .map_err(io_err)?;
+                        .await?;
                     }
                     if window_serial > previous.serial
                         && let Some(frame) = &window_latest
@@ -1398,7 +1429,7 @@ where
                     },
                     WindowRequest::Move => ServerMsg::WindowMove { window: window.id },
                 };
-                write_control(writer, &message).await.map_err(io_err)?;
+                write_control_locked(writer, &message).await?;
             }
             window_state.insert(
                 window.id,
@@ -1424,9 +1455,7 @@ where
 
     for id in known.keys() {
         if !current.contains_key(id) {
-            write_control(writer, &ServerMsg::AppClosed { app: *id })
-                .await
-                .map_err(io_err)?;
+            write_control_locked(writer, &ServerMsg::AppClosed { app: *id }).await?;
         }
     }
 
@@ -1475,12 +1504,15 @@ mod tests {
         let mut encoders: EncoderMap = Default::default();
         encoders.insert(1, Some(encoder));
 
-        let mut wire = Vec::new();
-        let sent = send_video_frame(&mut wire, &registry, &mut encoders, &frame)
+        let wire = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sent = send_video_frame(&wire, &registry, &mut encoders, &frame)
             .await
             .expect("send");
         assert!(!sent, "encoder produced nothing; frame must not be sent");
-        assert!(wire.is_empty(), "must not fall back to a raw pixel frame");
+        assert!(
+            wire.lock().await.is_empty(),
+            "must not fall back to a raw pixel frame"
+        );
     }
 
     /// 正常帧必须走 H.264，线上字节数远小于 raw 像素。
@@ -1511,16 +1543,16 @@ mod tests {
         let mut encoders: EncoderMap = Default::default();
         encoders.insert(1, Some(encoder));
 
-        let mut wire = Vec::new();
-        let sent = send_video_frame(&mut wire, &registry, &mut encoders, &frame)
+        let wire = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sent = send_video_frame(&wire, &registry, &mut encoders, &frame)
             .await
             .expect("send");
         assert!(sent, "encoded frame should be sent");
-        assert!(!wire.is_empty());
+        let written = wire.lock().await.len();
+        assert!(written > 0);
         assert!(
-            wire.len() < (width * height * 4) as usize,
-            "encoded frame ({} B) should be much smaller than raw",
-            wire.len()
+            written < (width * height * 4) as usize,
+            "encoded frame ({written} B) should be much smaller than raw"
         );
     }
 }

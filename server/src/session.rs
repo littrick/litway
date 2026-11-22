@@ -63,6 +63,9 @@ impl SessionManager {
         fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))?;
 
         let socket_path = runtime_dir.join("wayland-0");
+        // server 重启后 client id 会从 1 重新开始；旧 session 的 socket
+        // 文件可能还留在 runtime 目录里，先清理再 bind，避免 EADDRINUSE。
+        let _ = fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)?;
         listener.set_nonblocking(true)?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;

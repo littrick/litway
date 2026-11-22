@@ -1,30 +1,58 @@
 //! litway 联调用的 GPUI demo APP。
 //!
-//! 一个进程里同时提供：
-//! - **画面**：GPUI 窗口持续重绘（移动色块 + 扫描线 + 帧号），作为
-//!   server 的视频源；`--windows N` 可以一次打开多个窗口。
-//! - **声音**：启动 `pacat` 子进程循环播放测试音，经 PulseAudio 输出到
-//!   默认 sink，server 再从 monitor 采集推给 client。
-//! - **新进程**：`pacat` 本身是子进程；另外每 10 秒 spawn 一个 shell
-//!   worker 打印 PID/心跳，用来验证 server 的进程创建与 stdio 转发。
+//! 独立运行：只依赖 server 提供的 Wayland socket（`WAYLAND_DISPLAY` +
+//! `XDG_RUNTIME_DIR`）和音频 socket（`PULSE_SERVER`），不向 server 读取
+//! 任何配置。
+//!
+//! - **画面**：GPUI 窗口持续重绘；HUD 显示自己的 surface 分辨率和实测
+//!   渲染帧率（也就是它交给 litway 合成的分辨率/节奏）。
+//! - **声音**：`pacat` 子进程循环播放 440/554/659/880Hz 测试音，HUD 显示
+//!   48kHz/s16le/stereo、当前正弦频率、输出音量，并提供播放/暂停和可拖动
+//!   的音量条。
+//! - **交互**：新建同样的窗口、fork 同样的进程、文字输入框、随机旋转的
+//!   二十面体。
+//! - **进程**：`pacat` 是子进程；另外每 10 秒 spawn 一个 shell worker 打印
+//!   PID 心跳。
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, Context, Hsla, Render, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, point, prelude::*, px, rgb, size,
+    App, Application, Bounds, ClickEvent, Context, FocusHandle, Hsla, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, Render, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
 };
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 /// 10ms 一块，和 server 的采集块大小一致。
 const CHUNK_FRAMES: usize = 480;
-/// 测试音音量（相对满幅）。
-const AMPLITUDE: f64 = 0.28;
-/// 轮换的音符，每 0.5 秒换一个。
+/// 滑块 100% 时对应的正弦幅度（留出余量，避免削波）。
+const MAX_AMPLITUDE: f64 = 0.6;
+const DEFAULT_VOLUME: f32 = 0.47;
+/// 音量条在窗口中的几何位置；鼠标事件是窗口坐标，用它换算音量。
+const SLIDER_LEFT: f32 = 20.0;
+const SLIDER_WIDTH: f32 = 320.0;
+/// 每 0.5 秒换一个音符。
 const NOTES: [f64; 4] = [440.0, 554.37, 659.25, 880.0];
+const PHI: f32 = 1.618_034;
+const ICOSAHEDRON: [[f32; 3]; 12] = [
+    [0.0, 1.0, PHI],
+    [0.0, -1.0, PHI],
+    [0.0, 1.0, -PHI],
+    [0.0, -1.0, -PHI],
+    [1.0, PHI, 0.0],
+    [-1.0, PHI, 0.0],
+    [1.0, -PHI, 0.0],
+    [-1.0, -PHI, 0.0],
+    [PHI, 0.0, 1.0],
+    [-PHI, 0.0, 1.0],
+    [PHI, 0.0, -1.0],
+    [-PHI, 0.0, -1.0],
+];
 
 #[derive(Debug, Clone)]
 struct Args {
@@ -85,6 +113,62 @@ fn parse_args() -> Args {
     args
 }
 
+/// 所有窗口共享的 demo 状态；音频线程也读写它。
+struct Shared {
+    width: u32,
+    height: u32,
+    /// 音量 0..=1，按 f32 bits 存。
+    volume: AtomicU32,
+    playing: AtomicBool,
+    /// 当前正弦频率（Hz）。
+    note: AtomicU32,
+    /// 下一个新窗口的编号。
+    next_window: AtomicU32,
+    status: Mutex<String>,
+    edges: Vec<(usize, usize)>,
+}
+
+impl Shared {
+    fn new(width: u32, height: u32, windows: usize) -> Self {
+        Self {
+            width,
+            height,
+            volume: AtomicU32::new(DEFAULT_VOLUME.to_bits()),
+            playing: AtomicBool::new(true),
+            note: AtomicU32::new(NOTES[0] as u32),
+            next_window: AtomicU32::new(windows as u32),
+            status: Mutex::new(format!("started with {windows} window(s)")),
+            edges: icosahedron_edges(),
+        }
+    }
+
+    fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Ordering::Relaxed))
+    }
+
+    fn set_status(&self, status: impl Into<String>) {
+        *self.status.lock().expect("status poisoned") = status.into();
+    }
+
+    fn status(&self) -> String {
+        self.status.lock().expect("status poisoned").clone()
+    }
+}
+
+fn icosahedron_edges() -> Vec<(usize, usize)> {
+    let mut edges = Vec::new();
+    for (a, p) in ICOSAHEDRON.iter().enumerate() {
+        for (b, q) in ICOSAHEDRON.iter().enumerate().skip(a + 1) {
+            let distance_squared =
+                (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
+            if (distance_squared - 4.0).abs() < 0.01 {
+                edges.push((a, b));
+            }
+        }
+    }
+    edges
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -100,18 +184,27 @@ fn main() {
         height = args.height,
         windows = args.windows,
         audio = args.audio,
+        pulse_server = ?std::env::var("PULSE_SERVER").ok(),
+        wayland_display = ?std::env::var("WAYLAND_DISPLAY").ok(),
         "gpui demo starting"
     );
 
+    let shared = Arc::new(Shared::new(args.width, args.height, args.windows));
     if args.audio {
-        spawn_audio();
+        spawn_audio(shared.clone());
     }
     spawn_worker();
 
     Application::new().run(move |cx: &mut App| {
         for index in 0..args.windows {
-            let origin = point(px(40. * index as f32), px(40. * index as f32));
-            let bounds = Bounds::new(origin, size(px(args.width as f32), px(args.height as f32)));
+            let window_shared = shared.clone();
+            let label = format!("window {}/{}", index + 1, args.windows);
+            let seed = index as f32 * 1.7 + 0.35;
+            let offset = index as f32 * 28.0;
+            let bounds = Bounds::new(
+                point(px(40.0 + offset), px(40.0 + offset)),
+                size(px(args.width as f32), px(args.height as f32)),
+            );
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -120,9 +213,13 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            let label = format!("window {}/{}", index + 1, args.windows);
-            cx.open_window(options, move |_, cx| cx.new(|_| DemoView::new(label)))
-                .expect("failed to open demo window");
+            cx.open_window(options, move |window, cx| {
+                let view = cx.new(|cx| DemoView::new(window_shared, label, seed, cx));
+                let focus = view.read(cx).focus.clone();
+                window.focus(&focus);
+                view
+            })
+            .expect("failed to open demo window");
             tracing::info!(window = index + 1, "gpui window created");
         }
         cx.activate(true);
@@ -147,10 +244,10 @@ fn ensure_vulkan_fallback() {
 fn ensure_vulkan_fallback() {}
 
 /// 启动 `pacat` 子进程，持续写入 48kHz 双声道测试音。
-fn spawn_audio() {
+fn spawn_audio(shared: Arc<Shared>) {
     std::thread::Builder::new()
         .name("demo-audio".into())
-        .spawn(|| {
+        .spawn(move || {
             let mut child = match Command::new("pacat")
                 .args([
                     "--raw",
@@ -179,9 +276,16 @@ fn spawn_audio() {
             let mut buffer = Vec::with_capacity(CHUNK_FRAMES * CHANNELS * 2);
             loop {
                 let note = NOTES[((started.elapsed().as_secs_f64() * 2.0) as usize) % NOTES.len()];
+                shared.note.store(note as u32, Ordering::Relaxed);
+                let playing = shared.playing.load(Ordering::Relaxed);
+                let amplitude = if playing {
+                    f64::from(shared.volume()) * MAX_AMPLITUDE
+                } else {
+                    0.0
+                };
                 buffer.clear();
                 for _ in 0..CHUNK_FRAMES {
-                    let sample = (phase * std::f64::consts::TAU).sin() * AMPLITUDE;
+                    let sample = (phase * std::f64::consts::TAU).sin() * amplitude;
                     let value = (sample * i16::MAX as f64) as i16;
                     for _ in 0..CHANNELS {
                         buffer.extend_from_slice(&value.to_le_bytes());
@@ -222,44 +326,188 @@ fn spawn_worker() {
 }
 
 struct DemoView {
+    shared: Arc<Shared>,
     label: String,
+    seed: f32,
+    focus: FocusHandle,
     started: Instant,
     frame: u64,
+    fps: f32,
+    fps_frames: u32,
+    fps_at: Instant,
+    text: String,
 }
 
 impl DemoView {
-    fn new(label: String) -> Self {
+    fn new(shared: Arc<Shared>, label: String, seed: f32, cx: &mut Context<Self>) -> Self {
         Self {
+            shared,
             label,
+            seed,
+            focus: cx.focus_handle(),
             started: Instant::now(),
             frame: 0,
+            fps: 0.0,
+            fps_frames: 0,
+            fps_at: Instant::now(),
+            text: String::new(),
         }
+    }
+
+    fn set_volume(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let x = f32::from(x);
+        let volume = ((x - SLIDER_LEFT) / SLIDER_WIDTH).clamp(0.0, 1.0);
+        self.shared
+            .volume
+            .store(volume.to_bits(), Ordering::Relaxed);
+        cx.notify();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.control || event.keystroke.modifiers.alt {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "backspace" => {
+                self.text.pop();
+            }
+            "space" => {
+                if self.text.chars().count() < 48 {
+                    self.text.push(' ');
+                }
+            }
+            key if key.chars().count() == 1 => {
+                if self.text.chars().count() < 48 {
+                    self.text.push_str(key);
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn open_new_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let shared = self.shared.clone();
+        let index = shared.next_window.fetch_add(1, Ordering::Relaxed) + 1;
+        let label = format!("window {index}");
+        let seed = index as f32 * 1.7 + 0.9;
+        let (width, height) = (shared.width, shared.height);
+        let offset = (index as f32 % 6.0) * 28.0;
+        let bounds = Bounds::new(
+            point(px(40.0 + offset), px(40.0 + offset)),
+            size(px(width as f32), px(height as f32)),
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(format!("litway gpui demo #{index}").into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let result = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| DemoView::new(shared, label, seed, cx));
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus);
+            view
+        });
+        match result {
+            Ok(_) => {
+                let status = format!("opened window {index}");
+                tracing::info!(window = index, "new window created");
+                self.shared.set_status(status);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to open window");
+                self.shared
+                    .set_status(format!("open window failed: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn fork_process(&mut self, cx: &mut Context<Self>) {
+        let status = match std::env::current_exe() {
+            Ok(exe) => {
+                let args: Vec<String> = std::env::args().skip(1).collect();
+                match Command::new(&exe).args(&args).spawn() {
+                    Ok(child) => {
+                        tracing::info!(pid = child.id(), "forked identical process");
+                        format!("forked identical process pid={}", child.id())
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "fork failed");
+                        format!("fork failed: {error}")
+                    }
+                }
+            }
+            Err(error) => format!("fork failed: {error}"),
+        };
+        self.shared.set_status(status);
+        cx.notify();
+    }
+
+    fn toggle_audio(&mut self, cx: &mut Context<Self>) {
+        let playing = !self.shared.playing.load(Ordering::Relaxed);
+        self.shared.playing.store(playing, Ordering::Relaxed);
+        self.shared.set_status(if playing {
+            "audio: playing"
+        } else {
+            "audio: paused (silence)"
+        });
+        cx.notify();
     }
 }
 
 impl Render for DemoView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame += 1;
-        // 持续请求下一帧：server 侧按自己的 fps 采样窗口内容。
+        self.fps_frames += 1;
+        let now = Instant::now();
+        let fps_elapsed = now.duration_since(self.fps_at);
+        if fps_elapsed >= Duration::from_secs(1) {
+            self.fps = self.fps_frames as f32 / fps_elapsed.as_secs_f32();
+            self.fps_frames = 0;
+            self.fps_at = now;
+        }
+        // 持续请求下一帧：server 按自己的 fps 采样窗口内容。
         window.request_animation_frame();
 
-        let now = self.started.elapsed().as_secs_f64();
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let t = elapsed as f32;
         let width = f64::from(window.bounds().size.width);
         let height = f64::from(window.bounds().size.height);
 
-        let ball_x = (now * 260.0).rem_euclid((width - 140.0).max(1.0));
-        let ball_y = ((now * 1.7).sin() * 0.5 + 0.5) * (height - 140.0).max(1.0);
-        let square_x = ((now * 1.1 + 2.0).sin() * 0.5 + 0.5) * (width - 110.0).max(1.0);
-        let square_y = (now * 190.0).rem_euclid((height - 110.0).max(1.0));
-        let scan = (now * 180.0).rem_euclid(height.max(1.0));
-        let pulse = ((now * 2.0).sin() * 0.5 + 0.5) as f32;
+        let ball_x = (elapsed * 260.0).rem_euclid((width - 140.0).max(1.0));
+        let ball_y = ((elapsed * 1.7).sin() * 0.5 + 0.5) * (height - 140.0).max(1.0);
+        let square_x = ((elapsed * 1.1 + 2.0).sin() * 0.5 + 0.5) * (width - 110.0).max(1.0);
+        let square_y = (elapsed * 190.0).rem_euclid((height - 110.0).max(1.0));
+        let scan = (elapsed * 180.0).rem_euclid(height.max(1.0));
+        let pulse = ((elapsed * 2.0).sin() * 0.5 + 0.5) as f32;
         let accent = Hsla::from(rgb(0x4d6fff)).opacity(0.35 + 0.55 * pulse);
 
+        let shared = self.shared.clone();
+        let volume = shared.volume();
+        let playing = shared.playing.load(Ordering::Relaxed);
+        let note = shared.note.load(Ordering::Relaxed);
+        let status = shared.status();
+        let edges = shared.edges.clone();
+        let seed = self.seed;
+
+        let panel = Hsla::from(rgb(0x0b1220)).opacity(0.88);
+        let border = rgb(0x2b3d61);
+        let text = rgb(0xdbe7ff);
+        let dim = rgb(0x8fa3c7);
+        let volume_percent = volume * 100.0;
+
         div()
+            .id("demo-root")
             .relative()
             .size_full()
             .overflow_hidden()
             .bg(rgb(0x101820))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_key(event, cx)))
             .child(
                 div()
                     .absolute()
@@ -287,24 +535,253 @@ impl Render for DemoView {
                     .h(px(8.))
                     .bg(accent),
             )
+            // ---- HUD：左上信息面板 ----
             .child(
                 div()
                     .absolute()
                     .left(px(20.))
                     .top(px(20.))
+                    .w(px(430.))
+                    .p(px(14.))
+                    .rounded_lg()
+                    .bg(panel)
+                    .border_1()
+                    .border_color(border)
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .text_size(px(26.))
-                    .text_color(rgb(0xffffff))
+                    .text_size(px(14.))
+                    .text_color(text)
                     .child(format!("litway gpui demo · {}", self.label))
-                    .child(format!("frame {} · {:.1}s", self.frame, now))
+                    .child(div().text_size(px(12.)).text_color(dim).child(format!(
+                        "push surface {}×{} · render {:.0} fps · frame {} · {:.1}s",
+                        width as u32, height as u32, self.fps, self.frame, elapsed
+                    )))
+                    .child(div().text_size(px(12.)).text_color(dim).child(format!(
+                        "audio {} Hz · s16le · stereo · sine {} Hz · volume {:.0}% · {}",
+                        SAMPLE_RATE,
+                        note,
+                        volume_percent,
+                        if playing { "playing" } else { "paused" }
+                    )))
+                    .child(div().text_size(px(12.)).text_color(dim).child(format!(
+                                "audio socket: {}",
+                                std::env::var("PULSE_SERVER")
+                                    .unwrap_or_else(|_| "default PulseAudio".into())
+                            )))
                     .child(
                         div()
-                            .text_size(px(18.))
-                            .text_color(rgb(0x9fb4ff))
-                            .child("video: GPUI animation · audio: pacat 440/554/659/880Hz"),
+                            .text_size(px(12.))
+                            .text_color(rgb(0x9ad0ff))
+                            .child(status),
                     ),
             )
+            // ---- HUD：随机旋转的二十面体 ----
+            .child(
+                div()
+                    .absolute()
+                    .right(px(24.))
+                    .top(px(24.))
+                    .size(px(260.))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                paint_polyhedron(bounds, window, t, seed, &edges)
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+            // ---- HUD：音量条 ----
+            .child(
+                div()
+                    .absolute()
+                    .left(px(SLIDER_LEFT))
+                    .bottom(px(118.))
+                    .w(px(SLIDER_WIDTH))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(dim)
+                            .child(format!("output volume {volume_percent:.0}%")),
+                    )
+                    .child(
+                        div()
+                            .id("volume-track")
+                            .relative()
+                            .h(px(18.))
+                            .w_full()
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(rgb(0x18233a))
+                            .border_1()
+                            .border_color(border)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    this.set_volume(event.position.x, cx)
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                if event.pressed_button == Some(MouseButton::Left) {
+                                    this.set_volume(event.position.x, cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.))
+                                    .top(px(0.))
+                                    .h_full()
+                                    .w(px(SLIDER_WIDTH * volume))
+                                    .bg(rgb(0x4d6fff)),
+                            ),
+                    ),
+            )
+            // ---- HUD：文字输入框 ----
+            .child(
+                div()
+                    .id("text-input")
+                    .absolute()
+                    .left(px(20.))
+                    .bottom(px(64.))
+                    .w(px(340.))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .bg(rgb(0x111b2e))
+                    .border_1()
+                    .border_color(border)
+                    .text_size(px(13.))
+                    .text_color(if self.text.is_empty() { dim } else { text })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        window.focus(&this.focus);
+                        cx.notify();
+                    }))
+                    .child(if self.text.is_empty() {
+                        "click here and type…".to_string()
+                    } else {
+                        format!("{}|", self.text)
+                    }),
+            )
+            // ---- HUD：按钮行 ----
+            .child(
+                div()
+                    .absolute()
+                    .left(px(20.))
+                    .bottom(px(20.))
+                    .flex()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .child(
+                        div()
+                            .id("hud-new-window")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded_md()
+                            .bg(rgb(0x1d2b45))
+                            .border_1()
+                            .border_color(border)
+                            .text_color(text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_new_window(window, cx)
+                            }))
+                            .child("New window"),
+                    )
+                    .child(
+                        div()
+                            .id("hud-fork")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded_md()
+                            .bg(rgb(0x1d2b45))
+                            .border_1()
+                            .border_color(border)
+                            .text_color(text)
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.fork_process(cx)),
+                            )
+                            .child("Fork process"),
+                    )
+                    .child(
+                        div()
+                            .id("hud-audio")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded_md()
+                            .bg(if playing {
+                                rgb(0x1d2b45)
+                            } else {
+                                rgb(0x3a2030)
+                            })
+                            .border_1()
+                            .border_color(border)
+                            .text_color(text)
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_audio(cx)),
+                            )
+                            .child(if playing {
+                                "Audio: On"
+                            } else {
+                                "Audio: Paused"
+                            }),
+                    ),
+            )
+    }
+}
+
+/// 画一个绕三轴随机速度旋转的二十面体线框。
+fn paint_polyhedron(
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    t: f32,
+    seed: f32,
+    edges: &[(usize, usize)],
+) {
+    let center = bounds.center();
+    let origin_x = f32::from(center.x);
+    let origin_y = f32::from(center.y);
+    let extent = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+    let radius = extent * 0.36;
+
+    // 三个轴用不同频率 + 每窗口随机相位，看起来像随机翻滚。
+    let ax = t * 0.9 + seed;
+    let ay = t * 1.25 + seed * 1.7;
+    let az = t * 0.45 + seed * 0.6;
+    let (sx, cx) = ax.sin_cos();
+    let (sy, cy) = ay.sin_cos();
+    let (sz, cz) = az.sin_cos();
+    let normalizer = 1.0 / (1.0 + PHI * PHI).sqrt();
+
+    let project = |v: [f32; 3]| -> Point<Pixels> {
+        let (x, y, z) = (v[0] * normalizer, v[1] * normalizer, v[2] * normalizer);
+        let (x, y, z) = (x, y * cx - z * sx, y * sx + z * cx);
+        let (x, z) = (x * cy + z * sy, -x * sy + z * cy);
+        let (x, y) = (x * cz - y * sz, x * sz + y * cz);
+        let scale = radius * (1.0 + z * 0.22);
+        point(px(origin_x + x * scale), px(origin_y + y * scale))
+    };
+
+    let mut path = PathBuilder::stroke(px(1.5));
+    for &(a, b) in edges {
+        path.move_to(project(ICOSAHEDRON[a]));
+        path.line_to(project(ICOSAHEDRON[b]));
+    }
+    let color = Hsla::from(rgb(0x74c0fc))
+        .opacity(0.55 + 0.35 * ((t * 1.6).sin() * 0.5 + 0.5))
+        .to_rgb();
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
     }
 }

@@ -238,7 +238,7 @@ async fn handle_connection(
 
     // APP 音频从 server 的默认 sink monitor 采集，经 writer 推给 client。
     // client 发送 SetAudio 后才真正启动采集，避免无音频客户端白跑。
-    let (audio_start_tx, audio_start_rx) = mpsc::channel(1);
+    let (audio_start_tx, audio_start_rx) = mpsc::channel::<bool>(1);
     let audio_tx = stdio_tx.clone();
     let audio_task = tokio::spawn(capture_audio(audio_tx, audio_start_rx));
 
@@ -280,7 +280,7 @@ async fn reader_loop<R>(
     client_id: SessionId,
     control_tx: mpsc::Sender<ServerMsg>,
     stdio_tx: mpsc::Sender<WriterEvent>,
-    audio_start_tx: mpsc::Sender<()>,
+    audio_start_tx: mpsc::Sender<bool>,
     cmd_tx: Sender<CompositorCmd>,
     sessions: Option<Arc<SessionManager>>,
 ) -> io::Result<()>
@@ -719,9 +719,9 @@ where
                 let apps = registry.list().into_iter().map(summary).collect();
                 let _ = control_tx.send(ServerMsg::Apps { apps }).await;
             }
-            ClientMsg::SetAudio { enabled } => {
+            ClientMsg::SetAudio { enabled, opus } => {
                 if enabled {
-                    let _ = audio_start_tx.try_send(());
+                    let _ = audio_start_tx.try_send(opus);
                 }
             }
             ClientMsg::GetTraffic => {
@@ -768,17 +768,15 @@ fn split_pty(master: OwnedFd) -> io::Result<(AsyncFd<OwnedFd>, AsyncFd<OwnedFd>)
     Ok((read, write))
 }
 
-/// 读 PTY master；slave 全部关闭时 Linux 返回 EIO。
 /// 从 server 的默认音频 sink monitor 采集 PCM，推给当前 client。
-async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiver<()>) {
-    tokio::select! {
+async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiver<bool>) {
+    let use_opus = tokio::select! {
         _ = tx.closed() => return,
-        started = start_rx.recv() => {
-            if started.is_none() {
-                return;
-            }
-        }
-    }
+        started = start_rx.recv() => match started {
+            Some(use_opus) => use_opus,
+            None => return,
+        },
+    };
 
     const CAPTURE_COMMANDS: &[(&str, &[&str])] = &[
         (
@@ -854,7 +852,9 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
         return;
     };
 
-    let mut encoder = litway_protocol::opus::OpusEncoder::new(96_000);
+    let mut encoder = use_opus
+        .then(|| litway_protocol::opus::OpusEncoder::new(96_000))
+        .flatten();
     let mut buffer = vec![0u8; AUDIO_CHUNK_BYTES];
     loop {
         tokio::select! {

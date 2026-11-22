@@ -61,7 +61,10 @@ fn client_msgs() -> Vec<ClientMsg> {
         ClientMsg::CloseWindow { window: 1 },
         ClientMsg::ListApps,
         ClientMsg::GetTraffic,
-        ClientMsg::SetAudio { enabled: true },
+        ClientMsg::SetAudio {
+            enabled: true,
+            opus: true,
+        },
         ClientMsg::Ping { nonce: 42 },
     ]
 }

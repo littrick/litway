@@ -1,0 +1,178 @@
+//! Windows WASAPI 播放（cpal）。
+//!
+//! 输入是 server 推来的 s16le 48kHz stereo PCM（Opus 不可用时为 raw），
+//! 转成 f32 后放入环形队列，由 cpal 输出回调消费。
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use tokio::sync::mpsc;
+
+const QUEUE_SAMPLES: usize = 48_000 * 2; // 1 秒 stereo
+const QUEUE_LEN: usize = 8;
+
+pub async fn spawn_player() -> Option<mpsc::Sender<Vec<u8>>> {
+    let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(QUEUE_SAMPLES)));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+    let stream_queue = queue.clone();
+
+    std::thread::spawn(move || match build_stream(stream_queue) {
+        Ok(_stream) => {
+            let _ = ready_tx.send(true);
+            // cpal 的 Stream 必须在该线程上保持存活。
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to start WASAPI audio output");
+            let _ = ready_tx.send(false);
+        }
+    });
+
+    let ready = tokio::task::spawn_blocking(move || {
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or(false)
+    })
+    .await
+    .ok()?;
+    if !ready {
+        return None;
+    }
+
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE_LEN);
+    tokio::spawn(async move {
+        while let Some(bytes) = rx.recv().await {
+            let mut queue = queue.lock().expect("audio queue poisoned");
+            for sample in bytes.chunks_exact(2) {
+                let value = i16::from_le_bytes([sample[0], sample[1]]) as f32 / 32768.0;
+                queue.push_back(value);
+            }
+            while queue.len() > QUEUE_SAMPLES {
+                queue.pop_front();
+            }
+        }
+    });
+    tracing::info!("audio player started program=cpal-wasapi");
+    Some(tx)
+}
+
+fn build_stream(
+    queue: Arc<Mutex<VecDeque<f32>>>,
+) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or("no default Windows audio output device")?;
+    let (config, sample_format) = choose_config(&device)?;
+    let channels = config.channels as usize;
+
+    let err_fn = |error| tracing::warn!(%error, "WASAPI stream error");
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => device.build_output_stream(
+            &config,
+            move |data: &mut [f32], _| fill_f32(data, channels, &queue),
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::I16 => device.build_output_stream(
+            &config,
+            move |data: &mut [i16], _| fill_i16(data, channels, &queue),
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::U16 => device.build_output_stream(
+            &config,
+            move |data: &mut [u16], _| fill_u16(data, channels, &queue),
+            err_fn,
+            None,
+        )?,
+        other => return Err(format!("unsupported WASAPI sample format {other:?}").into()),
+    };
+    stream.play()?;
+    Ok(stream)
+}
+
+fn choose_config(
+    device: &cpal::Device,
+) -> Result<(cpal::StreamConfig, cpal::SampleFormat), Box<dyn std::error::Error>> {
+    if let Ok(configs) = device.supported_output_configs() {
+        for config in configs {
+            if config.channels() == 2
+                && config.min_sample_rate().0 <= 48_000
+                && config.max_sample_rate().0 >= 48_000
+            {
+                let chosen = config.with_sample_rate(cpal::SampleRate(48_000));
+                let format = chosen.sample_format();
+                return Ok((chosen.config(), format));
+            }
+        }
+    }
+    let default = device.default_output_config()?;
+    if default.sample_rate().0 != 48_000 {
+        tracing::warn!(
+            rate = default.sample_rate().0,
+            "default WASAPI rate is not 48000; audio pitch may be wrong"
+        );
+    }
+    Ok((default.config(), default.sample_format()))
+}
+
+fn next_frame(queue: &Mutex<VecDeque<f32>>) -> (f32, f32) {
+    let mut queue = queue.lock().expect("audio queue poisoned");
+    (
+        queue.pop_front().unwrap_or(0.0),
+        queue.pop_front().unwrap_or(0.0),
+    )
+}
+
+fn write_frame(left: f32, right: f32, frame: &mut [f32]) {
+    match frame.len() {
+        0 => {}
+        1 => frame[0] = (left + right) * 0.5,
+        _ => {
+            frame[0] = left;
+            frame[1] = right;
+            frame[2..].fill(0.0);
+        }
+    }
+}
+
+fn fill_f32(data: &mut [f32], channels: usize, queue: &Mutex<VecDeque<f32>>) {
+    for frame in data.chunks_mut(channels.max(1)) {
+        let (left, right) = next_frame(queue);
+        write_frame(left, right, frame);
+    }
+}
+
+fn fill_i16(data: &mut [i16], channels: usize, queue: &Mutex<VecDeque<f32>>) {
+    for frame in data.chunks_mut(channels.max(1)) {
+        let (left, right) = next_frame(queue);
+        for (index, out) in frame.iter_mut().enumerate() {
+            let value = match index {
+                0 => left,
+                1 => right,
+                _ => 0.0,
+            };
+            *out = (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        }
+    }
+}
+
+fn fill_u16(data: &mut [u16], channels: usize, queue: &Mutex<VecDeque<f32>>) {
+    for frame in data.chunks_mut(channels.max(1)) {
+        let (left, right) = next_frame(queue);
+        for (index, out) in frame.iter_mut().enumerate() {
+            let value = match index {
+                0 => left,
+                1 => right,
+                _ => 0.0,
+            };
+            let sample = (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            *out = (sample as i32 + 32768) as u16;
+        }
+    }
+}

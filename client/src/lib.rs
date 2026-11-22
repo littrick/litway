@@ -3,6 +3,8 @@
 //! 本模块按 SF 逐步补齐；当前只包含连接握手。
 
 pub mod audio;
+#[cfg(windows)]
+mod audio_windows;
 pub mod control;
 #[cfg(not(target_env = "musl"))]
 pub mod h264;

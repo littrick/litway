@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -149,8 +149,10 @@ pub enum ClientMsg {
     /// 请求 server 立即回一份流量快照。
     GetTraffic,
     /// 开启/关闭 APP 音频推流；client 有本地播放器时才开启。
+    /// opus=false 时 server 发送 raw PCM（client 没有 Opus 解码器）。
     SetAudio {
         enabled: bool,
+        opus: bool,
     },
     Ping {
         nonce: u64,

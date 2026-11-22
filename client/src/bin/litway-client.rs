@@ -458,7 +458,13 @@ async fn run_network_loop(
     if audio_enabled {
         if let Some(audio_tx) = litway_client::audio::spawn_player().await {
             state.set_audio_sender(audio_tx);
-            let _ = server_tx.send(ClientMsg::SetAudio { enabled: true }).await;
+            let opus = litway_client::audio::opus_available();
+            let _ = server_tx
+                .send(ClientMsg::SetAudio {
+                    enabled: true,
+                    opus,
+                })
+                .await;
         }
     } else {
         tracing::info!(?audio, "audio streaming disabled");
@@ -500,14 +506,16 @@ async fn run_network_loop(
     });
 
     if launch {
-        spawn_stdin_relay(stdin_tx);
-        if tty.is_some() {
-            spawn_resize_relay(resize_tx);
-        }
+        // 必须先发 Launch，再启动 stdin 转发；两者走不同的 mpsc 通道，
+        // 先发 stdin 可能让字节先于 Launch 到达 server 而被丢弃。
         launch_tx
             .send(ClientMsg::Launch { command, tty, term })
             .await
             .map_err(|_| anyhow::anyhow!("failed to send Launch to server"))?;
+        spawn_stdin_relay(stdin_tx);
+        if tty.is_some() {
+            spawn_resize_relay(resize_tx);
+        }
     } else {
         drop(stdin_tx);
     }

@@ -84,6 +84,24 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 找到当前用户的音频运行时目录。
+///
+/// server 可能使用自定义 XDG_RUNTIME_DIR（例如测试脚本），此时
+/// `$XDG_RUNTIME_DIR/pulse/native` 不存在；再回退到标准的
+/// `/run/user/<uid>`，那里通常有桌面会话的 PulseAudio/PipeWire socket。
+fn audio_runtime_dir() -> Option<PathBuf> {
+    let has_pulse = |dir: &Path| dir.join("pulse/native").exists();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let runtime = PathBuf::from(runtime);
+        if has_pulse(&runtime) {
+            return Some(runtime);
+        }
+    }
+    let uid = unsafe { nix::libc::getuid() };
+    let fallback = PathBuf::from(format!("/run/user/{uid}"));
+    has_pulse(&fallback).then_some(fallback)
+}
+
 /// 优先继承 server 进程已有的 XDG 目录；未设置或不可用时使用 fallback。
 fn app_xdg_dir(key: &str, fallback: PathBuf) -> io::Result<PathBuf> {
     if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
@@ -138,6 +156,31 @@ pub async fn spawn(spec: &SandboxSpec, tty: Option<TerminalSize>) -> io::Result<
         .env("HOME", "/tmp")
         .env("TMPDIR", "/tmp")
         .env("PATH", APP_PATH);
+
+    // APP 的 XDG_RUNTIME_DIR 被改成 session 私有目录，PulseAudio/PipeWire
+    // 找不到服务器。显式指向 server 启动时的音频运行时目录；同机部署时
+    // APP 声音走 server 所在机器的音频服务。
+    if let Some(audio_runtime) = audio_runtime_dir() {
+        command.env("PIPEWIRE_RUNTIME_DIR", &audio_runtime);
+        if std::env::var_os("PULSE_SERVER").is_none() {
+            let socket = audio_runtime.join("pulse/native");
+            command.env("PULSE_SERVER", format!("unix:{}", socket.display()));
+        }
+    }
+    if let Some(pulse_server) = std::env::var_os("PULSE_SERVER") {
+        command.env("PULSE_SERVER", pulse_server);
+    }
+    if let Some(cookie) = std::env::var_os("PULSE_COOKIE") {
+        command.env("PULSE_COOKIE", cookie);
+    } else if let Some(parent_home) = std::env::var_os("HOME") {
+        let cookie = Path::new(&parent_home).join(".config/pulse/cookie");
+        if cookie.exists() {
+            command.env("PULSE_COOKIE", cookie);
+        }
+    }
+    if let Some(dbus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
+        command.env("DBUS_SESSION_BUS_ADDRESS", dbus);
+    }
     for (key, value) in &spec.env {
         command.env(key, value);
     }

@@ -6,8 +6,12 @@
 
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+
+/// APP 使用的固定 PATH；bare 命令名也只在这个路径里查找。
+const APP_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 use litway_protocol::TerminalSize;
 use nix::pty::{Winsize, openpty};
@@ -39,12 +43,45 @@ impl SandboxSpec {
                 self.runtime_dir.display()
             ));
         }
-        let program = Path::new(&self.command[0]);
-        if !program.is_absolute() {
-            return Err("launch command must be an absolute path".into());
+        let program = &self.command[0];
+        let path = Path::new(program);
+        if path.is_absolute() {
+            return Ok(());
+        }
+        // 允许 `vlc` 这类 bare 命令名，由 server 在固定 PATH 中解析；
+        // 明确带相对路径（`./vlc`、`bin/vlc`）的仍拒绝。
+        if program.contains('/') {
+            return Err(
+                "relative launch paths are not allowed; use an absolute path or a bare command name"
+                    .into(),
+            );
         }
         Ok(())
     }
+}
+
+/// 把命令名解析成绝对路径：绝对路径原样返回，bare 命令名在 APP_PATH 中查找。
+fn resolve_program(program: &str) -> Result<PathBuf, String> {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    if program.contains('/') {
+        return Err(format!("relative launch path is not allowed: {program}"));
+    }
+    for dir in APP_PATH.split(':') {
+        let candidate = Path::new(dir).join(program);
+        if is_executable(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("command not found in PATH: {program}"))
+}
+
+fn is_executable(path: &Path) -> bool {
+    path.metadata()
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 /// 启动结果：child 加上可选的 PTY master。
@@ -61,7 +98,9 @@ pub async fn spawn(spec: &SandboxSpec, tty: Option<TerminalSize>) -> io::Result<
     spec.validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
-    let mut command = tokio::process::Command::new(&spec.command[0]);
+    let program = resolve_program(&spec.command[0])
+        .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?;
+    let mut command = tokio::process::Command::new(program);
     command.args(&spec.command[1..]);
     command.env_clear();
     command
@@ -69,7 +108,7 @@ pub async fn spawn(spec: &SandboxSpec, tty: Option<TerminalSize>) -> io::Result<
         .env("WAYLAND_DISPLAY", &spec.wayland_display)
         .env("HOME", "/tmp")
         .env("TMPDIR", "/tmp")
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        .env("PATH", APP_PATH);
     for (key, value) in &spec.env {
         command.env(key, value);
     }
@@ -150,5 +189,22 @@ mod tests {
     #[test]
     fn rejects_relative_program() {
         assert!(spec(vec!["bin/true"]).validate().is_err());
+    }
+
+    #[test]
+    fn accepts_bare_program_name() {
+        assert!(spec(vec!["true"]).validate().is_ok());
+    }
+
+    #[test]
+    fn resolves_bare_name_from_fixed_path() {
+        let resolved = resolve_program("true").expect("true should resolve");
+        assert!(resolved.is_absolute());
+        assert!(is_executable(&resolved));
+    }
+
+    #[test]
+    fn rejects_unknown_bare_name() {
+        assert!(resolve_program("litway-command-that-does-not-exist").is_err());
     }
 }

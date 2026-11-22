@@ -90,8 +90,21 @@ fn build_stream(
             err_fn,
             None,
         )?,
+        cpal::SampleFormat::U8 => device.build_output_stream(
+            &config,
+            move |data: &mut [u8], _| fill_u8(data, channels, &queue),
+            err_fn,
+            None,
+        )?,
         other => return Err(format!("unsupported WASAPI sample format {other:?}").into()),
     };
+    tracing::info!(
+        device = %device.name().unwrap_or_else(|_| "unknown".into()),
+        rate = config.sample_rate.0,
+        channels = config.channels,
+        format = ?sample_format,
+        "WASAPI output config"
+    );
     stream.play()?;
     Ok(stream)
 }
@@ -104,6 +117,7 @@ fn choose_config(
             if config.channels() == 2
                 && config.min_sample_rate().0 <= 48_000
                 && config.max_sample_rate().0 >= 48_000
+                && is_supported_format(config.sample_format())
             {
                 let chosen = config.with_sample_rate(cpal::SampleRate(48_000));
                 let format = chosen.sample_format();
@@ -112,6 +126,13 @@ fn choose_config(
         }
     }
     let default = device.default_output_config()?;
+    if !is_supported_format(default.sample_format()) {
+        return Err(format!(
+            "default WASAPI format {:?} is not supported",
+            default.sample_format()
+        )
+        .into());
+    }
     if default.sample_rate().0 != 48_000 {
         tracing::warn!(
             rate = default.sample_rate().0,
@@ -119,6 +140,16 @@ fn choose_config(
         );
     }
     Ok((default.config(), default.sample_format()))
+}
+
+fn is_supported_format(format: cpal::SampleFormat) -> bool {
+    matches!(
+        format,
+        cpal::SampleFormat::F32
+            | cpal::SampleFormat::I16
+            | cpal::SampleFormat::U16
+            | cpal::SampleFormat::U8
+    )
 }
 
 fn next_frame(queue: &Mutex<VecDeque<f32>>) -> (f32, f32) {
@@ -158,6 +189,20 @@ fn fill_i16(data: &mut [i16], channels: usize, queue: &Mutex<VecDeque<f32>>) {
                 _ => 0.0,
             };
             *out = (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        }
+    }
+}
+
+fn fill_u8(data: &mut [u8], channels: usize, queue: &Mutex<VecDeque<f32>>) {
+    for frame in data.chunks_mut(channels.max(1)) {
+        let (left, right) = next_frame(queue);
+        for (index, out) in frame.iter_mut().enumerate() {
+            let value = match index {
+                0 => left,
+                1 => right,
+                _ => 0.0,
+            };
+            *out = ((value.clamp(-1.0, 1.0) * 0.5 + 0.5) * u8::MAX as f32) as u8;
         }
     }
 }

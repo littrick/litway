@@ -459,6 +459,7 @@ async fn run_network_loop(
         if let Some(audio_tx) = litway_client::audio::spawn_player().await {
             state.set_audio_sender(audio_tx);
             let opus = litway_client::audio::opus_available();
+            tracing::info!(opus, "audio streaming enabled");
             let _ = server_tx
                 .send(ClientMsg::SetAudio {
                     enabled: true,

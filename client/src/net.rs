@@ -73,6 +73,7 @@ where
     #[cfg(not(target_env = "musl"))]
     let mut decoders: HashMap<litway_protocol::WindowId, H264Decoder> = HashMap::new();
     let mut audio_decoder: Option<litway_protocol::opus::OpusDecoder> = None;
+    let mut audio_chunks = 0u64;
     loop {
         let framed = match read_framed(&mut stream, MAX_FRAME_BYTES).await {
             Ok(framed) => framed,
@@ -259,6 +260,10 @@ where
             }
             KIND_AUDIO => {
                 let (codec, data) = split_audio(&framed.body).context("bad audio")?;
+                audio_chunks += 1;
+                if audio_chunks == 1 || audio_chunks.is_multiple_of(500) {
+                    tracing::info!(codec = ?codec, bytes = data.len(), chunks = audio_chunks, "audio received");
+                }
                 match codec {
                     AudioCodec::Raw => state.send_audio(data.to_vec()),
                     AudioCodec::Opus => {

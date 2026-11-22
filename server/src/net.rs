@@ -720,6 +720,7 @@ where
                 let _ = control_tx.send(ServerMsg::Apps { apps }).await;
             }
             ClientMsg::SetAudio { enabled, opus } => {
+                tracing::info!(enabled, opus, "client audio request");
                 if enabled {
                     let _ = audio_start_tx.try_send(opus);
                 }
@@ -834,7 +835,7 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
         }
         match command.spawn() {
             Ok(spawned) => {
-                tracing::info!(program, "audio capture started");
+                tracing::info!(program, use_opus, "audio capture started");
                 child = Some(spawned);
                 break;
             }

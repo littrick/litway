@@ -557,10 +557,14 @@ impl WindowView {
 
     fn key(&self, key: &str, pressed: bool, modifiers: Modifiers) {
         let Some(keycode) = keycode_for_key(key) else {
+            tracing::debug!(key, "unmapped key");
             return;
         };
+        tracing::trace!(key, keycode, pressed, "forward key");
         let mut mask = 0;
-        if modifiers.shift {
+        // 部分平台把 shift 符号直接作为 key 返回，且不一定带 shift 修饰；
+        // 对这些字符强制带 shift，远端 xkb 才会得到对应符号。
+        if modifiers.shift || is_shifted_symbol(key) {
             mask |= 1;
         }
         if modifiers.control {
@@ -1036,6 +1040,32 @@ fn begin_window_drag(_window: &mut Window, _cx: &mut App) {
     _cx.propagate();
 }
 
+fn is_shifted_symbol(key: &str) -> bool {
+    matches!(
+        key,
+        "!" | "@"
+            | "#"
+            | "$"
+            | "%"
+            | "^"
+            | "&"
+            | "*"
+            | "("
+            | ")"
+            | "_"
+            | "+"
+            | "{"
+            | "}"
+            | "|"
+            | ":"
+            | "\""
+            | "<"
+            | ">"
+            | "?"
+            | "~"
+    )
+}
+
 fn keycode_for_key(key: &str) -> Option<u32> {
     let code = match key {
         "a" => 30,
@@ -1089,6 +1119,87 @@ fn keycode_for_key(key: &str) -> Option<u32> {
         "pagedown" => 109,
         "insert" => 110,
         "delete" => 111,
+        // 标点与符号（xkb keysym 名，小写）。
+        "minus" => 12,
+        "equal" => 13,
+        "bracketleft" => 26,
+        "bracketright" => 27,
+        "backslash" => 43,
+        "semicolon" => 39,
+        "apostrophe" => 40,
+        "grave" => 41,
+        "comma" => 51,
+        "period" => 52,
+        "slash" => 53,
+        "exclam" => 2,
+        "at" => 3,
+        "numbersign" => 4,
+        "dollar" => 5,
+        "percent" => 6,
+        "asciicircum" => 7,
+        "ampersand" => 8,
+        "asterisk" => 9,
+        "parenleft" => 10,
+        "parenright" => 11,
+        "underscore" => 12,
+        "plus" => 13,
+        "braceleft" => 26,
+        "braceright" => 27,
+        "bar" => 43,
+        "colon" => 39,
+        "quotedbl" => 40,
+        "less" => 51,
+        "greater" => 52,
+        "question" => 53,
+        "asciitilde" => 41,
+        // 部分平台直接给字符本身而不是 keysym 名。
+        "." => 52,
+        "/" => 53,
+        "-" => 12,
+        "=" => 13,
+        "[" => 26,
+        "]" => 27,
+        "\\" => 43,
+        ";" => 39,
+        "'" => 40,
+        "`" => 41,
+        "," => 51,
+        "!" => 2,
+        "@" => 3,
+        "#" => 4,
+        "$" => 5,
+        "%" => 6,
+        "^" => 7,
+        "&" => 8,
+        "*" => 9,
+        "(" => 10,
+        ")" => 11,
+        "_" => 12,
+        "+" => 13,
+        "{" => 26,
+        "}" => 27,
+        "|" => 43,
+        ":" => 39,
+        "\"" => 40,
+        "<" => 51,
+        ">" => 52,
+        "?" => 53,
+        "~" => 41,
+        "prior" => 104,
+        "next" => 109,
+        "menu" => 127,
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "f11" => 87,
+        "f12" => 88,
         _ => return None,
     };
     Some(code)
@@ -1128,6 +1239,15 @@ fn frame_image(frame: &Frame) -> Option<Arc<RenderImage>> {
 mod tests {
     use super::*;
     use litway_protocol::AppId;
+
+    #[test]
+    fn maps_punctuation_keys() {
+        assert_eq!(keycode_for_key("period"), Some(52));
+        assert_eq!(keycode_for_key("slash"), Some(53));
+        assert_eq!(keycode_for_key("colon"), Some(39));
+        assert_eq!(keycode_for_key("question"), Some(53));
+        assert_eq!(keycode_for_key("f1"), Some(59));
+    }
 
     #[test]
     fn upload_budget_scales_with_window_count() {

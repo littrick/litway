@@ -22,7 +22,7 @@ use litway_protocol::codec::{
     write_control, write_stdio,
 };
 use litway_protocol::{
-    AppConfig, AudioCodec, ClientMsg, Frame, FrameCodec, PROTOCOL_VERSION, ServerMsg,
+    AppConfig, AudioCodec, ClientMsg, Frame, FrameCodec, FrameMeta, PROTOCOL_VERSION, ServerMsg,
 };
 
 /// 连接 server 并完成 Hello/Welcome；返回已握手的 TCP 流。
@@ -65,13 +65,50 @@ pub async fn connect(addr: &str, token: Option<String>) -> anyhow::Result<TcpStr
     }
 }
 
+#[cfg(not(target_env = "musl"))]
+fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<u8>)> {
+    let (tx, mut rx) = mpsc::channel::<(FrameMeta, Vec<u8>)>(120);
+    tokio::spawn(async move {
+        let Some(mut decoder) = H264Decoder::new() else {
+            tracing::warn!("failed to start h264 decoder");
+            return;
+        };
+        while let Some((meta, data)) = rx.recv().await {
+            if let Some(frame) = decoder.decode(&meta, &data) {
+                store_frame(&state, Arc::new(frame));
+            }
+        }
+    });
+    tx
+}
+
+/// 把一帧放入 app/window 的 latest 槽。
+fn store_frame(state: &ClientState, frame: Arc<Frame>) {
+    let slot = state.open(frame.meta.app);
+    slot.latest.store(Some(frame.clone()));
+    if frame.meta.window != 0 {
+        let window = state.window(frame.meta.window).unwrap_or_else(|| {
+            state.open_window(
+                frame.meta.window,
+                frame.meta.app,
+                None,
+                frame.meta.width,
+                frame.meta.height,
+            )
+        });
+        window.record_received(frame.meta.serial);
+        window.latest.store(Some(frame));
+    }
+}
+
 /// 持续读取 server 推送，更新本地 AppStore；连接关闭时返回 `Ok(())`。
 pub async fn read_loop<R>(mut stream: R, state: Arc<ClientState>) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
 {
     #[cfg(not(target_env = "musl"))]
-    let mut decoders: HashMap<litway_protocol::WindowId, H264Decoder> = HashMap::new();
+    let mut decoders: HashMap<litway_protocol::WindowId, mpsc::Sender<(FrameMeta, Vec<u8>)>> =
+        HashMap::new();
     let mut audio_decoder: Option<litway_protocol::opus::OpusDecoder> = None;
     let mut audio_chunks = 0u64;
     loop {
@@ -214,49 +251,34 @@ where
                     bytes = meta.pixel_len,
                     "frame received"
                 );
-                let frame = if meta.codec == FrameCodec::H264 {
+                if meta.codec == FrameCodec::H264 {
                     #[cfg(not(target_env = "musl"))]
                     {
-                        let decoder = match decoders.entry(meta.window) {
+                        let window = meta.window;
+                        let tx = match decoders.entry(window) {
                             Entry::Occupied(entry) => entry.into_mut(),
                             Entry::Vacant(entry) => {
-                                let Some(decoder) = H264Decoder::new() else {
-                                    continue;
-                                };
-                                entry.insert(decoder)
+                                entry.insert(spawn_decode_worker(state.clone()))
                             }
                         };
-                        let Some(decoded) = decoder.decode(&meta, pixels) else {
-                            continue;
-                        };
-                        Arc::new(decoded)
+                        if tx.try_send((meta, pixels.to_vec())).is_err() {
+                            // 解码器跟不上时丢视频，但音频/控制流继续处理。
+                            tracing::warn!(window, "h264 decode queue full");
+                        }
                     }
                     #[cfg(target_env = "musl")]
                     {
                         tracing::warn!(window = meta.window, "h264 frame unsupported on musl");
-                        continue;
                     }
-                } else {
+                    continue;
+                }
+                store_frame(
+                    &state,
                     Arc::new(Frame {
                         meta,
                         pixels: pixels.into(),
-                    })
-                };
-                let slot = state.open(frame.meta.app);
-                slot.latest.store(Some(frame.clone()));
-                if frame.meta.window != 0 {
-                    let window = state.window(frame.meta.window).unwrap_or_else(|| {
-                        state.open_window(
-                            frame.meta.window,
-                            frame.meta.app,
-                            None,
-                            frame.meta.width,
-                            frame.meta.height,
-                        )
-                    });
-                    window.record_received(frame.meta.serial);
-                    window.latest.store(Some(frame));
-                }
+                    }),
+                );
             }
             KIND_AUDIO => {
                 let (codec, data) = split_audio(&framed.body).context("bad audio")?;

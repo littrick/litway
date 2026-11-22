@@ -857,6 +857,9 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
         .then(|| litway_protocol::opus::OpusEncoder::new(96_000))
         .flatten();
     let mut buffer = vec![0u8; AUDIO_CHUNK_BYTES];
+    let mut read_chunks = 0u64;
+    let mut sent_chunks = 0u64;
+    let mut dropped_chunks = 0u64;
     loop {
         tokio::select! {
             _ = tx.closed() => break,
@@ -864,6 +867,7 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
                 if result.is_err() {
                     break;
                 }
+                read_chunks += 1;
                 let event = if let Some(encoder) = encoder.as_mut() {
                     let pcm: Vec<i16> = buffer
                         .as_chunks::<2>()
@@ -888,7 +892,19 @@ async fn capture_audio(tx: mpsc::Sender<WriterEvent>, mut start_rx: mpsc::Receiv
                     }
                 };
                 // 队列满时丢弃这一块，避免音频拖慢画面。
-                let _ = tx.try_send(event);
+                if tx.try_send(event).is_ok() {
+                    sent_chunks += 1;
+                } else {
+                    dropped_chunks += 1;
+                }
+                if read_chunks.is_multiple_of(500) {
+                    tracing::info!(
+                        read_chunks,
+                        sent_chunks,
+                        dropped_chunks,
+                        "audio capture stats"
+                    );
+                }
             }
         }
     }
@@ -1050,6 +1066,7 @@ where
     let mut known: HashMap<AppId, SentState> = HashMap::new();
     // 每个窗口一个 H.264 编码器；按 client 连接独立保存。
     let mut encoders: EncoderMap = Default::default();
+    let mut written_audio = 0u64;
     let mut stdio_closed = false;
     let mut previous_traffic = registry.traffic_snapshot();
     let mut previous_at = Instant::now();
@@ -1071,6 +1088,10 @@ where
                     }
                     Some(WriterEvent::Audio { codec, data }) => {
                         write_audio(&mut writer, codec, &data).await.map_err(io_err)?;
+                        written_audio += 1;
+                        if written_audio.is_multiple_of(500) {
+                            tracing::info!(written_audio, "audio writer stats");
+                        }
                     }
                     None => stdio_closed = true,
                 }

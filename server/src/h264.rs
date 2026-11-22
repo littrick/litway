@@ -56,11 +56,21 @@ impl H264Encoder {
             );
             return None;
         };
+        let (source_width, source_height) = (width, height);
         let (width, height) = even_dimensions(width, height);
         if width == 0 || height == 0 {
             return None;
         }
-        let rgba = crop_to_even(&rgba, width as usize, height as usize, width, height);
+        // 注意：source_* 是输入缓冲区的真实尺寸，必须保留奇数宽度；
+        // 否则 crop_to_even 会误以为无需裁剪，OpenH264 收到长度不符的
+        // RGBA 会直接断言 panic（GPUI 窗口曾被配置成 1483 宽）。
+        let rgba = crop_to_even(
+            &rgba,
+            source_width as usize,
+            source_height as usize,
+            width,
+            height,
+        );
         let source = RgbaSliceU8::new(&rgba, (width as usize, height as usize));
         let yuv = YUVBuffer::from_rgba8_source(source);
         if self.force_keyframe {
@@ -167,5 +177,21 @@ mod tests {
     fn bitrate_scales_with_resolution() {
         assert!(bitrate_for(1280, 720) >= 800_000);
         assert!(bitrate_for(1920, 1080) > bitrate_for(1280, 720));
+    }
+
+    /// 奇数尺寸必须裁到偶数后再交给 OpenH264；否则会触发其
+    /// RGBA 长度断言并 panic（实测 GPUI 窗口 1483x860）。
+    #[test]
+    fn encodes_odd_dimensions_without_panicking() {
+        let Some(mut encoder) = H264Encoder::new(1_000_000) else {
+            return;
+        };
+        let (width, height) = (63u32, 65u32);
+        let pixels = vec![0u8; (width * height * 4) as usize];
+        let (encoded_width, encoded_height, data, _) = encoder
+            .encode(width, height, &pixels, PixelFormat::Argb8888)
+            .expect("odd-size frame should encode");
+        assert_eq!((encoded_width, encoded_height), (62, 64));
+        assert!(!data.is_empty());
     }
 }

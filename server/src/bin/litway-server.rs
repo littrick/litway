@@ -129,7 +129,6 @@ fn gpu_env() -> Vec<(String, String)> {
     .collect();
     if let Some(icd) = software_vulkan_icd(
         env.iter().any(|(key, _)| key == "VK_ICD_FILENAMES"),
-        Path::new("/dev/dri").exists(),
         Path::new(LAVAPIPE_ICD).exists(),
     ) {
         env.push(("VK_ICD_FILENAMES".into(), icd.into()));
@@ -139,13 +138,14 @@ fn gpu_env() -> Vec<(String, String)> {
 
 const LAVAPIPE_ICD: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
 
-/// 未显式指定、没有 DRI 设备、且镜像带 Lavapipe 时，使用软件 Vulkan。
-fn software_vulkan_icd(
-    vk_configured: bool,
-    has_dri: bool,
-    has_lavapipe: bool,
-) -> Option<&'static str> {
-    (!vk_configured && !has_dri && has_lavapipe).then_some(LAVAPIPE_ICD)
+/// 未显式指定且镜像带 Lavapipe 时，默认给 APP 注入软件 Vulkan。
+///
+/// litway compositor 不提供硬件 Vulkan WSI 所需的 dmabuf/presentation
+/// 路径；即使宿主机有 /dev/dri，GPUI/Blade 创建硬件 surface 也会
+/// `ERROR_SURFACE_LOST_KHR`。需要硬件 Vulkan 时显式设置
+/// VK_ICD_FILENAMES 覆盖。
+fn software_vulkan_icd(vk_configured: bool, has_lavapipe: bool) -> Option<&'static str> {
+    (!vk_configured && has_lavapipe).then_some(LAVAPIPE_ICD)
 }
 
 /// 默认 shell：优先用户 SHELL，其次 bash，最后 POSIX sh。
@@ -224,9 +224,8 @@ mod tests {
 
     #[test]
     fn software_vulkan_only_without_explicit_or_dri() {
-        assert_eq!(software_vulkan_icd(false, false, true), Some(LAVAPIPE_ICD));
-        assert_eq!(software_vulkan_icd(true, false, true), None);
-        assert_eq!(software_vulkan_icd(false, true, true), None);
-        assert_eq!(software_vulkan_icd(false, false, false), None);
+        assert_eq!(software_vulkan_icd(false, true), Some(LAVAPIPE_ICD));
+        assert_eq!(software_vulkan_icd(true, true), None);
+        assert_eq!(software_vulkan_icd(false, false), None);
     }
 }

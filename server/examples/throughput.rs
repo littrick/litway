@@ -160,6 +160,7 @@ async fn bench_case(width: u32, height: u32, fps: u16, seconds: f64) -> anyhow::
                     transform: 0,
                     scale: 1,
                     pixel_len: pixel_len as u32,
+                    codec: litway_protocol::FrameCodec::Raw,
                 };
                 app.latest.store(Some(Arc::new(Frame {
                     meta,

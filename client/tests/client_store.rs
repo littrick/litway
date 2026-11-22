@@ -22,6 +22,7 @@ fn frame_meta() -> FrameMeta {
         transform: 0,
         scale: 1,
         pixel_len: 16,
+        codec: litway_protocol::FrameCodec::Raw,
     }
 }
 

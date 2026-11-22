@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use tokio::net::TcpListener;
 
+use litway_protocol::FrameCodec;
 use litway_server::session::SessionManager;
 use litway_server::{AppConfig, AppRegistry, WaylandHandle, start};
 
@@ -46,6 +47,25 @@ struct Cli {
     /// 再回退到 /bin/bash、/bin/sh。
     #[arg(long)]
     default_command: Option<String>,
+
+    /// 视频编码；h264 使用低延迟 OpenH264，raw 为调试兜底。
+    #[arg(long, value_enum, default_value = "h264")]
+    video_codec: VideoCodecArg,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VideoCodecArg {
+    Raw,
+    H264,
+}
+
+impl VideoCodecArg {
+    fn to_codec(self) -> FrameCodec {
+        match self {
+            Self::Raw => FrameCodec::Raw,
+            Self::H264 => FrameCodec::H264,
+        }
+    }
 }
 
 fn server_runtime_dir() -> Result<PathBuf> {
@@ -87,6 +107,7 @@ fn start_wayland(cli: &Cli) -> Result<(WaylandHandle, Arc<AppRegistry>, PathBuf,
     let runtime_dir = server_runtime_dir()?;
     let (listener, socket_path) = bind_wayland(&runtime_dir, &cli.socket_name)?;
     let registry = Arc::new(AppRegistry::new());
+    registry.set_video_codec(cli.video_codec.to_codec());
     let config = AppConfig {
         width: cli.width,
         height: cli.height,

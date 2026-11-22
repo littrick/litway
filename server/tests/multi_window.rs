@@ -25,6 +25,7 @@ fn frame(app: u64, window: WindowId, serial: u64) -> Frame {
             transform: 0,
             scale: 1,
             pixel_len: 16,
+            codec: litway_protocol::FrameCodec::Raw,
         },
         pixels: vec![serial as u8; 16].into(),
     }

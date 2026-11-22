@@ -141,6 +141,7 @@ fn frame_meta(width: u32, height: u32) -> FrameMeta {
         transform: 0,
         scale: 1,
         pixel_len: width * height * 4,
+        codec: FrameCodec::Raw,
     }
 }
 

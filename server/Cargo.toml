@@ -17,6 +17,9 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 wayland-protocols = { version = "0.32", features = ["server"] }
 wayland-server = "0.31"
 
+[target.'cfg(not(target_env = "musl"))'.dependencies]
+openh264 = "0.9"
+
 [dev-dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }

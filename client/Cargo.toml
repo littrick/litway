@@ -17,6 +17,9 @@ tracing = "0.1"
 tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
+[target.'cfg(not(target_env = "musl"))'.dependencies]
+openh264 = "0.9"
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", features = ["term"] }
 

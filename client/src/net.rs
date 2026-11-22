@@ -1,5 +1,9 @@
 //! TCP 连接与 Hello/Welcome 握手。
 
+#[cfg(not(target_env = "musl"))]
+use std::collections::HashMap;
+#[cfg(not(target_env = "musl"))]
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,13 +13,15 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+#[cfg(not(target_env = "musl"))]
+use crate::h264::H264Decoder;
 use crate::store::{ClientState, WindowRequest};
 use litway_protocol::codec::{
     CodecError, KIND_AUDIO, KIND_CONTROL, KIND_FRAME, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR,
     STDIO_STDIN, STDIO_STDOUT, decode_control, read_framed, split_frame, split_stdio,
     write_control, write_stdio,
 };
-use litway_protocol::{AppConfig, ClientMsg, Frame, PROTOCOL_VERSION, ServerMsg};
+use litway_protocol::{AppConfig, ClientMsg, Frame, FrameCodec, PROTOCOL_VERSION, ServerMsg};
 
 /// 连接 server 并完成 Hello/Welcome；返回已握手的 TCP 流。
 pub async fn connect(addr: &str, token: Option<String>) -> anyhow::Result<TcpStream> {
@@ -62,6 +68,8 @@ pub async fn read_loop<R>(mut stream: R, state: Arc<ClientState>) -> anyhow::Res
 where
     R: AsyncRead + Unpin,
 {
+    #[cfg(not(target_env = "musl"))]
+    let mut decoders: HashMap<litway_protocol::WindowId, H264Decoder> = HashMap::new();
     loop {
         let framed = match read_framed(&mut stream, MAX_FRAME_BYTES).await {
             Ok(framed) => framed,
@@ -132,6 +140,8 @@ where
                     }
                     ServerMsg::WindowClosed { window } => {
                         state.remove_window(window);
+                        #[cfg(not(target_env = "musl"))]
+                        decoders.remove(&window);
                     }
                     ServerMsg::WindowMinimize { window } => {
                         if let Some(slot) = state.window(window) {
@@ -200,10 +210,34 @@ where
                     bytes = meta.pixel_len,
                     "frame received"
                 );
-                let frame = Arc::new(Frame {
-                    meta,
-                    pixels: pixels.into(),
-                });
+                let frame = if meta.codec == FrameCodec::H264 {
+                    #[cfg(not(target_env = "musl"))]
+                    {
+                        let decoder = match decoders.entry(meta.window) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let Some(decoder) = H264Decoder::new() else {
+                                    continue;
+                                };
+                                entry.insert(decoder)
+                            }
+                        };
+                        let Some(decoded) = decoder.decode(&meta, pixels) else {
+                            continue;
+                        };
+                        Arc::new(decoded)
+                    }
+                    #[cfg(target_env = "musl")]
+                    {
+                        tracing::warn!(window = meta.window, "h264 frame unsupported on musl");
+                        continue;
+                    }
+                } else {
+                    Arc::new(Frame {
+                        meta,
+                        pixels: pixels.into(),
+                    })
+                };
                 let slot = state.open(frame.meta.app);
                 slot.latest.store(Some(frame.clone()));
                 if frame.meta.window != 0 {

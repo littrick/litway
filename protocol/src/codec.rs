@@ -225,6 +225,17 @@ pub fn validate_frame_meta(meta: &FrameMeta) -> Result<u64, CodecError> {
         });
     }
 
+    if meta.codec == super::FrameCodec::H264 {
+        let len = meta.pixel_len as u64;
+        if len > 0 && len <= (MAX_FRAME_BYTES - FRAME_HEADER_SLACK) as u64 {
+            return Ok(len);
+        }
+        return Err(CodecError::FrameTooLarge {
+            pixel_len: len,
+            max: MAX_FRAME_BYTES,
+        });
+    }
+
     let expected = (meta.width as u64)
         .checked_mul(meta.height as u64)
         .and_then(|n| n.checked_mul(meta.format.bytes_per_pixel() as u64))

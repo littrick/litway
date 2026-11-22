@@ -27,6 +27,7 @@ fn frame(format: PixelFormat, pixels: Vec<u8>) -> Frame {
             transform: 0,
             scale: 1,
             pixel_len: 16,
+            codec: litway_protocol::FrameCodec::Raw,
         },
         pixels: pixels.into(),
     }

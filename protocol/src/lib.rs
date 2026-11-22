@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -394,6 +394,16 @@ pub enum ErrorCode {
     Internal = 5,
 }
 
+/// 帧负载格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FrameCodec {
+    /// 原始像素，由 `format` 描述。
+    #[default]
+    Raw = 0,
+    /// H.264 Annex B 字节流；`width`/`height` 为编码尺寸。
+    H264 = 1,
+}
+
 /// Supported `wl_shm` formats (32-bit, little-endian hosts only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -425,8 +435,10 @@ pub struct FrameMeta {
     pub transform: u8,
     /// `wl_surface` buffer scale; demo assumes 1.
     pub scale: u8,
-    /// Must equal `width * height * 4`.
+    /// Raw 帧必须等于 `width * height * 4`；H264 为编码字节数。
     pub pixel_len: u32,
+    /// 像素格式或编码格式。
+    pub codec: FrameCodec,
 }
 
 /// client 本地控制 socket 的请求。

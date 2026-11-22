@@ -84,6 +84,7 @@ fn seed_registry(registry: &AppRegistry) {
         transform: 0,
         scale: 1,
         pixel_len: 64,
+        codec: litway_protocol::FrameCodec::Raw,
     };
     app.latest.store(Some(Arc::new(Frame {
         meta,

@@ -45,6 +45,7 @@ fn xrgb_frame(app: AppId, serial: u64, width: u32, height: u32, pixels: Vec<u8>)
             transform: 0,
             scale: 1,
             pixel_len,
+            codec: litway_protocol::FrameCodec::Raw,
         },
         pixels: pixels.into(),
     }

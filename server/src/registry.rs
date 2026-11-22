@@ -12,7 +12,9 @@ use tokio::sync::watch;
 
 use crate::compositor::CompositorCmd;
 use crate::traffic::TrafficCounters;
-use litway_protocol::{AppId, AppMetrics, Metrics, SessionMetrics, WindowId, WindowMetrics};
+use litway_protocol::{
+    AppId, AppMetrics, FrameCodec, Metrics, SessionMetrics, WindowId, WindowMetrics,
+};
 
 /// server 内部 client 标识；每个 TCP 连接一个。
 pub type SessionId = u64;
@@ -200,6 +202,7 @@ pub struct AppRegistry {
     epoch: watch::Sender<u64>,
     pub traffic: Arc<TrafficCounters>,
     sessions: Mutex<BTreeMap<SessionId, Arc<SessionTrafficCounters>>>,
+    video_codec: Mutex<FrameCodec>,
 }
 
 impl AppRegistry {
@@ -212,6 +215,7 @@ impl AppRegistry {
             epoch,
             traffic: Arc::new(TrafficCounters::default()),
             sessions: Mutex::new(BTreeMap::new()),
+            video_codec: Mutex::new(FrameCodec::Raw),
         }
     }
 
@@ -222,6 +226,14 @@ impl AppRegistry {
 
     pub fn alloc_window_id(&self) -> WindowId {
         self.next_window.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub fn set_video_codec(&self, codec: FrameCodec) {
+        *self.video_codec.lock().expect("video codec poisoned") = codec;
+    }
+
+    pub fn video_codec(&self) -> FrameCodec {
+        *self.video_codec.lock().expect("video codec poisoned")
     }
 
     pub fn traffic_snapshot(&self) -> litway_protocol::Traffic {

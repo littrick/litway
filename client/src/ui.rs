@@ -37,14 +37,13 @@ const TITLE_BUTTON_SIZE: f32 = 30.0;
 /// 标题栏控制按钮图标的绘制区域。
 const TITLE_ICON_SIZE: f32 = 16.0;
 
-/// 单个窗口两次上传图像的最小间隔。
-const MIN_UPLOAD_INTERVAL: Duration = Duration::from_millis(100);
+/// 单个窗口两次上传图像的最小间隔；单窗口最高 60fps，降低显示延迟。
+const MIN_UPLOAD_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// 所有窗口共享的 GPU 上传预算：约 60 次/秒。
 ///
-/// 每个 RenderImage 都会在 GPUI atlas 里分配纹理；窗口很多时如果仍按
-/// 每个窗口 10fps 上传，纹理创建速率会线性增长并拖垮 GPU。
-/// 用 `窗口数 × 16.7ms` 作为单窗口间隔，使总上传速率保持在 60/s 左右。
+/// 每个 RenderImage 都会在 GPUI atlas 里分配纹理；窗口多时用
+/// `窗口数 × 16.7ms` 作为单窗口间隔，使总上传速率保持在 60/s 左右。
 const UPLOAD_BUDGET_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// 远端画面最小尺寸。
@@ -274,7 +273,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                     }
                 }
 
-                gpui::Timer::after(Duration::from_millis(100)).await;
+                gpui::Timer::after(Duration::from_millis(16)).await;
             }
         })
         .detach();
@@ -1273,7 +1272,7 @@ mod tests {
 
     #[test]
     fn upload_budget_scales_with_window_count() {
-        // 单窗口仍保持 10fps；窗口变多后总上传速率封顶在约 60/s。
+        // 单窗口最高 60fps；窗口变多后总上传速率封顶在约 60/s。
         assert_eq!(upload_interval(0), MIN_UPLOAD_INTERVAL);
         assert_eq!(upload_interval(1), MIN_UPLOAD_INTERVAL);
         assert_eq!(upload_interval(10), UPLOAD_BUDGET_INTERVAL * 10);
@@ -1292,6 +1291,7 @@ mod tests {
                 transform: 0,
                 scale: 1,
                 pixel_len: 4,
+                codec: litway_protocol::FrameCodec::Raw,
             },
             pixels: vec![1, 2, 3, 0].into(),
         };

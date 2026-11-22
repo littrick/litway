@@ -24,6 +24,13 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::compositor::CompositorCmd;
+#[cfg(not(target_env = "musl"))]
+use crate::h264::{H264Encoder, bitrate_for, encoded_meta};
+
+#[cfg(not(target_env = "musl"))]
+type EncoderMap = HashMap<WindowId, Option<H264Encoder>>;
+#[cfg(target_env = "musl")]
+type EncoderMap = ();
 use crate::metrics;
 use crate::registry::{
     AppConfig, AppMeta, AppRegistry, AppState, Frame, SessionId, SessionTrafficCounters,
@@ -31,6 +38,8 @@ use crate::registry::{
 };
 use crate::session::SessionManager;
 use crate::traffic::TrafficCounters;
+#[cfg(not(target_env = "musl"))]
+use litway_protocol::FrameCodec;
 use litway_protocol::codec::{
     AUDIO_CHUNK_BYTES, CodecError, KIND_CONTROL, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR,
     STDIO_STDIN, STDIO_STDOUT, decode_control, read_framed, split_stdio, write_audio,
@@ -950,6 +959,57 @@ struct WindowSent {
     height: u32,
 }
 
+/// 按 server 配置发送原始帧或 H.264 编码帧。
+///
+/// 返回 false 表示编码器跳过了这一帧（没有数据可发）。
+#[cfg(not(target_env = "musl"))]
+async fn send_video_frame<W>(
+    writer: &mut W,
+    registry: &AppRegistry,
+    encoders: &mut EncoderMap,
+    frame: &Frame,
+) -> io::Result<bool>
+where
+    W: AsyncWrite + Unpin,
+{
+    if registry.video_codec() == FrameCodec::H264 && frame.meta.window != 0 {
+        let width = frame.meta.width;
+        let height = frame.meta.height;
+        let encoder = encoders
+            .entry(frame.meta.window)
+            .or_insert_with(|| H264Encoder::new(bitrate_for(width, height)));
+        if let Some(encoder) = encoder.as_mut()
+            && let Some((width, height, data, _keyframe)) =
+                encoder.encode(width, height, &frame.pixels, frame.meta.format)
+        {
+            let meta = encoded_meta(&frame.meta, width, height, data.len());
+            write_frame(writer, &meta, &data).await.map_err(io_err)?;
+            return Ok(true);
+        }
+    }
+    write_frame(writer, &frame.meta, &frame.pixels)
+        .await
+        .map_err(io_err)?;
+    Ok(true)
+}
+
+#[cfg(target_env = "musl")]
+async fn send_video_frame<W>(
+    writer: &mut W,
+    _registry: &AppRegistry,
+    _encoders: &mut EncoderMap,
+    frame: &Frame,
+) -> io::Result<bool>
+where
+    W: AsyncWrite + Unpin,
+{
+    // 静态 musl server 不带 OpenH264，回退到 raw。
+    write_frame(writer, &frame.meta, &frame.pixels)
+        .await
+        .map_err(io_err)?;
+    Ok(true)
+}
+
 async fn writer_loop<W>(
     mut writer: W,
     registry: Arc<AppRegistry>,
@@ -963,6 +1023,8 @@ where
 {
     tracing::info!("tcp writer started");
     let mut known: HashMap<AppId, SentState> = HashMap::new();
+    // 每个窗口一个 H.264 编码器；按 client 连接独立保存。
+    let mut encoders: EncoderMap = Default::default();
     let mut stdio_closed = false;
     let mut previous_traffic = registry.traffic_snapshot();
     let mut previous_at = Instant::now();
@@ -970,7 +1032,7 @@ where
     let mut previous_metrics_at = Instant::now();
     let mut traffic_tick = interval(Duration::from_secs(2));
     traffic_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    scan_and_send(&mut writer, &registry, client_id, &mut known).await?;
+    scan_and_send(&mut writer, &registry, client_id, &mut known, &mut encoders).await?;
 
     loop {
         tokio::select! {
@@ -1026,7 +1088,7 @@ where
                 if changed.is_err() {
                     break;
                 }
-                scan_and_send(&mut writer, &registry, client_id, &mut known).await?;
+                scan_and_send(&mut writer, &registry, client_id, &mut known, &mut encoders).await?;
             }
         }
     }
@@ -1093,6 +1155,7 @@ async fn scan_and_send<W>(
     registry: &AppRegistry,
     client_id: SessionId,
     known: &mut HashMap<AppId, SentState>,
+    encoders: &mut EncoderMap,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -1144,9 +1207,7 @@ where
                 if windows.is_empty()
                     && let Some(frame) = &latest
                 {
-                    write_frame(writer, &frame.meta, &frame.pixels)
-                        .await
-                        .map_err(io_err)?;
+                    send_video_frame(writer, registry, encoders, frame).await?;
                 }
             }
             Some(sent) => {
@@ -1178,9 +1239,7 @@ where
                 if windows.is_empty()
                     && let Some(frame) = latest.as_ref().filter(|_| serial > sent.serial)
                 {
-                    write_frame(writer, &frame.meta, &frame.pixels)
-                        .await
-                        .map_err(io_err)?;
+                    send_video_frame(writer, registry, encoders, frame).await?;
                 }
                 for window_id in sent.windows.keys() {
                     if !windows.iter().any(|window| window.id == *window_id) {
@@ -1227,10 +1286,9 @@ where
                     )
                     .await
                     .map_err(io_err)?;
-                    if let Some(frame) = &window_latest {
-                        write_frame(writer, &frame.meta, &frame.pixels)
-                            .await
-                            .map_err(io_err)?;
+                    if let Some(frame) = &window_latest
+                        && send_video_frame(writer, registry, encoders, frame).await?
+                    {
                         window.metrics.record_write();
                     }
                 }
@@ -1260,10 +1318,8 @@ where
                     }
                     if window_serial > previous.serial
                         && let Some(frame) = &window_latest
+                        && send_video_frame(writer, registry, encoders, frame).await?
                     {
-                        write_frame(writer, &frame.meta, &frame.pixels)
-                            .await
-                            .map_err(io_err)?;
                         window.metrics.record_write();
                     }
                 }

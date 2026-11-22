@@ -300,6 +300,7 @@ pub(super) fn publish_pending(
         transform: pending.transform,
         scale: pending.scale,
         pixel_len: pending.pixels.len() as u32,
+        codec: litway_protocol::FrameCodec::Raw,
     };
     tracing::debug!(
         app = state.app_id,

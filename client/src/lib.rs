@@ -4,6 +4,8 @@
 
 pub mod audio;
 pub mod control;
+#[cfg(not(target_env = "musl"))]
+pub mod h264;
 pub mod net;
 pub mod png;
 pub mod store;

@@ -1,0 +1,13 @@
+[package]
+name = "litway-demo"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gpui_demo"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.2.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

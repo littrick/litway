@@ -3315,6 +3315,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "litway-demo"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "litway-e2e"
 version = "0.1.0"
 dependencies = [

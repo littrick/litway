@@ -1,5 +1,5 @@
 [workspace]
-members = ["protocol", "server", "client", "e2e"]
+members = ["protocol", "server", "client", "e2e", "demo_app"]
 resolver = "2"
 
 [workspace.package]

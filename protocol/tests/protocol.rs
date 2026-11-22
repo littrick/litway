@@ -53,6 +53,11 @@ fn client_msgs() -> Vec<ClientMsg> {
             width: 800,
             height: 600,
         },
+        ClientMsg::PointerAxis {
+            window: 1,
+            axis: 0,
+            value: -15.0,
+        },
         ClientMsg::CloseWindow { window: 1 },
         ClientMsg::ListApps,
         ClientMsg::GetTraffic,

@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, ImageSource, IntoElement, KeyDownEvent,
     KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
-    Pixels, Point, Render, RenderImage, ResizeEdge, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, canvas, div,
-    img, point, prelude::*, px, rgb, size,
+    Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta, ScrollWheelEvent, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations, WindowHandle,
+    WindowOptions, canvas, div, img, point, prelude::*, px, rgb, size,
 };
 use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId, format_latency, format_rate};
 
@@ -610,6 +610,25 @@ impl WindowView {
         self.state.send_input(msg);
     }
 
+    fn scroll(&self, event: &ScrollWheelEvent) {
+        // GPUI Wayland 会把 axis 值乘 3 变成像素，且 ScrollDelta 的正负
+        // 与 Wayland axis 相反；这里换算回 wl_pointer.axis 的值。
+        let (x, y) = match event.delta {
+            ScrollDelta::Pixels(delta) => (-f32::from(delta.x) / 3.0, -f32::from(delta.y) / 3.0),
+            ScrollDelta::Lines(delta) => (-delta.x * 5.0, -delta.y * 5.0),
+        };
+        tracing::debug!(x, y, "forward scroll");
+        for (axis, value) in [(0u8, y), (1u8, x)] {
+            if value.abs() > 0.01 {
+                self.state.send_input(ClientMsg::PointerAxis {
+                    window: self.window,
+                    axis,
+                    value,
+                });
+            }
+        }
+    }
+
     fn request_close(&mut self, window: &mut Window) {
         // 把关闭请求转给远端 APP，并真正移除本地窗口。
         // GPUI 返回后由 run() 等新窗口再重启。
@@ -806,6 +825,9 @@ impl Render for WindowView {
                             .justify_center()
                             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
                                 this.pointer(event.position, None, false);
+                            }))
+                            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, _| {
+                                this.scroll(event);
                             }))
                             .on_mouse_down(
                                 MouseButton::Left,

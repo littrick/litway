@@ -528,6 +528,22 @@ where
                     );
                 }
             }
+            ClientMsg::PointerAxis {
+                window,
+                axis,
+                value,
+            } => {
+                if let Some(sessions) = &sessions {
+                    sessions.send_cmd(
+                        client_id,
+                        CompositorCmd::PointerAxis {
+                            window,
+                            axis,
+                            value,
+                        },
+                    );
+                }
+            }
             ClientMsg::Configure {
                 app,
                 width,

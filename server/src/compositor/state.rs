@@ -132,6 +132,11 @@ impl CompositorState {
                 pressed,
                 modifiers,
             } => self.key_event(window, keycode, pressed, modifiers),
+            CompositorCmd::PointerAxis {
+                window,
+                axis,
+                value,
+            } => self.pointer_axis(window, axis, value),
             CompositorCmd::ApplyWindowConfig {
                 window,
                 width,
@@ -252,25 +257,20 @@ impl CompositorState {
         tracing::info!(window, app = app.id, width, height, fps, "应用窗口配置");
     }
 
-    fn pointer_motion(
+    /// 确保 pointer focus 在目标 window，按 Wayland 要求先 leave 再 enter。
+    fn ensure_pointer_focus(
         &self,
         window: litway_protocol::WindowId,
         x: f32,
         y: f32,
-        button: Option<(u32, bool)>,
-    ) {
-        let Some((app_id, surface)) = self
+    ) -> Option<(AppId, wl_pointer::WlPointer)> {
+        let (app_id, surface) = self
             .window_surfaces
             .lock()
             .expect("window surfaces poisoned")
             .get(&window)
-            .cloned()
-        else {
-            return;
-        };
+            .cloned()?;
         let serial = self.next_configure_serial();
-        // Wayland 要求切换 surface 前先给旧 surface 发 leave；否则 Qt 等
-        // 客户端会报 "wl_pointer.enter before leave"。
         let previous = *self.pointer_focus.lock().expect("pointer focus poisoned");
         if previous != Some((app_id, window)) {
             if let Some((old_app, old_window)) = previous {
@@ -291,23 +291,28 @@ impl CompositorState {
                 }
             }
             let mut apps = self.apps.lock().expect("app handles poisoned");
-            let Some(handles) = apps.get_mut(&app_id) else {
-                return;
-            };
-            let Some(pointer) = &handles.pointer else {
-                return;
-            };
+            let handles = apps.get_mut(&app_id)?;
+            let pointer = handles.pointer.as_ref()?;
             pointer.enter(serial, &surface, x as f64, y as f64);
             handles.pointer_window = Some(window);
             *self.pointer_focus.lock().expect("pointer focus poisoned") = Some((app_id, window));
         }
-        let mut apps = self.apps.lock().expect("app handles poisoned");
-        let Some(handles) = apps.get_mut(&app_id) else {
+        let apps = self.apps.lock().expect("app handles poisoned");
+        let pointer = apps.get(&app_id)?.pointer.clone()?;
+        Some((app_id, pointer))
+    }
+
+    fn pointer_motion(
+        &self,
+        window: litway_protocol::WindowId,
+        x: f32,
+        y: f32,
+        button: Option<(u32, bool)>,
+    ) {
+        let Some((app_id, pointer)) = self.ensure_pointer_focus(window, x, y) else {
             return;
         };
-        let Some(pointer) = &handles.pointer else {
-            return;
-        };
+        let serial = self.next_configure_serial();
         pointer.motion(0, x as f64, y as f64);
         if let Some((button, pressed)) = button {
             let state = if pressed {
@@ -326,6 +331,29 @@ impl CompositorState {
             ?button,
             "injected pointer input"
         );
+    }
+
+    fn pointer_axis(&self, window: litway_protocol::WindowId, axis: u8, value: f32) {
+        let Some((app_id, pointer)) = self.ensure_pointer_focus(window, 0.0, 0.0) else {
+            return;
+        };
+        let axis = if axis == 0 {
+            wl_pointer::Axis::VerticalScroll
+        } else {
+            wl_pointer::Axis::HorizontalScroll
+        };
+        // GPUI 等客户端在 axis_source=Wheel 时忽略连续 axis，只处理
+        // axis_discrete；因此同时发送离散 notch 和连续值。
+        let notches = (value / 15.0).round() as i32;
+        let notches = if notches == 0 && value != 0.0 {
+            value.signum() as i32
+        } else {
+            notches
+        };
+        pointer.axis_discrete(axis, notches);
+        pointer.axis(0, axis, value as f64);
+        pointer.frame();
+        tracing::debug!(window, app = app_id, ?axis, value, "injected pointer axis");
     }
 
     /// 把 registry 里的新配置通知到 output/toplevel；fps 由 timer 每 tick 读取。

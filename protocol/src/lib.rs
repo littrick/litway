@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -113,6 +113,12 @@ pub enum ClientMsg {
         keycode: u32,
         pressed: bool,
         modifiers: u32,
+    },
+    /// 滚轮：axis 0=垂直，1=水平；value 为 Wayland axis 值。
+    PointerAxis {
+        window: WindowId,
+        axis: u8,
+        value: f32,
     },
     /// Suggest a size/fps for an app. The app may ignore it.
     Configure {

@@ -61,6 +61,11 @@ pub enum CompositorCmd {
         pressed: bool,
         modifiers: u32,
     },
+    PointerAxis {
+        window: litway_protocol::WindowId,
+        axis: u8,
+        value: f32,
+    },
     ApplyWindowConfig {
         window: litway_protocol::WindowId,
         width: u32,

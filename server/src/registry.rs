@@ -55,6 +55,7 @@ impl WindowMetricsCounters {
 pub enum WindowRequest {
     Minimize,
     Maximize(bool),
+    Move,
 }
 
 /// 单个 toplevel 窗口的可变状态。

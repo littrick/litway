@@ -88,6 +88,7 @@ fn server_msgs() -> Vec<ServerMsg> {
             window: 1,
             maximized: true,
         },
+        ServerMsg::WindowMove { window: 1 },
         ServerMsg::Apps {
             apps: vec![AppSummary {
                 app: 1,

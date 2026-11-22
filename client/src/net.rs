@@ -143,6 +143,11 @@ where
                             slot.push_request(WindowRequest::Maximize(maximized));
                         }
                     }
+                    ServerMsg::WindowMove { window } => {
+                        if let Some(slot) = state.window(window) {
+                            slot.push_request(WindowRequest::Move);
+                        }
+                    }
                     ServerMsg::AppClosed { app } => {
                         state.remove(app);
                         state.remove_app_windows(app);

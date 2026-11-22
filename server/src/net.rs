@@ -1139,6 +1139,7 @@ where
                         window: window.id,
                         maximized,
                     },
+                    WindowRequest::Move => ServerMsg::WindowMove { window: window.id },
                 };
                 write_control(writer, &message).await.map_err(io_err)?;
             }

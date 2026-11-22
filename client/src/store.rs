@@ -33,6 +33,7 @@ impl AppSlot {
 pub enum WindowRequest {
     Minimize,
     Maximize(bool),
+    Move,
 }
 
 /// 单个 toplevel 窗口在 client 侧的状态。

@@ -258,6 +258,16 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
             }
             // headless compositor 没有自己的窗口管理 UI；把 APP 的
             // 最小化/最大化请求转发给 client 的本地窗口。
+            // APP 拖动自身标题栏/菜单栏时请求 move；headless compositor
+            // 无法移动远端 surface，转给 client 移动本地窗口。
+            xdg_toplevel::Request::Move { .. } => {
+                if let Some(window) = app.window(data.window) {
+                    window.push_request(WindowRequest::Move);
+                    if let Some(registry) = &data.registry {
+                        registry.bump();
+                    }
+                }
+            }
             xdg_toplevel::Request::SetMinimized => {
                 if let Some(window) = app.window(data.window) {
                     window.push_request(WindowRequest::Minimize);

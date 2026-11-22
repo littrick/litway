@@ -240,6 +240,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                                     WindowRequest::Maximize(maximized) => {
                                         set_maximized(window, maximized)
                                     }
+                                    WindowRequest::Move => window.start_window_move(),
                                 }
                             }
                             let mut changed = view.refresh(Some(window), upload_interval);

@@ -84,6 +84,20 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 优先继承 server 进程已有的 XDG 目录；未设置或不可用时使用 fallback。
+fn app_xdg_dir(key: &str, fallback: PathBuf) -> io::Result<PathBuf> {
+    if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        if path.is_absolute() && std::fs::create_dir_all(&path).is_ok() {
+            tracing::debug!(key, path = %path.display(), "APP 继承 XDG 目录");
+            return Ok(path);
+        }
+    }
+    std::fs::create_dir_all(&fallback)?;
+    tracing::debug!(key, path = %fallback.display(), "APP 使用临时 XDG 目录");
+    Ok(fallback)
+}
+
 /// 启动结果：child 加上可选的 PTY master。
 pub struct Spawned {
     pub child: tokio::process::Child,
@@ -100,11 +114,20 @@ pub async fn spawn(spec: &SandboxSpec, tty: Option<TerminalSize>) -> io::Result<
 
     let program = resolve_program(&spec.command[0])
         .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?;
+    // Chromium/Edge 没有 --user-data-dir 对应的环境变量，但默认 profile
+    // 会落在 XDG_CONFIG_HOME 下。优先继承 server 启动时的 XDG 目录；
+    // 没有时再退回到该 session 的临时目录。
+    let config_home = app_xdg_dir("XDG_CONFIG_HOME", spec.runtime_dir.join("config"))?;
+    let cache_home = app_xdg_dir("XDG_CACHE_HOME", spec.runtime_dir.join("cache"))?;
+    let data_home = app_xdg_dir("XDG_DATA_HOME", spec.runtime_dir.join("data"))?;
     let mut command = tokio::process::Command::new(program);
     command.args(&spec.command[1..]);
     command.env_clear();
     command
         .env("XDG_RUNTIME_DIR", &spec.runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env("XDG_DATA_HOME", &data_home)
         .env("WAYLAND_DISPLAY", &spec.wayland_display)
         // Chromium/Edge 等按 XDG_SESSION_TYPE 选择 ozone 后端；没有这个
         // 变量时即使 WAYLAND_DISPLAY 存在也会默认走 X11。

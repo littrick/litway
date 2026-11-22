@@ -106,6 +106,12 @@ pub async fn spawn(spec: &SandboxSpec, tty: Option<TerminalSize>) -> io::Result<
     command
         .env("XDG_RUNTIME_DIR", &spec.runtime_dir)
         .env("WAYLAND_DISPLAY", &spec.wayland_display)
+        // Chromium/Edge 等按 XDG_SESSION_TYPE 选择 ozone 后端；没有这个
+        // 变量时即使 WAYLAND_DISPLAY 存在也会默认走 X11。
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("XDG_CURRENT_DESKTOP", "litway")
+        .env("XDG_SESSION_DESKTOP", "litway")
+        .env("DESKTOP_SESSION", "litway")
         .env("HOME", "/tmp")
         .env("TMPDIR", "/tmp")
         .env("PATH", APP_PATH);

@@ -369,7 +369,23 @@ impl DemoView {
         cx.notify();
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // APP 侧窗口控制快捷键，和 HUD 按钮等价。
+        match event.keystroke.key.as_str() {
+            "F5" => {
+                window.zoom_window();
+                return;
+            }
+            "F6" => {
+                window.toggle_fullscreen();
+                return;
+            }
+            "F7" => {
+                window.minimize_window();
+                return;
+            }
+            _ => {}
+        }
         if event.keystroke.modifiers.control || event.keystroke.modifiers.alt {
             return;
         }
@@ -513,7 +529,11 @@ impl Render for DemoView {
             .overflow_hidden()
             .bg(rgb(0x101820))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_key(event, cx)))
+            .on_key_down(
+                cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    this.on_key(event, window, cx)
+                }),
+            )
             .child(
                 div()
                     .absolute()
@@ -571,10 +591,22 @@ impl Render for DemoView {
                         if playing { "playing" } else { "paused" }
                     )))
                     .child(div().text_size(px(12.)).text_color(dim).child(format!(
-                                "audio socket: {}",
-                                std::env::var("PULSE_SERVER")
-                                    .unwrap_or_else(|_| "default PulseAudio".into())
-                            )))
+                            "audio socket: {}",
+                            std::env::var("PULSE_SERVER")
+                                .unwrap_or_else(|_| "default PulseAudio".into())
+                        )))
+                    .child(div().text_size(px(12.)).text_color(dim).child(format!(
+                        "app window: {}×{} · {}",
+                        f32::from(window.bounds().size.width) as u32,
+                        f32::from(window.bounds().size.height) as u32,
+                        if window.is_fullscreen() {
+                            "fullscreen"
+                        } else if window.is_maximized() {
+                            "maximized"
+                        } else {
+                            "normal"
+                        }
+                    )))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -742,6 +774,64 @@ impl Render for DemoView {
                             } else {
                                 "Audio: Paused"
                             }),
+                    )
+                    // APP 侧窗口控制：向 litway compositor 发 xdg_toplevel
+                    // 请求，再由 server 透传给 client 的本地窗口。
+                    .child(
+                        div()
+                            .id("hud-app-max")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded_md()
+                            .bg(rgb(0x1d2b45))
+                            .border_1()
+                            .border_color(border)
+                            .text_color(text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|_, _: &ClickEvent, window, _| {
+                                window.zoom_window();
+                            }))
+                            .child(if window.is_maximized() {
+                                "App max ✓"
+                            } else {
+                                "App max"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("hud-app-fullscreen")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded_md()
+                            .bg(rgb(0x1d2b45))
+                            .border_1()
+                            .border_color(border)
+                            .text_color(text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|_, _: &ClickEvent, window, _| {
+                                window.toggle_fullscreen();
+                            }))
+                            .child(if window.is_fullscreen() {
+                                "App full ✓"
+                            } else {
+                                "App full"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("hud-app-minimize")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded_md()
+                            .bg(rgb(0x1d2b45))
+                            .border_1()
+                            .border_color(border)
+                            .text_color(text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|_, _: &ClickEvent, window, _| {
+                                window.minimize_window();
+                            }))
+                            .child("App min"),
                     ),
             )
     }

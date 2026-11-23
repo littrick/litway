@@ -34,6 +34,11 @@ started with 1 window(s)
 | 文字输入框 | 点击后输入（窗口创建时已自动聚焦） |
 | Audio 按钮 | 播放 / 暂停（暂停时输出静音，stream 保持） |
 | 音量条 | 0–100%，按住拖动实时改变正弦幅度 |
+| App max / App full / App min | APP 侧窗口控制：从 APP 发起 xdg_toplevel 最大化/真全屏/最小化；server 透传给 client，client 应用后回报实际状态，server 再 configure 回 APP |
+
+快捷键：`F5` 最大化、`F6` 真全屏、`F7` 最小化（和 HUD 按钮等价）。
+HUD 的 `app window` 显示 APP 自己收到的窗口状态，可用来验证
+APP → server → client → server → APP 的双向同步。
 
 ## 构建
 

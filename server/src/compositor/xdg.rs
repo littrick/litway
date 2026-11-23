@@ -11,7 +11,7 @@ use wayland_protocols::xdg::shell::server::{
 use wayland_server::protocol::wl_surface;
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
-use crate::registry::{AppRegistry, WindowRequest};
+use crate::registry::{AppRegistry, WindowRequest, WindowSyncState};
 use litway_protocol::{AppId, WindowId};
 
 use super::state::{AppClientData, CompositorState};
@@ -270,6 +270,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
             }
             xdg_toplevel::Request::SetMinimized => {
                 if let Some(window) = app.window(data.window) {
+                    let mut requested = window.requested();
+                    requested.minimized = true;
+                    window.set_requested(requested);
                     window.push_request(WindowRequest::Minimize);
                     if let Some(registry) = &data.registry {
                         registry.bump();
@@ -278,8 +281,14 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
             }
             xdg_toplevel::Request::SetMaximized => {
                 state.set_window_maximized(data.window, true);
+                state.set_window_fullscreen(data.window, false);
                 if let Some(window) = app.window(data.window) {
                     let config = *window.config.lock().expect("window config poisoned");
+                    window.set_requested(WindowSyncState {
+                        maximized: true,
+                        fullscreen: false,
+                        minimized: false,
+                    });
                     // 先让 APP 知道它已经最大化，否则自己的最大化按钮会
                     // 一直重复 set_maximized，无法切换回还原。
                     state.configure_toplevel(
@@ -287,6 +296,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
                         config.width as i32,
                         config.height as i32,
                         true,
+                        false,
                     );
                     window.push_request(WindowRequest::Maximize(true));
                     if let Some(registry) = &data.registry {
@@ -298,13 +308,64 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
                 state.set_window_maximized(data.window, false);
                 if let Some(window) = app.window(data.window) {
                     let config = *window.config.lock().expect("window config poisoned");
+                    window.set_requested(WindowSyncState {
+                        maximized: false,
+                        fullscreen: false,
+                        minimized: false,
+                    });
                     state.configure_toplevel(
                         data.window,
                         config.width as i32,
                         config.height as i32,
                         false,
+                        false,
                     );
                     window.push_request(WindowRequest::Maximize(false));
+                    if let Some(registry) = &data.registry {
+                        registry.bump();
+                    }
+                }
+            }
+            xdg_toplevel::Request::SetFullscreen { .. } => {
+                state.set_window_fullscreen(data.window, true);
+                state.set_window_maximized(data.window, false);
+                if let Some(window) = app.window(data.window) {
+                    let config = *window.config.lock().expect("window config poisoned");
+                    window.set_requested(WindowSyncState {
+                        maximized: false,
+                        fullscreen: true,
+                        minimized: false,
+                    });
+                    state.configure_toplevel(
+                        data.window,
+                        config.width as i32,
+                        config.height as i32,
+                        false,
+                        true,
+                    );
+                    window.push_request(WindowRequest::Fullscreen(true));
+                    if let Some(registry) = &data.registry {
+                        registry.bump();
+                    }
+                }
+            }
+            xdg_toplevel::Request::UnsetFullscreen => {
+                state.set_window_fullscreen(data.window, false);
+                if let Some(window) = app.window(data.window) {
+                    let config = *window.config.lock().expect("window config poisoned");
+                    window.set_requested(WindowSyncState {
+                        maximized: false,
+                        fullscreen: false,
+                        minimized: false,
+                    });
+                    state.configure_toplevel(
+                        data.window,
+                        config.width as i32,
+                        config.height as i32,
+                        false,
+                        false,
+                    );
+                    window.push_request(WindowRequest::Fullscreen(false));
                     if let Some(registry) = &data.registry {
                         registry.bump();
                     }

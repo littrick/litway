@@ -61,6 +61,12 @@ pub enum CompositorCmd {
         pressed: bool,
         modifiers: u32,
     },
+    /// client 本地窗口状态变化（用户最大化/全屏）；同步 configure 给 APP。
+    SyncWindowState {
+        window: litway_protocol::WindowId,
+        maximized: bool,
+        fullscreen: bool,
+    },
     PointerAxis {
         window: litway_protocol::WindowId,
         axis: u8,
@@ -350,6 +356,7 @@ fn init(
             window_toplevels: Mutex::new(HashMap::new()),
             window_xdg_surfaces: Mutex::new(HashMap::new()),
             window_maximized: Mutex::new(HashMap::new()),
+            window_fullscreen: Mutex::new(HashMap::new()),
             pointer_focus: Mutex::new(None),
             keyboard_focus: Mutex::new(None),
         },

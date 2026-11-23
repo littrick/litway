@@ -57,7 +57,16 @@ impl WindowMetricsCounters {
 pub enum WindowRequest {
     Minimize,
     Maximize(bool),
+    Fullscreen(bool),
     Move,
+}
+
+/// 窗口状态的同步值：server 记录 APP 请求的目标状态和 client 回报的实际状态。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowSyncState {
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub minimized: bool,
 }
 
 /// 单个 toplevel 窗口的可变状态。
@@ -69,6 +78,12 @@ pub struct WindowState {
     pub config: Mutex<AppConfig>,
     pub latest: ArcSwapOption<Frame>,
     pub metrics: WindowMetricsCounters,
+    /// APP 通过 xdg_toplevel 请求的目标状态。
+    requested: Mutex<WindowSyncState>,
+    /// client 最近一次回报的实际状态；None 表示尚未确认。
+    confirmed: Mutex<Option<WindowSyncState>>,
+    /// 状态不一致时重新下发快照的次数，用于限制重试。
+    sync_attempts: AtomicU64,
     serial: AtomicU64,
     requests: Mutex<Vec<WindowRequest>>,
 }
@@ -82,9 +97,36 @@ impl WindowState {
             config: Mutex::new(config),
             latest: ArcSwapOption::empty(),
             metrics: WindowMetricsCounters::default(),
+            requested: Mutex::new(WindowSyncState::default()),
+            confirmed: Mutex::new(None),
+            sync_attempts: AtomicU64::new(0),
             serial: AtomicU64::new(0),
             requests: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn set_requested(&self, requested: WindowSyncState) {
+        *self.requested.lock().expect("window requested poisoned") = requested;
+    }
+
+    pub fn requested(&self) -> WindowSyncState {
+        *self.requested.lock().expect("window requested poisoned")
+    }
+
+    /// 记录 client 回报的实际状态；状态一致时清零重试计数。
+    pub fn set_confirmed(&self, confirmed: WindowSyncState) {
+        *self.confirmed.lock().expect("window confirmed poisoned") = Some(confirmed);
+        if confirmed == self.requested() {
+            self.sync_attempts.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn confirmed(&self) -> Option<WindowSyncState> {
+        *self.confirmed.lock().expect("window confirmed poisoned")
+    }
+
+    pub fn next_sync_attempt(&self) -> u64 {
+        self.sync_attempts.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     pub fn push_request(&self, request: WindowRequest) {

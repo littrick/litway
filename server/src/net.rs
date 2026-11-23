@@ -53,7 +53,7 @@ enum PendingVideo {
 use crate::metrics;
 use crate::registry::{
     AppConfig, AppMeta, AppRegistry, AppState, Frame, SessionId, SessionTrafficCounters,
-    WindowRequest, WindowState,
+    WindowRequest, WindowState, WindowSyncState,
 };
 use crate::session::SessionManager;
 use crate::traffic::TrafficCounters;
@@ -728,6 +728,45 @@ where
                     })
                     .await;
             }
+            ClientMsg::WindowState {
+                window,
+                maximized,
+                fullscreen,
+                minimized,
+            } => {
+                let Some((app, window_state)) = registry.find_window(window) else {
+                    continue;
+                };
+                let confirmed = WindowSyncState {
+                    maximized,
+                    fullscreen,
+                    minimized,
+                };
+                let requested = window_state.requested();
+                window_state.set_confirmed(confirmed);
+                if confirmed != requested {
+                    // client 本地实际状态和 APP 请求不一致：以 client 实际
+                    // 状态为准，把 configure 同步回 APP，避免两边一直拉扯。
+                    tracing::info!(
+                        window,
+                        app = app.id,
+                        ?requested,
+                        ?confirmed,
+                        "client window state mismatch; syncing app"
+                    );
+                    let cmd = CompositorCmd::SyncWindowState {
+                        window,
+                        maximized,
+                        fullscreen,
+                    };
+                    if let Some(sessions) = &sessions {
+                        sessions.send_cmd(client_id, cmd);
+                    } else if let Some(cmd_tx) = &app.cmd_tx {
+                        let _ = cmd_tx.send(cmd);
+                    }
+                    window_state.set_requested(confirmed);
+                }
+            }
             ClientMsg::CloseWindow { window } => {
                 if let Some(sessions) = &sessions {
                     sessions.send_cmd(client_id, CompositorCmd::CloseWindow { window });
@@ -1223,6 +1262,9 @@ where
                 previous_metrics = current_metrics;
                 previous_metrics_at = metrics_now;
                 write_control_locked(&writer, &ServerMsg::Metrics { metrics }).await?;
+                // 每 2 秒校验一次窗口状态：client 未确认或与 APP 请求不一致
+                // 时重发快照（最多 5 次，避免异常状态无限重试）。
+                sync_window_states(&writer, &registry, &known).await?;
             }
             changed = epoch_rx.changed() => {
                 if changed.is_err() {
@@ -1265,6 +1307,59 @@ where
 {
     let mut writer = writer.lock().await;
     write_control(&mut *writer, msg).await.map_err(io_err)
+}
+
+/// 周期性校验窗口状态；client 未确认或与 APP 目标不一致时重发快照。
+async fn sync_window_states<W>(
+    writer: &Arc<Mutex<W>>,
+    registry: &AppRegistry,
+    known: &HashMap<AppId, SentState>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    for (app_id, sent) in known {
+        let Some(app) = registry.get(*app_id) else {
+            continue;
+        };
+        for window_id in sent.windows.keys() {
+            let Some(window) = app.window(*window_id) else {
+                continue;
+            };
+            let requested = window.requested();
+            if window.confirmed() == Some(requested) {
+                continue;
+            }
+            let attempt = window.next_sync_attempt();
+            if attempt > 5 {
+                if attempt == 6 {
+                    tracing::warn!(
+                        window = *window_id,
+                        ?requested,
+                        confirmed = ?window.confirmed(),
+                        "window state never confirmed; giving up"
+                    );
+                }
+                continue;
+            }
+            tracing::debug!(
+                window = *window_id,
+                ?requested,
+                attempt,
+                "resync window state"
+            );
+            write_control_locked(
+                writer,
+                &ServerMsg::WindowState {
+                    window: *window_id,
+                    maximized: requested.maximized,
+                    fullscreen: requested.fullscreen,
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// 统计 TCP 实际读到的私有协议字节。
@@ -1454,6 +1549,17 @@ where
                         },
                     )
                     .await?;
+                    // 新窗口/重连：把 APP 当前的目标状态同步给 client。
+                    let requested = window.requested();
+                    write_control_locked(
+                        writer,
+                        &ServerMsg::WindowState {
+                            window: window.id,
+                            maximized: requested.maximized,
+                            fullscreen: requested.fullscreen,
+                        },
+                    )
+                    .await?;
                     if let Some(frame) = &window_latest {
                         queue_video_frame(
                             registry,
@@ -1507,6 +1613,10 @@ where
                     WindowRequest::Maximize(maximized) => ServerMsg::WindowMaximize {
                         window: window.id,
                         maximized,
+                    },
+                    WindowRequest::Fullscreen(fullscreen) => ServerMsg::WindowFullscreen {
+                        window: window.id,
+                        fullscreen,
                     },
                     WindowRequest::Move => ServerMsg::WindowMove { window: window.id },
                 };

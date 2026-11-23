@@ -49,6 +49,8 @@ pub(super) struct CompositorState {
     pub window_xdg_surfaces: Mutex<HashMap<litway_protocol::WindowId, xdg_surface::XdgSurface>>,
     /// 当前处于最大化状态的窗口。
     pub window_maximized: Mutex<HashMap<litway_protocol::WindowId, bool>>,
+    /// 当前处于（真）全屏状态的窗口。
+    pub window_fullscreen: Mutex<HashMap<litway_protocol::WindowId, bool>>,
     /// 全局 pointer focus；切换窗口/APP 前必须先给旧 surface 发 leave。
     pub pointer_focus: Mutex<Option<(AppId, litway_protocol::WindowId)>>,
     /// 全局 keyboard focus，处理方式同 pointer。
@@ -68,15 +70,16 @@ impl CompositorState {
         width: i32,
         height: i32,
         maximized: bool,
+        fullscreen: bool,
     ) {
         // xdg_toplevel.configure 的 states 是 native-endian u32 数组。
-        let states = if maximized {
-            (xdg_toplevel::State::Maximized as u32)
-                .to_ne_bytes()
-                .to_vec()
-        } else {
-            Vec::new()
-        };
+        let mut states = Vec::new();
+        if maximized {
+            states.extend_from_slice(&(xdg_toplevel::State::Maximized as u32).to_ne_bytes());
+        }
+        if fullscreen {
+            states.extend_from_slice(&(xdg_toplevel::State::Fullscreen as u32).to_ne_bytes());
+        }
         let toplevel = self
             .window_toplevels
             .lock()
@@ -113,6 +116,26 @@ impl CompositorState {
             .unwrap_or(&false)
     }
 
+    pub(super) fn set_window_fullscreen(
+        &self,
+        window: litway_protocol::WindowId,
+        fullscreen: bool,
+    ) {
+        self.window_fullscreen
+            .lock()
+            .expect("window fullscreen poisoned")
+            .insert(window, fullscreen);
+    }
+
+    pub(super) fn window_is_fullscreen(&self, window: litway_protocol::WindowId) -> bool {
+        *self
+            .window_fullscreen
+            .lock()
+            .expect("window fullscreen poisoned")
+            .get(&window)
+            .unwrap_or(&false)
+    }
+
     pub(super) fn apply_cmd(&self, cmd: CompositorCmd) {
         match cmd {
             CompositorCmd::ApplyConfig(app) => self.apply_config(app),
@@ -132,6 +155,23 @@ impl CompositorState {
                 pressed,
                 modifiers,
             } => self.key_event(window, keycode, pressed, modifiers),
+            CompositorCmd::SyncWindowState {
+                window,
+                maximized,
+                fullscreen,
+            } => {
+                self.set_window_maximized(window, maximized);
+                self.set_window_fullscreen(window, fullscreen);
+                let (width, height) = self
+                    .registry
+                    .find_window(window)
+                    .map(|(_, state)| {
+                        let config = *state.config.lock().expect("window config poisoned");
+                        (config.width, config.height)
+                    })
+                    .unwrap_or((1280, 720));
+                self.configure_toplevel(window, width as i32, height as i32, maximized, fullscreen);
+            }
             CompositorCmd::PointerAxis {
                 window,
                 axis,
@@ -253,7 +293,8 @@ impl CompositorState {
         *window_state.config.lock().expect("window config poisoned") =
             AppConfig { width, height, fps };
         let maximized = self.window_is_maximized(window);
-        self.configure_toplevel(window, width as i32, height as i32, maximized);
+        let fullscreen = self.window_is_fullscreen(window);
+        self.configure_toplevel(window, width as i32, height as i32, maximized, fullscreen);
         tracing::info!(window, app = app.id, width, height, fps, "应用窗口配置");
     }
 
@@ -516,6 +557,7 @@ mod tests {
             window_toplevels: Mutex::new(HashMap::new()),
             window_xdg_surfaces: Mutex::new(HashMap::new()),
             window_maximized: Mutex::new(HashMap::new()),
+            window_fullscreen: Mutex::new(HashMap::new()),
             pointer_focus: Mutex::new(None),
             keyboard_focus: Mutex::new(None),
         };

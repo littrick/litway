@@ -239,12 +239,42 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                                 .unwrap_or_default()
                             {
                                 match request {
-                                    WindowRequest::Minimize => window.minimize_window(),
+                                    WindowRequest::Minimize => {
+                                        view.minimized = true;
+                                        window.minimize_window();
+                                    }
                                     WindowRequest::Maximize(maximized) => {
                                         set_maximized(window, maximized)
                                     }
+                                    WindowRequest::Fullscreen(fullscreen) => {
+                                        set_fullscreen(window, fullscreen)
+                                    }
+                                    WindowRequest::State {
+                                        maximized,
+                                        fullscreen,
+                                    } => apply_window_state(window, maximized, fullscreen),
                                     WindowRequest::Move => window.start_window_move(),
                                 }
+                            }
+                            // 窗口重新激活视为已从最小化恢复。
+                            if window.is_window_active() {
+                                view.minimized = false;
+                            }
+                            // 把本地实际状态回报给 server，供双向同步/校验。
+                            let actual = (
+                                window.is_maximized(),
+                                window.is_fullscreen(),
+                                view.minimized,
+                            );
+                            if view.reported_state != Some(actual) {
+                                view.reported_state = Some(actual);
+                                view.state
+                                    .send_input(litway_protocol::ClientMsg::WindowState {
+                                        window: view.window,
+                                        maximized: actual.0,
+                                        fullscreen: actual.1,
+                                        minimized: actual.2,
+                                    });
                             }
                             let mut changed = view.refresh(Some(window), upload_interval);
                             // 先检测用户/合成器改尺寸，再应用 server 尺寸；
@@ -335,6 +365,10 @@ struct WindowView {
     /// 是否绘制 client 自绘标题栏/菜单栏。
     show_titlebar: bool,
     focus_handle: FocusHandle,
+    /// 上次回报给 server 的窗口状态：(maximized, fullscreen, minimized)。
+    reported_state: Option<(bool, bool, bool)>,
+    /// minimize 请求/本地最小化后置位；窗口重新激活时清零。
+    minimized: bool,
 }
 
 impl WindowView {
@@ -366,6 +400,8 @@ impl WindowView {
             last_traffic_epoch: 0,
             last_rtt_us: 0,
             focus_handle: cx.focus_handle(),
+            reported_state: None,
+            minimized: false,
         };
         // 首帧不受预算限制；否则窗口打开后会先空白 100ms。
         view.refresh(None, Duration::ZERO);
@@ -992,6 +1028,43 @@ fn header_right_padding(window: &Window) -> f32 {
     }
 }
 
+/// 按 APP 的 xdg_toplevel.set_fullscreen/unset_fullscreen 请求设置真全屏。
+fn set_fullscreen(window: &mut Window, fullscreen: bool) {
+    if window.is_fullscreen() == fullscreen {
+        return;
+    }
+    if fullscreen && window.is_maximized() {
+        restore_window(window);
+    }
+    window.toggle_fullscreen();
+}
+
+/// 应用 server 的状态快照：先保证最大化/全屏互斥，再设置目标状态。
+fn apply_window_state(window: &mut Window, maximized: bool, fullscreen: bool) {
+    if fullscreen {
+        if !window.is_fullscreen() {
+            if window.is_maximized() {
+                restore_window(window);
+            }
+            window.toggle_fullscreen();
+        }
+    } else if maximized {
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        if !window.is_maximized() {
+            window.zoom_window();
+        }
+    } else {
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        if window.is_maximized() {
+            restore_window(window);
+        }
+    }
+}
+
 /// 按 APP 的 xdg_toplevel.set_maximized/unset_maximized 请求设置状态。
 fn set_maximized(window: &mut Window, maximized: bool) {
     if window.is_maximized() == maximized {
@@ -1144,6 +1217,19 @@ fn keycode_for_key(key: &str) -> Option<u32> {
         "pagedown" => 109,
         "insert" => 110,
         "delete" => 111,
+        // 功能键：server keymap 的 FK01..FK12。
+        "F1" => 67,
+        "F2" => 68,
+        "F3" => 69,
+        "F4" => 70,
+        "F5" => 71,
+        "F6" => 72,
+        "F7" => 73,
+        "F8" => 74,
+        "F9" => 75,
+        "F10" => 76,
+        "F11" => 95,
+        "F12" => 96,
         // 标点与符号（xkb keysym 名，小写）。
         "minus" => 12,
         "equal" => 13,

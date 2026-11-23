@@ -206,6 +206,23 @@ where
                             slot.push_request(WindowRequest::Maximize(maximized));
                         }
                     }
+                    ServerMsg::WindowFullscreen { window, fullscreen } => {
+                        if let Some(slot) = state.window(window) {
+                            slot.push_request(WindowRequest::Fullscreen(fullscreen));
+                        }
+                    }
+                    ServerMsg::WindowState {
+                        window,
+                        maximized,
+                        fullscreen,
+                    } => {
+                        if let Some(slot) = state.window(window) {
+                            slot.push_request(WindowRequest::State {
+                                maximized,
+                                fullscreen,
+                            });
+                        }
+                    }
                     ServerMsg::WindowMove { window } => {
                         if let Some(slot) = state.window(window) {
                             slot.push_request(WindowRequest::Move);

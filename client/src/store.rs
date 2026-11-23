@@ -33,6 +33,12 @@ impl AppSlot {
 pub enum WindowRequest {
     Minimize,
     Maximize(bool),
+    Fullscreen(bool),
+    /// server 的状态快照：同时应用最大化/全屏，避免两次请求互相覆盖。
+    State {
+        maximized: bool,
+        fullscreen: bool,
+    },
     Move,
 }
 

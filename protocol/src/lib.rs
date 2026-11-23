@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 18;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -145,6 +145,13 @@ pub enum ClientMsg {
     CloseWindow {
         window: WindowId,
     },
+    /// client 本地窗口的实际状态回报，用于和 APP/server 侧同步。
+    WindowState {
+        window: WindowId,
+        maximized: bool,
+        fullscreen: bool,
+        minimized: bool,
+    },
     ListApps,
     /// 请求 server 立即回一份流量快照。
     GetTraffic,
@@ -224,6 +231,17 @@ pub enum ServerMsg {
     WindowMaximize {
         window: WindowId,
         maximized: bool,
+    },
+    /// APP 通过 xdg_toplevel.set_fullscreen/unset_fullscreen 请求真全屏。
+    WindowFullscreen {
+        window: WindowId,
+        fullscreen: bool,
+    },
+    /// server 的窗口状态快照（新窗口/重连/校验）；client 应用后回报实际状态。
+    WindowState {
+        window: WindowId,
+        maximized: bool,
+        fullscreen: bool,
     },
     /// APP 请求移动窗口（拖动自身标题栏/菜单栏）。
     WindowMove {

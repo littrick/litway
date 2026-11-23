@@ -48,8 +48,8 @@ pub async fn spawn_player() -> Option<mpsc::Sender<Vec<u8>>> {
     tokio::spawn(async move {
         while let Some(bytes) = rx.recv().await {
             let mut samples = Vec::with_capacity(bytes.len() / 2);
-            for sample in bytes.chunks_exact(2) {
-                samples.push(i16::from_le_bytes([sample[0], sample[1]]) as f32 / 32768.0);
+            for sample in bytes.as_chunks::<2>().0 {
+                samples.push(i16::from_le_bytes(*sample) as f32 / 32768.0);
             }
             push_queue.push(samples);
         }

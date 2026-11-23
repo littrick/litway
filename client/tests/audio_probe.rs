@@ -97,8 +97,10 @@ async fn audio_stream_is_continuous() {
                     }
                     AudioCodec::Raw => {
                         let pcm: Vec<i16> = data
-                            .chunks_exact(2)
-                            .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|bytes| i16::from_le_bytes(*bytes))
                             .collect();
                         let frames = pcm.len() / 2;
                         (pcm, frames)

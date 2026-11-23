@@ -38,6 +38,12 @@ const SLIDER_LEFT: f32 = 20.0;
 const SLIDER_WIDTH: f32 = 320.0;
 /// 每 0.5 秒换一个音符。
 const NOTES: [f64; 4] = [440.0, 554.37, 659.25, 880.0];
+/// 二十面体顶点使用的黄金比例。
+///
+/// 不同 clippy 版本对“近似常量”的判定不一致（stable 1.93 还没有
+/// `f32::consts::GOLDEN_RATIO`，nightly 1.101 又会报 approx_constant），
+/// 这里用字面量并显式允许该 lint，保证新旧工具链都能编译。
+#[allow(clippy::approx_constant)]
 const PHI: f32 = 1.618_034;
 const ICOSAHEDRON: [[f32; 3]; 12] = [
     [0.0, 1.0, PHI],

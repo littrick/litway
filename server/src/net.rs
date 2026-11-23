@@ -742,26 +742,16 @@ where
                 let requested = window_state.requested();
                 window_state.set_confirmed(confirmed);
                 if confirmed != requested {
-                    // client 本地实际状态和 APP 请求不一致：以 client 实际
-                    // 状态为准，把 configure 同步回 APP，避免两边一直拉扯。
-                    tracing::info!(
+                    // APP 的请求优先：这可能是 client 还没应用完的瞬时状态。
+                    // 由周期同步重发请求，超过重试次数后才接受 client 状态；
+                    // 这里立即覆盖 requested 会让全屏/最大化切换来回翻转。
+                    tracing::debug!(
                         window,
                         app = app.id,
                         ?requested,
                         ?confirmed,
-                        "client window state mismatch; syncing app"
+                        "client window state not yet applied"
                     );
-                    let cmd = CompositorCmd::SyncWindowState {
-                        window,
-                        maximized,
-                        fullscreen,
-                    };
-                    if let Some(sessions) = &sessions {
-                        sessions.send_cmd(client_id, cmd);
-                    } else if let Some(cmd_tx) = &app.cmd_tx {
-                        let _ = cmd_tx.send(cmd);
-                    }
-                    window_state.set_requested(confirmed);
                 }
             }
             ClientMsg::CloseWindow { window } => {
@@ -1327,15 +1317,33 @@ where
             if window.confirmed() == Some(requested) {
                 continue;
             }
+            // APP 的请求优先：先重发几次；client 始终无法应用时，再接受
+            // client 的实际状态并 configure 回 APP。
+            const MAX_SYNC_ATTEMPTS: u64 = 3;
             let attempt = window.next_sync_attempt();
-            if attempt > 5 {
-                if attempt == 6 {
-                    tracing::warn!(
-                        window = *window_id,
-                        ?requested,
-                        confirmed = ?window.confirmed(),
-                        "window state never confirmed; giving up"
-                    );
+            if attempt > MAX_SYNC_ATTEMPTS {
+                if attempt == MAX_SYNC_ATTEMPTS + 1 {
+                    match window.confirmed() {
+                        Some(confirmed) => {
+                            tracing::info!(
+                                window = *window_id,
+                                ?confirmed,
+                                "window state not confirmed; accepting client state"
+                            );
+                            window.set_requested(confirmed);
+                            if let Some(cmd_tx) = &app.cmd_tx {
+                                let _ = cmd_tx.send(CompositorCmd::SyncWindowState {
+                                    window: *window_id,
+                                    maximized: confirmed.maximized,
+                                    fullscreen: confirmed.fullscreen,
+                                });
+                            }
+                        }
+                        None => tracing::warn!(
+                            window = *window_id,
+                            "window state never reported by client"
+                        ),
+                    }
                 }
                 continue;
             }

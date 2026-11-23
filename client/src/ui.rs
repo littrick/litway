@@ -256,6 +256,18 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                                     WindowRequest::Move => window.start_window_move(),
                                 }
                             }
+                            // 最大化/全屏切换后给窗口 400ms 稳定时间，避免把
+                            // 过渡期的中间尺寸（含装饰/动画）回报成 resize，
+                            // 导致远端 APP 反复重排、暂停绘制。
+                            let fullscreen = window.is_fullscreen();
+                            let maximized = window.is_maximized();
+                            if fullscreen != view.last_fullscreen
+                                || maximized != view.last_maximized
+                            {
+                                view.last_fullscreen = fullscreen;
+                                view.last_maximized = maximized;
+                                view.settle_until = Instant::now() + Duration::from_millis(400);
+                            }
                             // 窗口重新激活视为已从最小化恢复。
                             if window.is_window_active() {
                                 view.minimized = false;
@@ -369,6 +381,10 @@ struct WindowView {
     reported_state: Option<(bool, bool, bool)>,
     /// minimize 请求/本地最小化后置位；窗口重新激活时清零。
     minimized: bool,
+    /// 最大化/全屏切换后的稳定截止时间；过渡期不要上报 resize。
+    settle_until: Instant,
+    last_fullscreen: bool,
+    last_maximized: bool,
 }
 
 impl WindowView {
@@ -402,6 +418,9 @@ impl WindowView {
             focus_handle: cx.focus_handle(),
             reported_state: None,
             minimized: false,
+            settle_until: Instant::now(),
+            last_fullscreen: false,
+            last_maximized: false,
         };
         // 首帧不受预算限制；否则窗口打开后会先空白 100ms。
         view.refresh(None, Duration::ZERO);
@@ -528,6 +547,12 @@ impl WindowView {
             .round()
             .max(0.0) as u32;
         if width == 0 || height == 0 {
+            return;
+        }
+        if now < self.settle_until {
+            // 最大化/全屏过渡期：先记录，稳定后再回报最终尺寸。
+            self.last_bounds = (width, height);
+            self.last_user_activity = now;
             return;
         }
         // server 主动改尺寸时，不要把这帧的旧 bounds 当成用户拖动回写。

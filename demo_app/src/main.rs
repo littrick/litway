@@ -66,6 +66,9 @@ struct Args {
     height: u32,
     windows: usize,
     title: String,
+    app_id: String,
+    /// 兼容旧 gpui_demo 的 --mode（all/blocks/random/multi/input），当前忽略。
+    mode: String,
     audio: bool,
 }
 
@@ -76,6 +79,8 @@ impl Default for Args {
             height: 540,
             windows: 1,
             title: "litway gpui demo".into(),
+            app_id: "gpui-demo".into(),
+            mode: "all".into(),
             audio: true,
         }
     }
@@ -106,10 +111,14 @@ fn parse_args() -> Args {
                     .max(1)
             }
             "--title" => args.title = iter.next().unwrap_or(args.title),
+            "--app-id" => args.app_id = iter.next().unwrap_or(args.app_id),
+            // 旧 gpui_demo 的 --mode；保留参数兼容测试脚本，当前统一用 HUD 布局。
+            "--mode" => args.mode = iter.next().unwrap_or(args.mode),
             "--no-audio" => args.audio = false,
             "--help" | "-h" => {
                 println!(
-                    "usage: gpui_demo [--width N] [--height N] [--windows N] [--title TEXT] [--no-audio]"
+                    "usage: gpui_demo [--width N] [--height N] [--windows N] [--title TEXT] \
+                     [--app-id ID] [--mode MODE] [--no-audio]"
                 );
                 std::process::exit(0);
             }
@@ -123,6 +132,7 @@ fn parse_args() -> Args {
 struct Shared {
     width: u32,
     height: u32,
+    app_id: String,
     /// 音量 0..=1，按 f32 bits 存。
     volume: AtomicU32,
     playing: AtomicBool,
@@ -135,10 +145,11 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(width: u32, height: u32, windows: usize) -> Self {
+    fn new(width: u32, height: u32, windows: usize, app_id: String) -> Self {
         Self {
             width,
             height,
+            app_id,
             volume: AtomicU32::new(DEFAULT_VOLUME.to_bits()),
             playing: AtomicBool::new(true),
             note: AtomicU32::new(NOTES[0] as u32),
@@ -190,12 +201,19 @@ fn main() {
         height = args.height,
         windows = args.windows,
         audio = args.audio,
+        app_id = %args.app_id,
+        mode = %args.mode,
         pulse_server = ?std::env::var("PULSE_SERVER").ok(),
         wayland_display = ?std::env::var("WAYLAND_DISPLAY").ok(),
         "gpui demo starting"
     );
 
-    let shared = Arc::new(Shared::new(args.width, args.height, args.windows));
+    let shared = Arc::new(Shared::new(
+        args.width,
+        args.height,
+        args.windows,
+        args.app_id.clone(),
+    ));
     if args.audio {
         spawn_audio(shared.clone());
     }
@@ -213,6 +231,7 @@ fn main() {
             );
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                app_id: Some(args.app_id.clone()),
                 titlebar: Some(TitlebarOptions {
                     title: Some(format!("{} #{}", args.title, index + 1).into()),
                     ..Default::default()
@@ -421,6 +440,7 @@ impl DemoView {
         );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            app_id: Some(shared.app_id.clone()),
             titlebar: Some(TitlebarOptions {
                 title: Some(format!("litway gpui demo #{index}").into()),
                 ..Default::default()

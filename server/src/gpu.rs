@@ -245,9 +245,9 @@ impl GpuProfile {
     /// 生成注入 APP 的环境变量。
     ///
     /// `lookup` 用于读取 server 进程的环境；显式设置的值优先（运维可以
-    /// 覆盖 GPU 选择）。Vulkan 仍默认 Lavapipe：compositor 未实现
-    /// linux-dmabuf，硬件 Vulkan WSI 会 surface lost；VA-API 不依赖 WSI，
-    /// 检测到可访问 GPU 时注入，供 APP 做硬件视频解码。
+    /// 覆盖 GPU 选择）。compositor 已支持 linux-dmabuf v3（LINEAR），
+    /// 有可访问 GPU 时优先注入硬件 Vulkan ICD，让 APP 走 GPU 渲染；无
+    /// GPU 或权限不足时回退 Lavapipe。VA-API 环境用于硬件视频解码。
     pub fn sandbox_env(&self, lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
         let mut env = Vec::new();
         for key in [
@@ -266,7 +266,7 @@ impl GpuProfile {
         let vulkan_configured = env
             .iter()
             .any(|(key, _)| key == "VK_ICD_FILENAMES" || key == "VK_DRIVER_FILES");
-        if !vulkan_configured && let Some(icd) = &self.software_icd {
+        if !vulkan_configured && let Some(icd) = self.preferred_vulkan_icd() {
             env.push(("VK_ICD_FILENAMES".into(), path_string(icd)));
         }
 
@@ -284,6 +284,40 @@ impl GpuProfile {
         }
 
         env
+    }
+
+    /// 优先硬件 ICD；没有可访问 GPU 或没有硬件 ICD 时回退 Lavapipe。
+    fn preferred_vulkan_icd(&self) -> Option<&PathBuf> {
+        if self.has_hardware()
+            && let Some(icd) = self.select_hardware_icd()
+        {
+            return Some(icd);
+        }
+        self.software_icd.as_ref()
+    }
+
+    fn select_hardware_icd(&self) -> Option<&PathBuf> {
+        let vendor = self
+            .devices
+            .iter()
+            .map(|device| device.kind)
+            .find(|kind| matches!(kind, GpuKind::Intel | GpuKind::Amd | GpuKind::Nvidia));
+        let preferred: &[&str] = match vendor {
+            Some(GpuKind::Intel) => &["intel_icd"],
+            Some(GpuKind::Amd) => &["radeon_icd"],
+            Some(GpuKind::Nvidia) => &["nvidia_icd"],
+            _ => &[],
+        };
+        for name in preferred {
+            if let Some(icd) = self.hardware_icds.iter().find(|icd| {
+                icd.file_name()
+                    .and_then(|file| file.to_str())
+                    .is_some_and(|file| file.contains(name))
+            }) {
+                return Some(icd);
+            }
+        }
+        self.hardware_icds.first()
     }
 
     /// server 启动日志：清楚区分“没有 GPU”和“有 GPU 但不可访问”。
@@ -484,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn env_injects_lavapipe_and_vaapi_by_default() {
+    fn env_prefers_hardware_vulkan_and_vaapi() {
         let fixture = Fixture::new();
         fixture.intel_gpu();
         let profile = GpuProfile::detect_with(&fixture.paths);
@@ -496,11 +530,26 @@ mod tests {
                 .map(|(_, value)| value.as_str())
         };
         assert!(
-            value("VK_ICD_FILENAMES").is_some_and(|icd| icd.contains("lvp_icd")),
-            "compositor 没有 dmabuf 时必须回退 Lavapipe"
+            value("VK_ICD_FILENAMES").is_some_and(|icd| icd.contains("intel_icd")),
+            "有可访问 GPU 时应优先硬件 Vulkan ICD"
         );
         assert_eq!(value("LIBVA_DRIVER_NAME"), Some("iHD"));
         assert!(value("LIBVA_DRIVERS_PATH").is_some_and(|path| path.contains("vaapi")));
+    }
+
+    #[test]
+    fn hardware_without_icd_falls_back_to_lavapipe() {
+        let fixture = Fixture::new();
+        fixture.intel_gpu();
+        fs::remove_file(fixture.paths.icd_dirs[0].join("intel_icd.x86_64.json")).unwrap();
+        let profile = GpuProfile::detect_with(&fixture.paths);
+        let env = profile.sandbox_env(|_| None);
+        assert!(
+            env.iter()
+                .find(|(key, _)| key == "VK_ICD_FILENAMES")
+                .is_some_and(|(_, value)| value.contains("lvp_icd")),
+            "没有硬件 ICD 时回退 Lavapipe"
+        );
     }
 
     #[test]

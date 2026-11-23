@@ -15,7 +15,7 @@
 //! 避开了这两个问题。
 
 use std::fs::File;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -271,7 +271,8 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<DmabufData>> for CompositorState {
 /// 已导入（或导入失败）的 dmabuf buffer。
 pub(super) struct DmabufData {
     /// 保持 fd 存活；dmabuf 的约定是 wl_buffer 存活期间 fd 有效。
-    _file: Option<File>,
+    /// CPU 读回前用 poll 等待隐式 fence，并做 dma-buf cache sync。
+    file: Option<File>,
     map: Option<Mmap>,
     offset: usize,
     width: usize,
@@ -283,7 +284,7 @@ pub(super) struct DmabufData {
 impl DmabufData {
     fn failed() -> Self {
         Self {
-            _file: None,
+            file: None,
             map: None,
             offset: 0,
             width: 0,
@@ -303,7 +304,7 @@ impl DmabufData {
         format: PixelFormat,
     ) -> Self {
         Self {
-            _file: Some(file),
+            file: Some(file),
             map: Some(map),
             offset,
             width,
@@ -326,9 +327,23 @@ impl DmabufData {
         }
         let total = row.checked_mul(self.height)?;
         let mut out = vec![0u8; total];
+
+        // dma-buf 的隐式 fence 不会阻塞 CPU mmap 读；poll 等待渲染完成，
+        // 再做一次 cache sync，避免读到半帧（硬件 Vulkan 客户端会撕裂）。
+        let fd = self
+            .file
+            .as_ref()
+            .map(|file| file.as_raw_fd())
+            .unwrap_or(-1);
+        if fd >= 0 {
+            wait_and_sync_read(fd, true);
+        }
         for y in 0..self.height {
             let src = self.offset.checked_add(y.checked_mul(self.stride)?)?;
             out[y * row..(y + 1) * row].copy_from_slice(map.get(src..src + row)?);
+        }
+        if fd >= 0 {
+            wait_and_sync_read(fd, false);
         }
         Some((
             Layout {
@@ -423,6 +438,36 @@ fn flags_value(flags: WEnum<zwp_linux_buffer_params_v1::Flags>) -> u32 {
     match flags {
         WEnum::Value(value) => value.bits(),
         WEnum::Unknown(raw) => raw,
+    }
+}
+
+/// 等待 dmabuf 的隐式 fence，并在 CPU 访问前后做 cache sync。
+fn wait_and_sync_read(fd: i32, begin: bool) {
+    if begin {
+        let mut pollfd = nix::libc::pollfd {
+            fd,
+            events: nix::libc::POLLIN,
+            revents: 0,
+        };
+        // 最多等 50ms；超时也继续读，避免合成线程被慢客户端卡死。
+        // SAFETY：pollfd 数组有效，超时参数合法。
+        unsafe {
+            nix::libc::poll(&mut pollfd, 1, 50);
+        }
+    }
+    #[repr(C)]
+    struct DmaBufSync {
+        flags: u64,
+    }
+    const DMA_BUF_IOCTL_SYNC: nix::libc::c_ulong = 0x4008_6202;
+    const DMA_BUF_SYNC_READ: u64 = 1;
+    const DMA_BUF_SYNC_END: u64 = 4;
+    let mut sync = DmaBufSync {
+        flags: DMA_BUF_SYNC_READ | if begin { 0 } else { DMA_BUF_SYNC_END },
+    };
+    // SAFETY：ioctl 参数是合法的 dma_buf_sync；普通文件会返回 ENOTTY，忽略。
+    unsafe {
+        nix::libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &mut sync);
     }
 }
 

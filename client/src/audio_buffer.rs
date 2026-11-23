@@ -110,13 +110,21 @@ impl AudioBuffer {
     fn on_underrun(&self) {
         let count = self.underruns.fetch_add(1, Ordering::Relaxed) + 1;
         self.pushes_since_underrun.store(0, Ordering::Relaxed);
-        let previous = self
-            .target
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |target| {
-                Some((target + TARGET_STEP).min(MAX_TARGET))
-            })
-            .unwrap_or_else(|target| target);
-        let target = (previous + TARGET_STEP).min(MAX_TARGET);
+        // 用 CAS 循环而不是 fetch_update：新版 rustc 已把它改名/废弃，
+        // CAS 版本在旧工具链上同样可用。
+        let target = loop {
+            let current = self.target.load(Ordering::Relaxed);
+            let next = (current + TARGET_STEP).min(MAX_TARGET);
+            match self.target.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break next,
+                Err(_) => continue,
+            }
+        };
         if count == 1 || count.is_multiple_of(50) {
             tracing::warn!(
                 underruns = count,
@@ -133,17 +141,28 @@ impl AudioBuffer {
             return;
         }
         self.pushes_since_underrun.store(0, Ordering::Relaxed);
-        let target = self
-            .target
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |target| {
-                (target > MIN_TARGET).then(|| target.saturating_sub(DECAY_STEP))
-            });
-        if let Ok(previous) = target {
-            tracing::debug!(
-                from_ms = target_ms(previous),
-                to_ms = target_ms(previous.saturating_sub(DECAY_STEP)),
-                "audio jitter buffer target decreased"
-            );
+        loop {
+            let current = self.target.load(Ordering::Relaxed);
+            if current <= MIN_TARGET {
+                return;
+            }
+            let next = current.saturating_sub(DECAY_STEP);
+            match self.target.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    tracing::debug!(
+                        from_ms = target_ms(current),
+                        to_ms = target_ms(next),
+                        "audio jitter buffer target decreased"
+                    );
+                    return;
+                }
+                Err(_) => continue,
+            }
         }
     }
 

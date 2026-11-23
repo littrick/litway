@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,10 @@ pub(super) struct CompositorState {
     pub window_maximized: Mutex<HashMap<litway_protocol::WindowId, bool>>,
     /// 当前处于（真）全屏状态的窗口。
     pub window_fullscreen: Mutex<HashMap<litway_protocol::WindowId, bool>>,
+    /// linux-dmabuf params 状态，以单调递增 slot 为键。
+    pub dmabuf_params: Mutex<HashMap<u64, super::dmabuf::DmabufParams>>,
+    /// 下一个 dmabuf params slot。
+    pub dmabuf_slot: AtomicU64,
     /// 全局 pointer focus；切换窗口/APP 前必须先给旧 surface 发 leave。
     pub pointer_focus: Mutex<Option<(AppId, litway_protocol::WindowId)>>,
     /// 全局 keyboard focus，处理方式同 pointer。
@@ -558,6 +562,8 @@ mod tests {
             window_xdg_surfaces: Mutex::new(HashMap::new()),
             window_maximized: Mutex::new(HashMap::new()),
             window_fullscreen: Mutex::new(HashMap::new()),
+            dmabuf_params: Mutex::new(HashMap::new()),
+            dmabuf_slot: AtomicU64::new(1),
             pointer_focus: Mutex::new(None),
             keyboard_focus: Mutex::new(None),
         };

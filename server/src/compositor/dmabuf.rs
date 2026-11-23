@@ -1,0 +1,558 @@
+//! `zwp_linux_dmabuf_v1` v3：单 plane、LINEAR 的 32 位格式导入。
+//!
+//! 当前 compositor 只把窗口内容读回 CPU 后交给 H.264 编码，因此 dmabuf
+//! 支持的第一阶段是：
+//!
+//! - 对外宣告 v3 的 `modifier` 列表，只包含 LINEAR（兼容 legacy 的
+//!   `DRM_FORMAT_MOD_INVALID`）；
+//! - `create`/`create_immed` 时通过 mmap 直接把 dmabuf 映射到用户态，
+//!   拷贝去 stride padding 后走与 wl_shm 相同的发布路径；
+//! - 多 plane 或 tiled modifier 暂时拒绝（后续 EGL 导入路径再支持）。
+//!
+//! 注意：params 的可变状态放在 `CompositorState` 里（以递增 slot 为键），
+//! Dispatch 的 UserData 只保存 slot。rustc 1.93 在 UserData 含 Mutex/
+//! RwLock、或 State 里以 `ObjectId` 作 HashMap key 时会 ICE，这样写同时
+//! 避开了这两个问题。
+
+use std::fs::File;
+use std::os::fd::IntoRawFd;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use memmap2::{Mmap, MmapOptions};
+use wayland_protocols::wp::linux_dmabuf::zv1::server::{
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
+};
+use wayland_server::protocol::wl_buffer;
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+};
+
+use litway_protocol::PixelFormat;
+use litway_protocol::codec::MAX_DIMENSION;
+
+use super::shm::Layout;
+use super::state::CompositorState;
+
+/// DRM fourcc：ARGB8888 / XRGB8888 / ABGR8888 / XBGR8888。
+const FOURCC_ARGB8888: u32 = 0x3432_5241;
+const FOURCC_XRGB8888: u32 = 0x3432_5258;
+const FOURCC_ABGR8888: u32 = 0x3432_4241;
+const FOURCC_XBGR8888: u32 = 0x3432_4258;
+
+/// 只支持线性布局。
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+/// legacy：客户端未显式使用 modifier；仍尝试按线性映射。
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+const SUPPORTED_FORMATS: [(u32, PixelFormat); 4] = [
+    (FOURCC_ARGB8888, PixelFormat::Argb8888),
+    (FOURCC_XRGB8888, PixelFormat::Xrgb8888),
+    (FOURCC_ABGR8888, PixelFormat::Abgr8888),
+    (FOURCC_XBGR8888, PixelFormat::Xbgr8888),
+];
+
+pub(super) fn create_globals(handle: &DisplayHandle) {
+    // v3 = modifier 事件；v4 的 feedback 对象留到 EGL 导入阶段。
+    handle.create_global::<CompositorState, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()>(3, ());
+}
+
+impl GlobalDispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let dmabuf = data_init.init(resource, ());
+        let version = dmabuf.version();
+        for (fourcc, _) in SUPPORTED_FORMATS {
+            if version >= 3 {
+                dmabuf.modifier(fourcc, 0, 0);
+            } else {
+                dmabuf.format(fourcc);
+            }
+        }
+        tracing::debug!(version, "linux-dmabuf global bound");
+    }
+}
+
+impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        request: zwp_linux_dmabuf_v1::Request,
+        _data: &(),
+        _handle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zwp_linux_dmabuf_v1::Request::CreateParams { params_id } = request {
+            let slot = state.dmabuf_slot.fetch_add(1, Ordering::Relaxed);
+            state
+                .dmabuf_params
+                .lock()
+                .expect("dmabuf params poisoned")
+                .insert(slot, DmabufParams::default());
+            data_init.init(params_id, Arc::new(ParamsData { slot }));
+        }
+    }
+}
+
+/// params 对象在 `CompositorState.dmabuf_params` 中的 slot。
+struct ParamsData {
+    slot: u64,
+}
+
+/// 单个 params 对象收集到的 plane 与使用状态。
+#[derive(Default)]
+pub(super) struct DmabufParams {
+    planes: Vec<Plane>,
+    used: bool,
+}
+
+pub(super) struct Plane {
+    fd: i32,
+    plane_idx: u32,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+}
+
+impl Drop for DmabufParams {
+    fn drop(&mut self) {
+        // 未被 create 取走的 fd 在 params 销毁时关闭，避免泄漏。
+        for plane in &mut self.planes {
+            if plane.fd >= 0 {
+                let fd = std::mem::replace(&mut plane.fd, -1);
+                // SAFETY：fd 所有权仍在 params 手里。
+                unsafe {
+                    drop(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd));
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, Arc<ParamsData>>
+    for CompositorState
+{
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        request: zwp_linux_buffer_params_v1::Request,
+        data: &Arc<ParamsData>,
+        handle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_linux_buffer_params_v1::Request::Add {
+                fd,
+                plane_idx,
+                offset,
+                stride,
+                modifier_hi,
+                modifier_lo,
+            } => {
+                let modifier = (u64::from(modifier_hi) << 32) | u64::from(modifier_lo);
+                let mut params = state.dmabuf_params.lock().expect("dmabuf params poisoned");
+                let entry = params.entry(data.slot).or_default();
+                if entry.used {
+                    tracing::warn!("dmabuf params 已使用，忽略 add");
+                    return;
+                }
+                entry.planes.push(Plane {
+                    fd: fd.into_raw_fd(),
+                    plane_idx,
+                    offset,
+                    stride,
+                    modifier,
+                });
+            }
+            zwp_linux_buffer_params_v1::Request::Create {
+                width,
+                height,
+                format,
+                flags,
+            } => {
+                let entry = state
+                    .dmabuf_params
+                    .lock()
+                    .expect("dmabuf params poisoned")
+                    .remove(&data.slot);
+                let flags = flags_value(flags);
+                let parsed = entry
+                    .ok_or("params not found")
+                    .and_then(|mut params| build_buffer(&mut params, width, height, format, flags));
+                match parsed {
+                    Ok(import) => {
+                        // create 的 wl_buffer 由服务端创建，并通过 created 事件下发。
+                        match client.create_resource::<wl_buffer::WlBuffer, Arc<DmabufData>, Self>(
+                            handle,
+                            1,
+                            Arc::new(import),
+                        ) {
+                            Ok(buffer) => resource.created(&buffer),
+                            Err(error) => {
+                                tracing::warn!(?error, "dmabuf create_resource failed");
+                                resource.failed();
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        tracing::debug!(reason, "dmabuf create failed");
+                        resource.failed();
+                    }
+                }
+            }
+            zwp_linux_buffer_params_v1::Request::CreateImmed {
+                width,
+                height,
+                format,
+                flags,
+                buffer_id,
+            } => {
+                let entry = state
+                    .dmabuf_params
+                    .lock()
+                    .expect("dmabuf params poisoned")
+                    .remove(&data.slot);
+                let flags = flags_value(flags);
+                let parsed = entry
+                    .ok_or("params not found")
+                    .and_then(|mut params| build_buffer(&mut params, width, height, format, flags));
+                let (import, failed) = match parsed {
+                    Ok(import) => (import, false),
+                    Err(reason) => {
+                        tracing::debug!(reason, "dmabuf create_immed failed");
+                        (DmabufData::failed(), true)
+                    }
+                };
+                // create_immed 没有 created 事件，但必须初始化 wl_buffer。
+                let _ = data_init.init(buffer_id, Arc::new(import));
+                if failed {
+                    resource.failed();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        _resource: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        data: &Arc<ParamsData>,
+    ) {
+        state
+            .dmabuf_params
+            .lock()
+            .expect("dmabuf params poisoned")
+            .remove(&data.slot);
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, Arc<DmabufData>> for CompositorState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &wl_buffer::WlBuffer,
+        _request: wl_buffer::Request,
+        _data: &Arc<DmabufData>,
+        _handle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
+
+/// 已导入（或导入失败）的 dmabuf buffer。
+pub(super) struct DmabufData {
+    /// 保持 fd 存活；dmabuf 的约定是 wl_buffer 存活期间 fd 有效。
+    _file: Option<File>,
+    map: Option<Mmap>,
+    offset: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+    format: Option<PixelFormat>,
+}
+
+impl DmabufData {
+    fn failed() -> Self {
+        Self {
+            _file: None,
+            map: None,
+            offset: 0,
+            width: 0,
+            height: 0,
+            stride: 0,
+            format: None,
+        }
+    }
+
+    fn imported(
+        file: File,
+        map: Mmap,
+        offset: usize,
+        width: usize,
+        height: usize,
+        stride: usize,
+        format: PixelFormat,
+    ) -> Self {
+        Self {
+            _file: Some(file),
+            map: Some(map),
+            offset,
+            width,
+            height,
+            stride,
+            format: Some(format),
+        }
+    }
+
+    /// 与 wl_shm 的 `BufferData::copy_pixels` 输出一致：去掉 stride padding。
+    pub(super) fn copy_pixels(&self) -> Option<(Layout, Vec<u8>)> {
+        let format = self.format?;
+        let map = self.map.as_ref()?;
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let row = self.width.checked_mul(format.bytes_per_pixel())?;
+        if self.stride < row {
+            return None;
+        }
+        let total = row.checked_mul(self.height)?;
+        let mut out = vec![0u8; total];
+        for y in 0..self.height {
+            let src = self.offset.checked_add(y.checked_mul(self.stride)?)?;
+            out[y * row..(y + 1) * row].copy_from_slice(map.get(src..src + row)?);
+        }
+        Some((
+            Layout {
+                offset: 0,
+                width: self.width,
+                height: self.height,
+                stride: row,
+                format,
+            },
+            out,
+        ))
+    }
+}
+
+/// 校验 params 并 mmap；失败返回错误描述。
+fn build_buffer(
+    params: &mut DmabufParams,
+    width: i32,
+    height: i32,
+    format: u32,
+    flags: u32,
+) -> Result<DmabufData, &'static str> {
+    if params.used {
+        return Err("params already used");
+    }
+    params.used = true;
+
+    // 只支持默认方向；y_invert/interlaced 暂不处理。
+    if flags != 0 {
+        return Err("unsupported flags");
+    }
+    let pixel_format = map_fourcc(format).ok_or("unsupported format")?;
+    if width <= 0 || height <= 0 || width as u32 > MAX_DIMENSION || height as u32 > MAX_DIMENSION {
+        return Err("invalid dimensions");
+    }
+    let width = width as usize;
+    let height = height as usize;
+
+    let mut plane = params.planes.pop().ok_or("no plane added")?;
+    if !params.planes.is_empty() {
+        return Err("multi-plane buffers are not supported");
+    }
+    if plane.plane_idx != 0 {
+        return Err("only plane 0 is supported");
+    }
+    if plane.modifier != DRM_FORMAT_MOD_LINEAR && plane.modifier != DRM_FORMAT_MOD_INVALID {
+        return Err("unsupported modifier");
+    }
+    let raw_fd = plane.fd;
+    if raw_fd < 0 {
+        return Err("plane fd missing");
+    }
+    plane.fd = -1;
+    // SAFETY：fd 由协议 add 传入，所有权已转交给这里；后续校验失败由 File
+    // 的 Drop 关闭。
+    let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
+
+    let stride = plane.stride as usize;
+    let offset = plane.offset as usize;
+    let row = width * pixel_format.bytes_per_pixel();
+    if stride < row {
+        return Err("stride smaller than row");
+    }
+    let end = offset
+        .checked_add(
+            height
+                .checked_sub(1)
+                .ok_or("invalid height")?
+                .checked_mul(stride)
+                .ok_or("buffer size overflow")?,
+        )
+        .and_then(|value| value.checked_add(row))
+        .ok_or("buffer size overflow")?;
+
+    // SAFETY：dmabuf 由客户端提供，内容可能并发变化；只在 commit 时读取一次，
+    // 不长期引用。mmap 长度按客户端给的 stride/offset 计算。
+    let map =
+        unsafe { MmapOptions::new().len(end).map(&file) }.map_err(|_| "failed to mmap dmabuf")?;
+
+    Ok(DmabufData::imported(
+        file,
+        map,
+        offset,
+        width,
+        height,
+        stride,
+        pixel_format,
+    ))
+}
+
+fn flags_value(flags: WEnum<zwp_linux_buffer_params_v1::Flags>) -> u32 {
+    match flags {
+        WEnum::Value(value) => value.bits(),
+        WEnum::Unknown(raw) => raw,
+    }
+}
+
+fn map_fourcc(fourcc: u32) -> Option<PixelFormat> {
+    SUPPORTED_FORMATS
+        .iter()
+        .find(|(code, _)| *code == fourcc)
+        .map(|(_, format)| *format)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_file(size: usize) -> (File, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("litway-dmabuf-unit-{}-{nanos}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        file.write_all(&data).unwrap();
+        file.flush().unwrap();
+        (file, path)
+    }
+
+    fn params_with_plane(file: File, offset: u32, stride: u32, modifier: u64) -> DmabufParams {
+        DmabufParams {
+            planes: vec![Plane {
+                fd: std::os::fd::IntoRawFd::into_raw_fd(file),
+                plane_idx: 0,
+                offset,
+                stride,
+                modifier,
+            }],
+            used: false,
+        }
+    }
+
+    #[test]
+    fn linear_import_strips_stride_padding() {
+        let (file, path) = temp_file(32 * 3);
+        let mut params = params_with_plane(file, 0, 32, DRM_FORMAT_MOD_LINEAR);
+        let data = build_buffer(&mut params, 4, 3, FOURCC_ARGB8888, 0).expect("import");
+        let _ = std::fs::remove_file(path);
+
+        let (layout, pixels) = data.copy_pixels().expect("copy");
+        assert_eq!((layout.width, layout.height, layout.stride), (4, 3, 16));
+        assert_eq!(pixels.len(), 48);
+        for y in 0..3 {
+            for x in 0..16 {
+                assert_eq!(pixels[y * 16 + x], ((y * 32 + x) % 251) as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_invalid_modifier_is_accepted() {
+        let (file, path) = temp_file(4 * 4);
+        let mut params = params_with_plane(file, 0, 16, DRM_FORMAT_MOD_INVALID);
+        let data = build_buffer(&mut params, 4, 1, FOURCC_XRGB8888, 0).expect("import");
+        let _ = std::fs::remove_file(path);
+        assert_eq!(data.copy_pixels().expect("copy").0.width, 4);
+    }
+
+    #[test]
+    fn tiled_modifier_is_rejected() {
+        let (file, path) = temp_file(4 * 4);
+        let mut params = params_with_plane(file, 0, 16, 0x0100_0000_0000_0000);
+        assert!(build_buffer(&mut params, 4, 1, FOURCC_ARGB8888, 0).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn multi_plane_and_unknown_format_are_rejected() {
+        let (file, path) = temp_file(64);
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
+        let mut params = DmabufParams {
+            planes: vec![
+                Plane {
+                    fd,
+                    plane_idx: 0,
+                    offset: 0,
+                    stride: 16,
+                    modifier: 0,
+                },
+                Plane {
+                    fd: -1,
+                    plane_idx: 1,
+                    offset: 0,
+                    stride: 16,
+                    modifier: 0,
+                },
+            ],
+            used: false,
+        };
+        assert!(build_buffer(&mut params, 4, 1, FOURCC_ARGB8888, 0).is_err());
+        let _ = std::fs::remove_file(path);
+
+        let (file, path) = temp_file(64);
+        let mut params = params_with_plane(file, 0, 16, 0);
+        assert!(build_buffer(&mut params, 4, 1, 0x3231_564e, 0).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn non_zero_flags_are_rejected() {
+        let (file, path) = temp_file(64);
+        let mut params = params_with_plane(file, 0, 16, 0);
+        assert!(build_buffer(&mut params, 4, 1, FOURCC_ARGB8888, 1).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn fourcc_mapping_covers_supported_formats() {
+        assert_eq!(map_fourcc(FOURCC_ARGB8888), Some(PixelFormat::Argb8888));
+        assert_eq!(map_fourcc(FOURCC_XRGB8888), Some(PixelFormat::Xrgb8888));
+        assert_eq!(map_fourcc(FOURCC_ABGR8888), Some(PixelFormat::Abgr8888));
+        assert_eq!(map_fourcc(FOURCC_XBGR8888), Some(PixelFormat::Xbgr8888));
+        assert_eq!(map_fourcc(0x3231_564e), None);
+    }
+}

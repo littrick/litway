@@ -12,6 +12,7 @@ use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, 
 use crate::registry::{AppRegistry, AppState, Frame};
 use litway_protocol::{AppId, FrameMeta, PixelFormat, WindowId};
 
+use super::dmabuf::DmabufData;
 use super::shm::BufferData;
 use super::state::{AppClientData, CompositorState};
 
@@ -224,12 +225,18 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
         return;
     };
 
-    let Some(buffer_data) = buffer.data::<Arc<BufferData>>() else {
-        release_buffer(&buffer);
-        return;
-    };
+    // wl_shm 与 linux-dmabuf 的 buffer 都走同一条发布路径；两者输出都是
+    // 去 padding 的 32 位像素。
+    let copied = buffer
+        .data::<Arc<BufferData>>()
+        .and_then(|data| data.copy_pixels())
+        .or_else(|| {
+            buffer
+                .data::<Arc<DmabufData>>()
+                .and_then(|data| data.copy_pixels())
+        });
 
-    let Some((layout, pixels)) = buffer_data.copy_pixels() else {
+    let Some((layout, pixels)) = copied else {
         tracing::debug!(app = state.app_id, "buffer 布局不可用，跳过发布");
         release_buffer(&buffer);
         return;

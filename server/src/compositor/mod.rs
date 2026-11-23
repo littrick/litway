@@ -4,6 +4,7 @@
 //! `wayland-server` display, client registration and disconnect cleanup. The
 //! actual globals (compositor/shm/xdg-shell) are added in later tasks.
 
+mod dmabuf;
 mod output;
 pub mod relay;
 mod seat;
@@ -16,7 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -282,6 +283,7 @@ fn init(
     let display_handle = display.handle();
     surface::create_globals(&display_handle);
     shm::create_globals(&display_handle);
+    dmabuf::create_globals(&display_handle);
     output::create_globals(&display_handle);
     seat::create_globals(&display_handle);
     xdg::create_globals(&display_handle);
@@ -357,6 +359,8 @@ fn init(
             window_xdg_surfaces: Mutex::new(HashMap::new()),
             window_maximized: Mutex::new(HashMap::new()),
             window_fullscreen: Mutex::new(HashMap::new()),
+            dmabuf_params: Mutex::new(HashMap::new()),
+            dmabuf_slot: AtomicU64::new(1),
             pointer_focus: Mutex::new(None),
             keyboard_focus: Mutex::new(None),
         },

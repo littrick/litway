@@ -22,8 +22,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Application, Bounds, ClickEvent, Context, FocusHandle, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, Render, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, Render, ScrollDelta,
+    ScrollWheelEvent, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, point,
+    prelude::*, px, rgb, size,
 };
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -44,6 +45,9 @@ const NOTES: [f64; 4] = [440.0, 554.37, 659.25, 880.0];
 /// `f32::consts::GOLDEN_RATIO`，nightly 1.101 又会报 approx_constant），
 /// 这里用字面量并显式允许该 lint，保证新旧工具链都能编译。
 #[allow(clippy::approx_constant)]
+const RADIO_LABELS: [&str; 3] = ["red", "green", "blue"];
+const RADIO_COLORS: [u32; 3] = [0xff5a5f, 0x3ddc97, 0x4d6fff];
+const RADIO_IDS: [&str; 3] = ["radio-red", "radio-green", "radio-blue"];
 const PHI: f32 = 1.618_034;
 const ICOSAHEDRON: [[f32; 3]; 12] = [
     [0.0, 1.0, PHI],
@@ -361,6 +365,14 @@ struct DemoView {
     fps_frames: u32,
     fps_at: Instant,
     text: String,
+    // ---- 测试组件状态 ----
+    checked: bool,
+    radio: usize,
+    mode_index: usize,
+    clicks: u64,
+    scroll: f32,
+    /// HUD 缩放系数，随窗口尺寸在 0.4..=1.0 之间变化。
+    hud_scale: f32,
 }
 
 impl DemoView {
@@ -376,12 +388,20 @@ impl DemoView {
             fps_frames: 0,
             fps_at: Instant::now(),
             text: String::new(),
+            checked: false,
+            radio: 0,
+            mode_index: 0,
+            clicks: 0,
+            scroll: 0.0,
+            hud_scale: 1.0,
         }
     }
 
     fn set_volume(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        // HUD 整体缩放后，滑条的窗口坐标与宽度同样按 hud_scale 缩放。
+        let scale = self.hud_scale.max(f32::EPSILON);
         let x = f32::from(x);
-        let volume = ((x - SLIDER_LEFT) / SLIDER_WIDTH).clamp(0.0, 1.0);
+        let volume = ((x - SLIDER_LEFT * scale) / (SLIDER_WIDTH * scale)).clamp(0.0, 1.0);
         self.shared
             .volume
             .store(volume.to_bits(), Ordering::Relaxed);
@@ -542,6 +562,46 @@ impl Render for DemoView {
         let dim = rgb(0x8fa3c7);
         let volume_percent = volume * 100.0;
 
+        // HUD 随窗口等比缩放：任意窗口尺寸下保持同样的排版比例，
+        // 避免缩小窗口后右侧面板被裁切、底部控件互相重叠。
+        let scale = (width as f32 / 1280.0)
+            .min(height as f32 / 720.0)
+            .clamp(0.25, 1.0);
+        self.hud_scale = scale;
+        // 缩放变化后旧的滚动量可能超出新的上限，这里收敛一次。
+        self.scroll = self.scroll.min((30.0 * 24.0 - 130.0) * scale);
+        let u = |value: f32| px(value * scale);
+
+        let mut radio_row = div().flex().gap(u(12.));
+        for index in 0..RADIO_LABELS.len() {
+            let selected = self.radio == index;
+            radio_row = radio_row.child(
+                div()
+                    .id(RADIO_IDS[index])
+                    .flex()
+                    .items_center()
+                    .gap(u(4.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.radio = index;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(u(14.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(border)
+                            .bg(if selected {
+                                rgb(RADIO_COLORS[index])
+                            } else {
+                                rgb(0x18233a)
+                            }),
+                    )
+                    .child(RADIO_LABELS[index]),
+            );
+        }
+
         div()
             .id("demo-root")
             .relative()
@@ -585,37 +645,37 @@ impl Render for DemoView {
             .child(
                 div()
                     .absolute()
-                    .left(px(20.))
-                    .top(px(20.))
-                    .w(px(430.))
-                    .p(px(14.))
+                    .left(u(20.))
+                    .top(u(20.))
+                    .w(u(430.))
+                    .p(u(14.))
                     .rounded_lg()
                     .bg(panel)
                     .border_1()
                     .border_color(border)
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .text_size(px(14.))
+                    .gap(u(4.))
+                    .text_size(u(14.))
                     .text_color(text)
                     .child(format!("litway gpui demo · {}", self.label))
-                    .child(div().text_size(px(12.)).text_color(dim).child(format!(
+                    .child(div().text_size(u(12.)).text_color(dim).child(format!(
                         "push surface {}×{} · render {:.0} fps · frame {} · {:.1}s",
                         width as u32, height as u32, self.fps, self.frame, elapsed
                     )))
-                    .child(div().text_size(px(12.)).text_color(dim).child(format!(
+                    .child(div().text_size(u(12.)).text_color(dim).child(format!(
                         "audio {} Hz · s16le · stereo · sine {} Hz · volume {:.0}% · {}",
                         SAMPLE_RATE,
                         note,
                         volume_percent,
                         if playing { "playing" } else { "paused" }
                     )))
-                    .child(div().text_size(px(12.)).text_color(dim).child(format!(
+                    .child(div().text_size(u(12.)).text_color(dim).child(format!(
                             "audio socket: {}",
                             std::env::var("PULSE_SERVER")
                                 .unwrap_or_else(|_| "default PulseAudio".into())
                         )))
-                    .child(div().text_size(px(12.)).text_color(dim).child(format!(
+                    .child(div().text_size(u(12.)).text_color(dim).child(format!(
                         "app window: {}×{} · {}",
                         f32::from(window.bounds().size.width) as u32,
                         f32::from(window.bounds().size.height) as u32,
@@ -629,7 +689,7 @@ impl Render for DemoView {
                     )))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(u(12.))
                             .text_color(rgb(0x9ad0ff))
                             .child(status),
                     ),
@@ -638,9 +698,9 @@ impl Render for DemoView {
             .child(
                 div()
                     .absolute()
-                    .right(px(24.))
-                    .top(px(24.))
-                    .size(px(260.))
+                    .right(u(24.))
+                    .top(u(24.))
+                    .size(u(260.))
                     .child(
                         canvas(
                             |_, _, _| (),
@@ -651,19 +711,170 @@ impl Render for DemoView {
                         .size_full(),
                     ),
             )
+            // ---- HUD：测试组件 ----
+            .child(
+                div()
+                    .absolute()
+                    .right(u(24.))
+                    .top(u(300.))
+                    .w(u(320.))
+                    .p(u(12.))
+                    .rounded_lg()
+                    .bg(panel)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .flex_col()
+                    .gap(u(8.))
+                    .text_size(u(13.))
+                    .text_color(text)
+                    .child(
+                        div()
+                            .text_size(u(12.))
+                            .text_color(dim)
+                            .child("test widgets"),
+                    )
+                    // 复选框：测试点击/状态更新
+                    .child(
+                        div()
+                            .id("test-checkbox")
+                            .flex()
+                            .items_center()
+                            .gap(u(8.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.checked = !this.checked;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size(u(16.))
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(if self.checked {
+                                        rgb(0x4d6fff)
+                                    } else {
+                                        rgb(0x18233a)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(if self.checked { "✓" } else { "" }),
+                            )
+                            .child("checkbox"),
+                    )
+                    // 单选组：测试多元素点击与状态切换
+                    .child(radio_row)
+                    // 模式切换 + 点击计数
+                    .child(
+                        div()
+                            .flex()
+                            .gap(u(8.))
+                            .child(
+                                div()
+                                    .id("test-cycle")
+                                    .px(u(10.))
+                                    .py(u(4.))
+                                    .rounded_md()
+                                    .bg(rgb(0x1d2b45))
+                                    .border_1()
+                                    .border_color(border)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mode_index = (this.mode_index + 1) % 3;
+                                        cx.notify();
+                                    }))
+                                    .child(format!("mode: {}", ["A", "B", "C"][self.mode_index])),
+                            )
+                            .child(
+                                div()
+                                    .id("test-click")
+                                    .px(u(10.))
+                                    .py(u(4.))
+                                    .rounded_md()
+                                    .bg(rgb(0x1d2b45))
+                                    .border_1()
+                                    .border_color(border)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clicks += 1;
+                                        cx.notify();
+                                    }))
+                                    .child(format!("clicks: {}", self.clicks)),
+                            ),
+                    )
+                    // 选中颜色的预览块
+                    .child(
+                        div()
+                            .h(u(18.))
+                            .w_full()
+                            .rounded_md()
+                            .bg(rgb(RADIO_COLORS[self.radio])),
+                    )
+                    // 可滚动列表：测试鼠标滚轮转发
+                    .child(
+                        div()
+                            .id("test-scroll")
+                            .relative()
+                            .h(u(130.))
+                            .w_full()
+                            .overflow_hidden()
+                            .rounded_md()
+                            .bg(rgb(0x111b2e))
+                            .border_1()
+                            .border_color(border)
+                            .on_scroll_wheel(cx.listener(
+                                |this, event: &ScrollWheelEvent, _, cx| {
+                                    let scale = this.hud_scale;
+                                    let delta = match event.delta {
+                                        ScrollDelta::Lines(point) => point.y * 24.0 * scale,
+                                        ScrollDelta::Pixels(point) => f32::from(point.y),
+                                    };
+                                    this.scroll = (this.scroll - delta)
+                                        .clamp(0.0, (30.0 * 24.0 - 130.0) * scale);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.))
+                                    .top(px(-self.scroll))
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .children((0..30).map(|index| {
+                                        div()
+                                            .h(u(24.))
+                                            .px(u(8.))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(u(12.))
+                                            .child(format!("scroll row {index}"))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(11.))
+                            .text_color(dim)
+                            .child(format!("scroll offset: {:.0}", self.scroll)),
+                    ),
+            )
             // ---- HUD：音量条 ----
             .child(
                 div()
                     .absolute()
-                    .left(px(SLIDER_LEFT))
-                    .bottom(px(118.))
-                    .w(px(SLIDER_WIDTH))
+                    .left(u(SLIDER_LEFT))
+                    .bottom(u(118.))
+                    .w(u(SLIDER_WIDTH))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(u(4.))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(u(12.))
                             .text_color(dim)
                             .child(format!("output volume {volume_percent:.0}%")),
                     )
@@ -671,7 +882,7 @@ impl Render for DemoView {
                         div()
                             .id("volume-track")
                             .relative()
-                            .h(px(18.))
+                            .h(u(18.))
                             .w_full()
                             .rounded_full()
                             .overflow_hidden()
@@ -696,7 +907,7 @@ impl Render for DemoView {
                                     .left(px(0.))
                                     .top(px(0.))
                                     .h_full()
-                                    .w(px(SLIDER_WIDTH * volume))
+                                    .w(u(SLIDER_WIDTH * volume))
                                     .bg(rgb(0x4d6fff)),
                             ),
                     ),
@@ -706,18 +917,18 @@ impl Render for DemoView {
                 div()
                     .id("text-input")
                     .absolute()
-                    .left(px(20.))
-                    .bottom(px(64.))
-                    .w(px(340.))
-                    .h(px(34.))
-                    .px(px(10.))
+                    .left(u(20.))
+                    .bottom(u(64.))
+                    .w(u(340.))
+                    .h(u(34.))
+                    .px(u(10.))
                     .flex()
                     .items_center()
                     .rounded_md()
                     .bg(rgb(0x111b2e))
                     .border_1()
                     .border_color(border)
-                    .text_size(px(13.))
+                    .text_size(u(13.))
                     .text_color(if self.text.is_empty() { dim } else { text })
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -734,16 +945,16 @@ impl Render for DemoView {
             .child(
                 div()
                     .absolute()
-                    .left(px(20.))
-                    .bottom(px(20.))
+                    .left(u(20.))
+                    .bottom(u(20.))
                     .flex()
-                    .gap_2()
-                    .text_size(px(13.))
+                    .gap(u(8.))
+                    .text_size(u(13.))
                     .child(
                         div()
                             .id("hud-new-window")
-                            .px(px(12.))
-                            .py(px(6.))
+                            .px(u(12.))
+                            .py(u(6.))
                             .rounded_md()
                             .bg(rgb(0x1d2b45))
                             .border_1()
@@ -758,8 +969,8 @@ impl Render for DemoView {
                     .child(
                         div()
                             .id("hud-fork")
-                            .px(px(12.))
-                            .py(px(6.))
+                            .px(u(12.))
+                            .py(u(6.))
                             .rounded_md()
                             .bg(rgb(0x1d2b45))
                             .border_1()
@@ -774,8 +985,8 @@ impl Render for DemoView {
                     .child(
                         div()
                             .id("hud-audio")
-                            .px(px(12.))
-                            .py(px(6.))
+                            .px(u(12.))
+                            .py(u(6.))
                             .rounded_md()
                             .bg(if playing {
                                 rgb(0x1d2b45)
@@ -800,8 +1011,8 @@ impl Render for DemoView {
                     .child(
                         div()
                             .id("hud-app-max")
-                            .px(px(12.))
-                            .py(px(6.))
+                            .px(u(12.))
+                            .py(u(6.))
                             .rounded_md()
                             .bg(rgb(0x1d2b45))
                             .border_1()
@@ -820,8 +1031,8 @@ impl Render for DemoView {
                     .child(
                         div()
                             .id("hud-app-fullscreen")
-                            .px(px(12.))
-                            .py(px(6.))
+                            .px(u(12.))
+                            .py(u(6.))
                             .rounded_md()
                             .bg(rgb(0x1d2b45))
                             .border_1()
@@ -840,8 +1051,8 @@ impl Render for DemoView {
                     .child(
                         div()
                             .id("hud-app-minimize")
-                            .px(px(12.))
-                            .py(px(6.))
+                            .px(u(12.))
+                            .py(u(6.))
                             .rounded_md()
                             .bg(rgb(0x1d2b45))
                             .border_1()

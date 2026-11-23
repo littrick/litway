@@ -1,6 +1,7 @@
 //! Server-side state and Wayland compositor skeleton.
 
 pub mod compositor;
+pub mod gpu;
 #[cfg(not(target_env = "musl"))]
 pub mod h264;
 pub mod launch;

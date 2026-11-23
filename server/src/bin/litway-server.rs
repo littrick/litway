@@ -133,42 +133,6 @@ fn init_logging() {
     let _ = fmt().with_env_filter(filter).try_init();
 }
 
-/// 收集要传给 APP 的 GPU 环境；无 GPU 设备时自动选择 Lavapipe。
-fn gpu_env() -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = [
-        "VK_ICD_FILENAMES",
-        "LIBGL_ALWAYS_SOFTWARE",
-        "MESA_LOADER_DRIVER_OVERRIDE",
-    ]
-    .into_iter()
-    .filter_map(|key| {
-        std::env::var(key)
-            .ok()
-            .filter(|value| !value.is_empty())
-            .map(|value| (key.to_string(), value))
-    })
-    .collect();
-    if let Some(icd) = software_vulkan_icd(
-        env.iter().any(|(key, _)| key == "VK_ICD_FILENAMES"),
-        Path::new(LAVAPIPE_ICD).exists(),
-    ) {
-        env.push(("VK_ICD_FILENAMES".into(), icd.into()));
-    }
-    env
-}
-
-const LAVAPIPE_ICD: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
-
-/// 未显式指定且镜像带 Lavapipe 时，默认给 APP 注入软件 Vulkan。
-///
-/// litway compositor 不提供硬件 Vulkan WSI 所需的 dmabuf/presentation
-/// 路径；即使宿主机有 /dev/dri，GPUI/Blade 创建硬件 surface 也会
-/// `ERROR_SURFACE_LOST_KHR`。需要硬件 Vulkan 时显式设置
-/// VK_ICD_FILENAMES 覆盖。
-fn software_vulkan_icd(vk_configured: bool, has_lavapipe: bool) -> Option<&'static str> {
-    (!vk_configured && has_lavapipe).then_some(LAVAPIPE_ICD)
-}
-
 /// 默认 shell：优先用户 SHELL，其次 bash，最后 POSIX sh。
 fn default_shell() -> String {
     if let Ok(shell) = std::env::var("SHELL")
@@ -203,10 +167,15 @@ async fn main() -> Result<()> {
         "litway-server starting"
     );
 
+    // 沙盒不做 namespace，GPU 设备节点由宿主共享；启动前探测一次，
+    // 记录可用/被权限阻塞的设备，并生成要注入 APP 的环境。
+    let gpu = litway_server::gpu::GpuProfile::detect();
+    gpu.log_startup();
+    let gpu_env = gpu.sandbox_env(|key| std::env::var(key).ok());
+
     let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli)?;
     let cmd_tx = handle.command_sender();
 
-    let gpu_env = gpu_env();
     let sessions = Arc::new(SessionManager::new(
         runtime_dir.clone(),
         registry.clone(),
@@ -237,16 +206,4 @@ async fn main() -> Result<()> {
     handle.stop();
     let _ = std::fs::remove_file(&socket_path);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn software_vulkan_only_without_explicit_or_dri() {
-        assert_eq!(software_vulkan_icd(false, true), Some(LAVAPIPE_ICD));
-        assert_eq!(software_vulkan_icd(true, true), None);
-        assert_eq!(software_vulkan_icd(false, false), None);
-    }
 }

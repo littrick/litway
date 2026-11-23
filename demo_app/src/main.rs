@@ -14,7 +14,9 @@
 //! - **进程**：`pacat` 是子进程；另外每 10 秒 spawn 一个 shell worker 打印
 //!   PID 心跳。
 
+use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -354,6 +356,188 @@ fn spawn_worker() {
         .expect("failed to spawn worker thread");
 }
 
+// ---- GPU 能力（APP 沙盒视角）----
+
+/// demo 进程自身看到的 GPU 环境：设备节点是否可读写，以及 server 注入的
+/// VA-API/Vulkan 环境。用于在 HUD 里区分 host / container、硬件 / 软件。
+#[derive(Debug, Clone)]
+struct GpuView {
+    container: bool,
+    devices: Vec<GpuNode>,
+    vaapi_driver: Option<String>,
+    vaapi_path: Option<String>,
+    vulkan_icd: Option<String>,
+    vulkan_software: bool,
+}
+
+#[derive(Debug, Clone)]
+struct GpuNode {
+    name: String,
+    render: bool,
+    accessible: bool,
+    vendor: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuStatus {
+    Available,
+    Blocked,
+    None,
+}
+
+impl GpuView {
+    fn detect() -> Self {
+        let container =
+            Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
+        let mut devices = Vec::new();
+
+        if let Ok(entries) = fs::read_dir("/dev/dri") {
+            let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let render = name.starts_with("renderD");
+                let card = name.strip_prefix("card").is_some_and(|rest| {
+                    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                });
+                if render || card {
+                    devices.push(gpu_node(name, render, &entry.path()));
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir("/dev") {
+            let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "nvidiactl"
+                    || name == "nvidia-modeset"
+                    || name == "nvidia-uvm"
+                    || name.strip_prefix("nvidia").is_some_and(|rest| {
+                        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                    })
+                {
+                    devices.push(gpu_node(name, false, &entry.path()));
+                }
+            }
+        }
+
+        let vulkan_icd = std::env::var("VK_DRIVER_FILES")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                std::env::var("VK_ICD_FILENAMES")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+            });
+        let vulkan_software = vulkan_icd.as_deref().is_some_and(|icd| {
+            let icd = icd.to_ascii_lowercase();
+            icd.contains("lvp") || icd.contains("swiftshader")
+        });
+
+        Self {
+            container,
+            devices,
+            vaapi_driver: std::env::var("LIBVA_DRIVER_NAME").ok(),
+            vaapi_path: std::env::var("LIBVA_DRIVERS_PATH").ok(),
+            vulkan_icd,
+            vulkan_software,
+        }
+    }
+
+    fn render_node(&self) -> Option<&GpuNode> {
+        self.devices
+            .iter()
+            .find(|node| node.render && node.accessible)
+    }
+
+    fn status(&self) -> GpuStatus {
+        if self.render_node().is_some() {
+            GpuStatus::Available
+        } else if self.devices.is_empty() {
+            GpuStatus::None
+        } else {
+            GpuStatus::Blocked
+        }
+    }
+
+    /// HUD 两行文本：(环境/设备, VA-API/Vulkan)。
+    fn lines(&self) -> (String, String) {
+        let sandbox = if self.container { "container" } else { "host" };
+        let first = match self.status() {
+            GpuStatus::Available => {
+                let node = self.render_node().expect("status 已确认存在");
+                let vendor = node.vendor.unwrap_or("gpu");
+                format!("sandbox: {sandbox} · gpu: {vendor} {} (rw)", node.name)
+            }
+            GpuStatus::Blocked => {
+                let names = self
+                    .devices
+                    .iter()
+                    .map(|node| node.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                format!("sandbox: {sandbox} · gpu: {names} (blocked)")
+            }
+            GpuStatus::None => format!("sandbox: {sandbox} · gpu: none"),
+        };
+        let vaapi = match (&self.vaapi_driver, &self.vaapi_path) {
+            (Some(driver), Some(path)) => format!("{driver} ({path})"),
+            (Some(driver), None) => driver.clone(),
+            (None, _) => "none".into(),
+        };
+        let vulkan = match &self.vulkan_icd {
+            Some(icd) => {
+                let name = Path::new(icd)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(icd);
+                if self.vulkan_software {
+                    format!("{name} (sw)")
+                } else {
+                    name.to_string()
+                }
+            }
+            None => "none".into(),
+        };
+        (first, format!("vaapi: {vaapi} · vulkan: {vulkan}"))
+    }
+}
+
+fn gpu_node(name: String, render: bool, path: &Path) -> GpuNode {
+    // 只做一次 O_RDWR 打开再关闭；DRM 设备在 ioctl 前不会有副作用。
+    let accessible = OpenOptions::new().read(true).write(true).open(path).is_ok();
+    let vendor = gpu_vendor(&name);
+    GpuNode {
+        name,
+        render,
+        accessible,
+        vendor,
+    }
+}
+
+fn gpu_vendor(name: &str) -> Option<&'static str> {
+    let vendor_path = Path::new("/sys/class/drm").join(name).join("device/vendor");
+    let raw = fs::read_to_string(&vendor_path).ok().or_else(|| {
+        // 有些内核只在 card* 下暴露 vendor，单 GPU 时按唯一厂商补全。
+        let entries = fs::read_dir("/sys/class/drm").ok()?;
+        let mut vendors: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| fs::read_to_string(entry.path().join("device/vendor")).ok())
+            .map(|raw| raw.trim().to_string())
+            .collect();
+        vendors.sort();
+        vendors.dedup();
+        (vendors.len() == 1).then(|| vendors.remove(0))
+    })?;
+    Some(match raw.trim() {
+        "0x8086" => "intel",
+        "0x1002" => "amd",
+        "0x10de" => "nvidia",
+        _ => "other",
+    })
+}
+
 struct DemoView {
     shared: Arc<Shared>,
     label: String,
@@ -373,6 +557,8 @@ struct DemoView {
     scroll: f32,
     /// HUD 缩放系数，随窗口尺寸在 0.4..=1.0 之间变化。
     hud_scale: f32,
+    /// 启动时探测到的 GPU 能力（沙盒视角）。
+    gpu: GpuView,
 }
 
 impl DemoView {
@@ -394,6 +580,7 @@ impl DemoView {
             clicks: 0,
             scroll: 0.0,
             hud_scale: 1.0,
+            gpu: GpuView::detect(),
         }
     }
 
@@ -561,6 +748,12 @@ impl Render for DemoView {
         let text = rgb(0xdbe7ff);
         let dim = rgb(0x8fa3c7);
         let volume_percent = volume * 100.0;
+        let (gpu_line1, gpu_line2) = self.gpu.lines();
+        let gpu_color = match self.gpu.status() {
+            GpuStatus::Available => rgb(0x3ddc97),
+            GpuStatus::Blocked => rgb(0xff8a80),
+            GpuStatus::None => dim,
+        };
 
         // HUD 随窗口等比缩放：任意窗口尺寸下保持同样的排版比例，
         // 避免缩小窗口后右侧面板被裁切、底部控件互相重叠。
@@ -687,6 +880,18 @@ impl Render for DemoView {
                             "normal"
                         }
                     )))
+                    .child(
+                        div()
+                            .text_size(u(12.))
+                            .text_color(gpu_color)
+                            .child(gpu_line1),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(12.))
+                            .text_color(gpu_color)
+                            .child(gpu_line2),
+                    )
                     .child(
                         div()
                             .text_size(u(12.))

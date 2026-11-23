@@ -50,6 +50,9 @@ const SUPPORTED_FORMATS: [(u32, PixelFormat); 4] = [
 
 /// 当前实际可导入的 `(fourcc, modifier)`；LINEAR 始终可用。
 pub(super) fn advertised_modifiers(state: &CompositorState) -> Vec<(u32, u64)> {
+    // musl 构建没有 EGL，state 不参与格式计算。
+    #[cfg(target_env = "musl")]
+    let _ = state;
     let mut pairs = Vec::new();
     for (fourcc, _) in SUPPORTED_FORMATS {
         pairs.push((fourcc, DRM_FORMAT_MOD_LINEAR));
@@ -382,6 +385,8 @@ pub(super) struct DmabufData {
     map: Option<Mmap>,
     /// EGL 路径（tiled 等）：保留 plane fd，在 commit 时导入。
     planes: Vec<EglPlane>,
+    // 只在非 musl 的 EGL 读回路径使用。
+    #[cfg_attr(target_env = "musl", allow(dead_code))]
     fourcc: u32,
     offset: usize,
     width: usize,
@@ -390,6 +395,7 @@ pub(super) struct DmabufData {
     format: Option<PixelFormat>,
 }
 
+#[cfg_attr(target_env = "musl", allow(dead_code))]
 struct EglPlane {
     file: File,
     offset: u32,
@@ -683,7 +689,11 @@ fn wait_and_sync_read(fd: i32, begin: bool) {
     struct DmaBufSync {
         flags: u64,
     }
-    const DMA_BUF_IOCTL_SYNC: nix::libc::c_ulong = 0x4008_6202;
+    // musl 的 ioctl request 参数是 c_int，glibc 是 c_ulong。
+    #[cfg(target_env = "musl")]
+    let request: nix::libc::c_int = 0x4008_6202;
+    #[cfg(not(target_env = "musl"))]
+    let request: nix::libc::c_ulong = 0x4008_6202;
     const DMA_BUF_SYNC_READ: u64 = 1;
     const DMA_BUF_SYNC_END: u64 = 4;
     let mut sync = DmaBufSync {
@@ -691,7 +701,7 @@ fn wait_and_sync_read(fd: i32, begin: bool) {
     };
     // SAFETY：ioctl 参数是合法的 dma_buf_sync；普通文件会返回 ENOTTY，忽略。
     unsafe {
-        nix::libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &mut sync);
+        nix::libc::ioctl(fd, request, &mut sync);
     }
 }
 

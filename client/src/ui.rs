@@ -524,11 +524,14 @@ impl WindowView {
         }
         let (width, height) = self.size;
         if width > 0 && height > 0 && self.applied_size != self.size {
-            // server 可能下发 1x1 等极小尺寸；GPUI/Blade 在极小 surface 上
-            // 可能触发 GPU device lost，这里兜底到最小可绘制尺寸。
+            // server 的尺寸以物理像素为单位；GPUI 的 window.resize 用逻辑
+            // 像素，这里按当前显示器缩放系数换回来。server 可能下发 1x1
+            // 等极小尺寸；GPUI/Blade 在极小 surface 上可能触发 GPU device
+            // lost，这里兜底到最小可绘制尺寸。
+            let scale = window.scale_factor().max(0.01);
             window.resize(size(
-                px(width.max(MIN_CONTENT_WIDTH) as f32),
-                px(height.max(MIN_CONTENT_HEIGHT) as f32 + self.header_height()),
+                px(width.max(MIN_CONTENT_WIDTH) as f32 / scale),
+                px(height.max(MIN_CONTENT_HEIGHT) as f32 / scale + self.header_height()),
             ));
             self.applied_size = self.size;
             self.server_size_pending = false;
@@ -542,12 +545,21 @@ impl WindowView {
     fn detect_user_resize(&mut self, window: &Window) {
         let now = Instant::now();
         let bounds = window.bounds().size;
-        let width = f32::from(bounds.width).round() as u32;
-        let height = (f32::from(bounds.height) - self.header_height())
+        // GPUI 坐标是逻辑像素（DIP）；APP surface 按物理像素渲染，才能
+        // 在 150%/200% 缩放的显示器上做到 1:1，不再由本地 GPU 放大。
+        let scale = window.scale_factor().max(0.01);
+        let mut width = (f32::from(bounds.width) * scale).round() as u32;
+        let mut height = ((f32::from(bounds.height) - self.header_height()) * scale)
             .round()
             .max(0.0) as u32;
         if width == 0 || height == 0 {
             return;
+        }
+        // 逻辑↔物理换算的取整可能差 1px，视为与 server 尺寸一致，
+        // 避免窗口和 server 之间无休止地来回 configure。
+        if width.abs_diff(self.size.0) <= 1 && height.abs_diff(self.size.1) <= 1 {
+            width = self.size.0;
+            height = self.size.1;
         }
         if now < self.settle_until {
             // 最大化/全屏过渡期：先记录，稳定后再回报最终尺寸。
@@ -648,9 +660,17 @@ impl WindowView {
         });
     }
 
-    fn pointer(&self, position: Point<Pixels>, button: Option<MouseButton>, pressed: bool) {
-        let x = f32::from(position.x);
-        let y = (f32::from(position.y) - self.header_height()).max(0.0);
+    fn pointer(
+        &self,
+        position: Point<Pixels>,
+        scale: f32,
+        button: Option<MouseButton>,
+        pressed: bool,
+    ) {
+        // 输入坐标和 APP surface 一样换算成物理像素。
+        let scale = scale.max(0.01);
+        let x = f32::from(position.x) * scale;
+        let y = ((f32::from(position.y) - self.header_height()) * scale).max(0.0);
         let msg = if let Some(button) = button {
             ClientMsg::PointerButton {
                 window: self.window,
@@ -674,12 +694,17 @@ impl WindowView {
         self.state.send_input(msg);
     }
 
-    fn scroll(&self, event: &ScrollWheelEvent) {
+    fn scroll(&self, event: &ScrollWheelEvent, scale: f32) {
         // GPUI Wayland 会把 axis 值乘 3 变成像素，且 ScrollDelta 的正负
-        // 与 Wayland axis 相反；这里换算回 wl_pointer.axis 的值。
+        // 与 Wayland axis 相反；这里换算回 wl_pointer.axis 的值，并按
+        // 显示器缩放换算到 APP 的物理像素坐标。
+        let scale = scale.max(0.01);
         let (x, y) = match event.delta {
-            ScrollDelta::Pixels(delta) => (-f32::from(delta.x) / 3.0, -f32::from(delta.y) / 3.0),
-            ScrollDelta::Lines(delta) => (-delta.x * 5.0, -delta.y * 5.0),
+            ScrollDelta::Pixels(delta) => (
+                -f32::from(delta.x) / 3.0 * scale,
+                -f32::from(delta.y) / 3.0 * scale,
+            ),
+            ScrollDelta::Lines(delta) => (-delta.x * 5.0 * scale, -delta.y * 5.0 * scale),
         };
         tracing::debug!(x, y, "forward scroll");
         for (axis, value) in [(0u8, y), (1u8, x)] {
@@ -887,12 +912,21 @@ impl Render for WindowView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
-                                this.pointer(event.position, None, false);
-                            }))
-                            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, _| {
-                                this.scroll(event);
-                            }))
+                            .on_mouse_move(cx.listener(
+                                |this, event: &MouseMoveEvent, window, _| {
+                                    this.pointer(
+                                        event.position,
+                                        window.scale_factor(),
+                                        None,
+                                        false,
+                                    );
+                                },
+                            ))
+                            .on_scroll_wheel(cx.listener(
+                                |this, event: &ScrollWheelEvent, window, _| {
+                                    this.scroll(event, window.scale_factor());
+                                },
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, window, _| {
@@ -931,14 +965,24 @@ impl Render for WindowView {
                                         }
                                         window.start_window_resize(edge);
                                     } else {
-                                        this.pointer(event.position, Some(MouseButton::Left), true);
+                                        this.pointer(
+                                            event.position,
+                                            window.scale_factor(),
+                                            Some(MouseButton::Left),
+                                            true,
+                                        );
                                     }
                                 }),
                             )
                             .on_mouse_up(
                                 MouseButton::Left,
-                                cx.listener(|this, event: &MouseUpEvent, _, _| {
-                                    this.pointer(event.position, Some(MouseButton::Left), false);
+                                cx.listener(|this, event: &MouseUpEvent, window, _| {
+                                    this.pointer(
+                                        event.position,
+                                        window.scale_factor(),
+                                        Some(MouseButton::Left),
+                                        false,
+                                    );
                                 }),
                             )
                             .child(match image {

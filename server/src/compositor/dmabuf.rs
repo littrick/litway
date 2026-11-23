@@ -1,27 +1,23 @@
-//! `zwp_linux_dmabuf_v1` v3：单 plane、LINEAR 的 32 位格式导入。
+//! `zwp_linux_dmabuf_v1`：LINEAR mmap 与 EGL tiled/多 plane 导入。
 //!
-//! 当前 compositor 只把窗口内容读回 CPU 后交给 H.264 编码，因此 dmabuf
-//! 支持的第一阶段是：
-//!
-//! - 对外宣告 v3 的 `modifier` 列表，只包含 LINEAR（兼容 legacy 的
-//!   `DRM_FORMAT_MOD_INVALID`）；
-//! - `create`/`create_immed` 时通过 mmap 直接把 dmabuf 映射到用户态，
-//!   拷贝去 stride padding 后走与 wl_shm 相同的发布路径；
-//! - 多 plane 或 tiled modifier 暂时拒绝（后续 EGL 导入路径再支持）。
-//!
-//! 注意：params 的可变状态放在 `CompositorState` 里（以递增 slot 为键），
-//! Dispatch 的 UserData 只保存 slot。rustc 1.93 在 UserData 含 Mutex/
-//! RwLock、或 State 里以 `ObjectId` 作 HashMap key 时会 ICE，这样写同时
-//! 避开了这两个问题。
+//! - v4 客户端通过 `zwp_linux_dmabuf_feedback_v1` 获取格式表（memfd）、
+//!   主设备与单个 tranche；v1-v3 使用 format/modifier announce 事件；
+//! - LINEAR（或 legacy INVALID）走 mmap + poll/cache sync；
+//! - 其余已广告的 modifier（tiled/CCS 多 plane）保留 plane fd，在 commit
+//!   时交给 EGL importer 读回（仅非 musl 构建）；
+//! - params 的可变状态放在 `CompositorState`（递增 slot 为键），Dispatch
+//!   的 UserData 只保存 slot，避开 rustc 1.93 的 ObjectId/Mutex ICE。
 
+use std::ffi::CString;
 use std::fs::File;
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use memmap2::{Mmap, MmapOptions};
 use wayland_protocols::wp::linux_dmabuf::zv1::server::{
-    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
 use wayland_server::protocol::wl_buffer;
 use wayland_server::{
@@ -71,9 +67,72 @@ pub(super) fn advertised_modifiers(state: &CompositorState) -> Vec<(u32, u64)> {
     pairs
 }
 
+impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for CompositorState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+        _request: zwp_linux_dmabuf_feedback_v1::Request,
+        _data: &(),
+        _handle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
+
+/// 发送一次完整的 feedback（format_table + main_device + 单个 tranche）。
+fn send_feedback(
+    feedback: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+    pairs: &[(u32, u64)],
+) {
+    if let Some((fd, size)) = create_format_table(pairs) {
+        feedback.format_table(fd.as_fd(), size);
+    }
+    let device = main_device();
+    feedback.main_device(device.clone());
+    feedback.tranche_target_device(device);
+    let mut indices = Vec::with_capacity(pairs.len() * 2);
+    for index in 0..pairs.len() as u16 {
+        indices.extend_from_slice(&index.to_ne_bytes());
+    }
+    feedback.tranche_formats(indices);
+    feedback.tranche_done();
+    feedback.done();
+}
+
+/// 主设备 dev_t（native endian 的 8 字节数组）；找不到 DRM 节点时用 0。
+fn main_device() -> Vec<u8> {
+    use std::os::unix::fs::MetadataExt;
+    for path in ["/dev/dri/renderD128", "/dev/dri/card0"] {
+        if let Ok(metadata) = std::fs::metadata(path) {
+            return metadata.rdev().to_ne_bytes().to_vec();
+        }
+    }
+    vec![0; 8]
+}
+
+/// 把 (format, modifier) 列表写成 16 字节一项的 memfd。
+fn create_format_table(pairs: &[(u32, u64)]) -> Option<(OwnedFd, u32)> {
+    let name = CString::new("litway-dmabuf-feedback").ok()?;
+    let fd = unsafe { nix::libc::memfd_create(name.as_ptr(), 1) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY：fd 由 memfd_create 返回，所有权转交给 File。
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    for (format, modifier) in pairs {
+        file.write_all(&format.to_ne_bytes()).ok()?;
+        file.write_all(&[0u8; 4]).ok()?;
+        file.write_all(&modifier.to_ne_bytes()).ok()?;
+    }
+    // 客户端的 read 型消费者从 offset 0 读取；mmap 不受影响。
+    file.seek(SeekFrom::Start(0)).ok()?;
+    Some((file.into(), (pairs.len() as u32) * 16))
+}
+
 pub(super) fn create_globals(handle: &DisplayHandle) {
-    // v3 = modifier 事件；v4 的 feedback 对象留到 EGL 导入阶段。
-    handle.create_global::<CompositorState, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()>(3, ());
+    // v4 = feedback 对象；v3 及以下使用 format/modifier 事件。
+    handle.create_global::<CompositorState, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()>(4, ());
 }
 
 impl GlobalDispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorState {
@@ -88,19 +147,22 @@ impl GlobalDispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorSta
         let dmabuf = data_init.init(resource, ());
         let version = dmabuf.version();
         let modifiers = advertised_modifiers(state);
-        for (fourcc, _) in SUPPORTED_FORMATS {
-            if version >= 3 {
-                for &(format, modifier) in &modifiers {
-                    if format == fourcc {
-                        dmabuf.modifier(
-                            fourcc,
-                            (modifier >> 32) as u32,
-                            (modifier & 0xffff_ffff) as u32,
-                        );
+        // v4 客户端通过 feedback 获取格式；只有 v1-v3 需要 announce 事件。
+        if version < 4 {
+            for (fourcc, _) in SUPPORTED_FORMATS {
+                if version >= 3 {
+                    for &(format, modifier) in &modifiers {
+                        if format == fourcc {
+                            dmabuf.modifier(
+                                fourcc,
+                                (modifier >> 32) as u32,
+                                (modifier & 0xffff_ffff) as u32,
+                            );
+                        }
                     }
+                } else {
+                    dmabuf.format(fourcc);
                 }
-            } else {
-                dmabuf.format(fourcc);
             }
         }
         tracing::debug!(
@@ -121,14 +183,25 @@ impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorState {
         _handle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let zwp_linux_dmabuf_v1::Request::CreateParams { params_id } = request {
-            let slot = state.dmabuf_slot.fetch_add(1, Ordering::Relaxed);
-            state
-                .dmabuf_params
-                .lock()
-                .expect("dmabuf params poisoned")
-                .insert(slot, DmabufParams::default());
-            data_init.init(params_id, Arc::new(ParamsData { slot }));
+        match request {
+            zwp_linux_dmabuf_v1::Request::CreateParams { params_id } => {
+                let slot = state.dmabuf_slot.fetch_add(1, Ordering::Relaxed);
+                state
+                    .dmabuf_params
+                    .lock()
+                    .expect("dmabuf params poisoned")
+                    .insert(slot, DmabufParams::default());
+                data_init.init(params_id, Arc::new(ParamsData { slot }));
+            }
+            zwp_linux_dmabuf_v1::Request::GetDefaultFeedback { id } => {
+                let feedback = data_init.init(id, ());
+                send_feedback(&feedback, &advertised_modifiers(state));
+            }
+            zwp_linux_dmabuf_v1::Request::GetSurfaceFeedback { id, .. } => {
+                let feedback = data_init.init(id, ());
+                send_feedback(&feedback, &advertised_modifiers(state));
+            }
+            _ => {}
         }
     }
 }

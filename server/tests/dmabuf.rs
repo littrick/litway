@@ -1,4 +1,5 @@
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
-    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -23,6 +24,11 @@ struct ClientState {
     created: Option<wl_buffer::WlBuffer>,
     failed: bool,
     formats: Vec<(u32, u64)>,
+    table: Option<Vec<u8>>,
+    main_device: Option<Vec<u8>>,
+    target_device: Option<Vec<u8>>,
+    indices: Option<Vec<u8>>,
+    feedback_done: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -137,6 +143,38 @@ impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for ClientState {
             zwp_linux_dmabuf_v1::Event::Format { format } => {
                 state.formats.push((format, u64::MAX));
             }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, size } => {
+                let mut file = File::from(fd);
+                let mut table = vec![0u8; size as usize];
+                if file.read_exact(&mut table).is_ok() {
+                    state.table = Some(table);
+                }
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } => {
+                state.main_device = Some(device);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice { device } => {
+                state.target_device = Some(device);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
+                state.indices = Some(indices);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::Done => state.feedback_done = true,
             _ => {}
         }
     }
@@ -325,6 +363,66 @@ fn dmabuf_global_is_absent_when_disabled() {
     let bound: Result<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _> = globals.bind(&qh, 1..=3, ());
     assert!(bound.is_err(), "dmabuf global must be absent");
 
+    drop(queue);
+    drop(conn);
+    handle.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v4_feedback_provides_format_table() {
+    let dir = temp_dir("dmabuf-feedback");
+    let path = dir.join("litway-0");
+    let listener = UnixListener::bind(&path).unwrap();
+    let registry = Arc::new(AppRegistry::new());
+    let mut handle = start(listener, registry.clone(), AppConfig::default()).unwrap();
+
+    let stream = UnixStream::connect(&path).unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let (globals, mut queue) = registry_queue_init::<ClientState>(&conn).unwrap();
+    let qh = queue.handle();
+    let dmabuf: zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 = globals.bind(&qh, 4..=4, ()).unwrap();
+    let mut state = ClientState::default();
+    queue.roundtrip(&mut state).unwrap();
+    assert!(
+        state.formats.is_empty(),
+        "v4 must use feedback instead of format/modifier events"
+    );
+
+    let feedback = dmabuf.get_default_feedback(&qh, ());
+    conn.flush().unwrap();
+    for _ in 0..50 {
+        queue.roundtrip(&mut state).unwrap();
+        if state.feedback_done {
+            break;
+        }
+    }
+    assert!(state.feedback_done, "feedback done event missing");
+
+    let table = state.table.expect("format table");
+    assert_eq!(table.len() % 16, 0);
+    let pairs: Vec<(u32, u64)> = table
+        .chunks_exact(16)
+        .map(|chunk| {
+            let format = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
+            let modifier = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
+            (format, modifier)
+        })
+        .collect();
+    assert!(
+        pairs
+            .iter()
+            .any(|(format, modifier)| *format == FOURCC_ARGB8888
+                && *modifier == DRM_FORMAT_MOD_LINEAR),
+        "feedback table must contain ARGB8888 + LINEAR"
+    );
+    assert_eq!(state.main_device.as_ref().map(Vec::len), Some(8));
+    assert_eq!(state.target_device.as_ref().map(Vec::len), Some(8));
+    let indices = state.indices.expect("tranche formats");
+    assert_eq!(indices.len(), pairs.len() * 2);
+
+    feedback.destroy();
+    conn.flush().unwrap();
     drop(queue);
     drop(conn);
     handle.stop();

@@ -22,7 +22,8 @@ use litway_protocol::codec::{
     write_control, write_stdio,
 };
 use litway_protocol::{
-    AppConfig, AudioCodec, ClientMsg, Frame, FrameCodec, FrameMeta, PROTOCOL_VERSION, ServerMsg,
+    AppConfig, AudioCodec, ClientMsg, ErrorCode, Frame, FrameCodec, FrameMeta, PROTOCOL_VERSION,
+    ServerMsg,
 };
 
 /// 连接 server 并完成 Hello/Welcome；返回已握手的 TCP 流。
@@ -261,7 +262,13 @@ where
                         state.set_metrics(metrics);
                     }
                     ServerMsg::Error { code, message } => {
-                        bail!("server error: {code:?} {message}");
+                        // 窗口/APP 在操作途中关闭是正常竞态（例如全屏切换
+                        // 重建 toplevel）；这类错误不应断开整个连接。
+                        if code == ErrorCode::AppNotFound {
+                            tracing::warn!(%message, "server reported a vanished app/window; ignoring");
+                        } else {
+                            bail!("server error: {code:?} {message}");
+                        }
                     }
                     ServerMsg::Pong { nonce } => {
                         state.note_pong(nonce);

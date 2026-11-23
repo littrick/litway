@@ -698,12 +698,9 @@ where
                     continue;
                 }
                 let Some((app, window_state)) = registry.find_window(window) else {
-                    let _ = control_tx
-                        .send(ServerMsg::Error {
-                            code: ErrorCode::AppNotFound,
-                            message: format!("window {window} not found"),
-                        })
-                        .await;
+                    // 窗口可能刚被 APP 关闭（全屏/最大化切换会重建
+                    // toplevel）。这是正常竞态，不能当成致命错误。
+                    tracing::debug!(window, "WindowResize for vanished window; ignored");
                     continue;
                 };
                 let fps = {

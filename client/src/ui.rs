@@ -530,14 +530,6 @@ impl WindowView {
         if width == 0 || height == 0 {
             return;
         }
-        // 最大化/真全屏时本地窗口尺寸由合成器控制，不能当成用户 resize
-        // 回报给 server；否则远端 APP 会被 resize 成本地屏幕大小
-        // （例如 3840×2132），软件渲染/编码会直接卡死。
-        if window.is_fullscreen() || window.is_maximized() {
-            self.last_bounds = (width, height);
-            self.last_user_activity = now;
-            return;
-        }
         // server 主动改尺寸时，不要把这帧的旧 bounds 当成用户拖动回写。
         // 如果新尺寸已经应用（applied_size 或 bounds 与 server 一致），
         // 就清掉 pending 并继续走正常流程，避免 pending/user_resizing 互锁。

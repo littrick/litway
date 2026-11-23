@@ -703,16 +703,6 @@ where
                     tracing::debug!(window, "WindowResize for vanished window; ignored");
                     continue;
                 };
-                // client 处于最大化/全屏时，本地窗口尺寸由它的合成器控制；
-                // 这时 client 回报的尺寸不应改写远端 APP 的窗口尺寸。
-                let pinned = window_state
-                    .confirmed()
-                    .or_else(|| Some(window_state.requested()))
-                    .is_some_and(|state| state.fullscreen || state.maximized);
-                if pinned {
-                    tracing::debug!(window, "WindowResize ignored while fullscreen/maximized");
-                    continue;
-                }
                 let fps = {
                     let mut config = window_state.config.lock().expect("window config poisoned");
                     config.width = width;

@@ -197,7 +197,17 @@ pub fn start(
     registry: Arc<AppRegistry>,
     default_config: AppConfig,
 ) -> io::Result<WaylandHandle> {
-    start_owned(listener, registry, default_config, None)
+    start_with_dmabuf(listener, registry, default_config, true)
+}
+
+/// 测试/工具用：可显式关闭 dmabuf 全局。
+pub fn start_with_dmabuf(
+    listener: UnixListener,
+    registry: Arc<AppRegistry>,
+    default_config: AppConfig,
+    dmabuf: bool,
+) -> io::Result<WaylandHandle> {
+    start_owned(listener, registry, default_config, None, dmabuf)
 }
 
 /// 启动一个归属某个 client 的 compositor；`None` 表示 legacy 全局 compositor。
@@ -206,6 +216,7 @@ pub fn start_owned(
     registry: Arc<AppRegistry>,
     default_config: AppConfig,
     owner: Option<SessionId>,
+    dmabuf: bool,
 ) -> io::Result<WaylandHandle> {
     type Ready = Result<(Ping, Arc<AtomicBool>), String>;
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Ready>(1);
@@ -220,6 +231,7 @@ pub fn start_owned(
                 registry,
                 default_config,
                 owner,
+                dmabuf,
                 thread_cmd_tx,
                 cmd_rx,
             ) {
@@ -272,6 +284,7 @@ fn init(
     registry: Arc<AppRegistry>,
     default_config: AppConfig,
     owner: Option<SessionId>,
+    dmabuf: bool,
     cmd_tx: calloop::channel::Sender<CompositorCmd>,
     cmd_rx: calloop::channel::Channel<CompositorCmd>,
 ) -> InitResult {
@@ -283,7 +296,10 @@ fn init(
     let display_handle = display.handle();
     surface::create_globals(&display_handle);
     shm::create_globals(&display_handle);
-    dmabuf::create_globals(&display_handle);
+    // 没有可访问 GPU 时不注册 dmabuf，避免软件 Vulkan 客户端误用后失败。
+    if dmabuf {
+        dmabuf::create_globals(&display_handle);
+    }
     output::create_globals(&display_handle);
     seat::create_globals(&display_handle);
     xdg::create_globals(&display_handle);

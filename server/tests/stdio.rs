@@ -58,6 +58,7 @@ async fn app_stdio_is_relayed_both_ways() {
         registry.clone(),
         AppConfig::default(),
         Vec::new(),
+        false,
         vec!["/bin/true".into()],
     ));
     tokio::spawn(serve(

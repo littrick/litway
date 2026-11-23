@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use litway_server::{AppConfig, AppRegistry, start};
+use litway_server::{AppConfig, AppRegistry, start, start_with_dmabuf};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle};
@@ -301,6 +301,30 @@ fn linear_dmabuf_is_published_as_cpu_frame() {
     drop(xdg_wm_base);
     drop(compositor);
     drop(dmabuf);
+    drop(queue);
+    drop(conn);
+    handle.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dmabuf_global_is_absent_when_disabled() {
+    let dir = temp_dir("dmabuf-off");
+    let path = dir.join("litway-0");
+    let listener = UnixListener::bind(&path).unwrap();
+    let registry = Arc::new(AppRegistry::new());
+    let mut handle =
+        start_with_dmabuf(listener, registry.clone(), AppConfig::default(), false).unwrap();
+
+    let stream = UnixStream::connect(&path).unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let (globals, mut queue) = registry_queue_init::<ClientState>(&conn).unwrap();
+    let qh = queue.handle();
+    let mut state = ClientState::default();
+    queue.roundtrip(&mut state).unwrap();
+    let bound: Result<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _> = globals.bind(&qh, 1..=3, ());
+    assert!(bound.is_err(), "dmabuf global must be absent");
+
     drop(queue);
     drop(conn);
     handle.stop();

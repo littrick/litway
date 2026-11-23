@@ -172,6 +172,10 @@ async fn main() -> Result<()> {
     let gpu = litway_server::gpu::GpuProfile::detect();
     gpu.log_startup();
     let gpu_env = gpu.sandbox_env(|key| std::env::var(key).ok());
+    // 没有可访问 GPU 时不广告 dmabuf：软件 Vulkan 客户端可能误选 dmabuf
+    // 后失败，容器/无权限环境要保持原来的 shm 回退。
+    let dmabuf_enabled = gpu.has_hardware();
+    tracing::info!(dmabuf = dmabuf_enabled, "sandbox dmabuf policy");
 
     let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli)?;
     let cmd_tx = handle.command_sender();
@@ -185,6 +189,7 @@ async fn main() -> Result<()> {
             fps: cli.fps,
         },
         gpu_env,
+        dmabuf_enabled,
         vec![cli.default_command.clone().unwrap_or_else(default_shell)],
     ));
 

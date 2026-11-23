@@ -23,6 +23,8 @@ pub struct SessionManager {
     registry: Arc<AppRegistry>,
     default_config: AppConfig,
     env: Vec<(String, String)>,
+    /// 是否给 session compositor 注册 linux-dmabuf 全局。
+    dmabuf: bool,
     default_command: Vec<String>,
     sessions: Mutex<HashMap<SessionId, Session>>,
 }
@@ -39,6 +41,7 @@ impl SessionManager {
         registry: Arc<AppRegistry>,
         default_config: AppConfig,
         env: Vec<(String, String)>,
+        dmabuf: bool,
         default_command: Vec<String>,
     ) -> Self {
         Self {
@@ -46,6 +49,7 @@ impl SessionManager {
             registry,
             default_config,
             env,
+            dmabuf,
             default_command,
             sessions: Mutex::new(HashMap::new()),
         }
@@ -75,6 +79,7 @@ impl SessionManager {
             self.registry.clone(),
             self.default_config,
             Some(client_id),
+            self.dmabuf,
         )?;
         let launch = LaunchContext {
             runtime_dir: runtime_dir.clone(),

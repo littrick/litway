@@ -57,6 +57,7 @@ async fn ctrl_c_is_delivered_to_app_process_group() {
         registry.clone(),
         AppConfig::default(),
         Vec::new(),
+        false,
         vec!["/bin/true".into()],
     ));
     tokio::spawn(serve(

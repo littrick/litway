@@ -50,6 +50,7 @@ async fn launch_spawns_command_and_acknowledges() {
         registry.clone(),
         AppConfig::default(),
         Vec::new(),
+        false,
         vec!["/bin/true".into()],
     ));
     tokio::spawn(serve(

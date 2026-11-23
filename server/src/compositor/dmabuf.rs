@@ -52,6 +52,25 @@ const SUPPORTED_FORMATS: [(u32, PixelFormat); 4] = [
     (FOURCC_XBGR8888, PixelFormat::Xbgr8888),
 ];
 
+/// 当前实际可导入的 `(fourcc, modifier)`；LINEAR 始终可用。
+pub(super) fn advertised_modifiers(state: &CompositorState) -> Vec<(u32, u64)> {
+    let mut pairs = Vec::new();
+    for (fourcc, _) in SUPPORTED_FORMATS {
+        pairs.push((fourcc, DRM_FORMAT_MOD_LINEAR));
+        #[cfg(not(target_env = "musl"))]
+        if let Some(egl) = &state.egl {
+            for &(format, modifier) in &egl.capabilities().modifiers {
+                if format == fourcc && modifier != DRM_FORMAT_MOD_LINEAR {
+                    pairs.push((fourcc, modifier));
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+}
+
 pub(super) fn create_globals(handle: &DisplayHandle) {
     // v3 = modifier 事件；v4 的 feedback 对象留到 EGL 导入阶段。
     handle.create_global::<CompositorState, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()>(3, ());
@@ -59,7 +78,7 @@ pub(super) fn create_globals(handle: &DisplayHandle) {
 
 impl GlobalDispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorState {
     fn bind(
-        _state: &mut Self,
+        state: &mut Self,
         _handle: &DisplayHandle,
         _client: &Client,
         resource: New<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
@@ -68,14 +87,27 @@ impl GlobalDispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorSta
     ) {
         let dmabuf = data_init.init(resource, ());
         let version = dmabuf.version();
+        let modifiers = advertised_modifiers(state);
         for (fourcc, _) in SUPPORTED_FORMATS {
             if version >= 3 {
-                dmabuf.modifier(fourcc, 0, 0);
+                for &(format, modifier) in &modifiers {
+                    if format == fourcc {
+                        dmabuf.modifier(
+                            fourcc,
+                            (modifier >> 32) as u32,
+                            (modifier & 0xffff_ffff) as u32,
+                        );
+                    }
+                }
             } else {
                 dmabuf.format(fourcc);
             }
         }
-        tracing::debug!(version, "linux-dmabuf global bound");
+        tracing::debug!(
+            version,
+            modifiers = modifiers.len(),
+            "linux-dmabuf global bound"
+        );
     }
 }
 
@@ -184,9 +216,10 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, Arc<ParamsData
                     .expect("dmabuf params poisoned")
                     .remove(&data.slot);
                 let flags = flags_value(flags);
-                let parsed = entry
-                    .ok_or("params not found")
-                    .and_then(|mut params| build_buffer(&mut params, width, height, format, flags));
+                let advertised = advertised_modifiers(state);
+                let parsed = entry.ok_or("params not found").and_then(|mut params| {
+                    build_buffer(&mut params, width, height, format, flags, &advertised)
+                });
                 match parsed {
                     Ok(import) => {
                         // create 的 wl_buffer 由服务端创建，并通过 created 事件下发。
@@ -221,9 +254,10 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, Arc<ParamsData
                     .expect("dmabuf params poisoned")
                     .remove(&data.slot);
                 let flags = flags_value(flags);
-                let parsed = entry
-                    .ok_or("params not found")
-                    .and_then(|mut params| build_buffer(&mut params, width, height, format, flags));
+                let advertised = advertised_modifiers(state);
+                let parsed = entry.ok_or("params not found").and_then(|mut params| {
+                    build_buffer(&mut params, width, height, format, flags, &advertised)
+                });
                 let (import, failed) = match parsed {
                     Ok(import) => (import, false),
                     Err(reason) => {
@@ -270,10 +304,12 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<DmabufData>> for CompositorState {
 
 /// 已导入（或导入失败）的 dmabuf buffer。
 pub(super) struct DmabufData {
-    /// 保持 fd 存活；dmabuf 的约定是 wl_buffer 存活期间 fd 有效。
-    /// CPU 读回前用 poll 等待隐式 fence，并做 dma-buf cache sync。
+    /// LINEAR mmap 路径：保持 fd 存活并做 fence wait/cache sync。
     file: Option<File>,
     map: Option<Mmap>,
+    /// EGL 路径（tiled 等）：保留 plane fd，在 commit 时导入。
+    planes: Vec<EglPlane>,
+    fourcc: u32,
     offset: usize,
     width: usize,
     height: usize,
@@ -281,11 +317,20 @@ pub(super) struct DmabufData {
     format: Option<PixelFormat>,
 }
 
+struct EglPlane {
+    file: File,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+}
+
 impl DmabufData {
     fn failed() -> Self {
         Self {
             file: None,
             map: None,
+            planes: Vec::new(),
+            fourcc: 0,
             offset: 0,
             width: 0,
             height: 0,
@@ -294,7 +339,9 @@ impl DmabufData {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn imported(
+        fourcc: u32,
         file: File,
         map: Mmap,
         offset: usize,
@@ -306,12 +353,85 @@ impl DmabufData {
         Self {
             file: Some(file),
             map: Some(map),
+            planes: Vec::new(),
+            fourcc,
             offset,
             width,
             height,
             stride,
             format: Some(format),
         }
+    }
+
+    fn egl_import(
+        fourcc: u32,
+        planes: Vec<EglPlane>,
+        width: usize,
+        height: usize,
+        format: PixelFormat,
+    ) -> Self {
+        Self {
+            file: None,
+            map: None,
+            offset: planes
+                .first()
+                .map(|plane| plane.offset as usize)
+                .unwrap_or(0),
+            stride: planes
+                .first()
+                .map(|plane| plane.stride as usize)
+                .unwrap_or(0),
+            planes,
+            fourcc,
+            width,
+            height,
+            format: Some(format),
+        }
+    }
+
+    pub(super) fn has_map(&self) -> bool {
+        self.map.is_some()
+    }
+
+    pub(super) fn plane_count(&self) -> usize {
+        self.planes.len()
+    }
+
+    /// EGL 导入 tiled/非可映射 buffer 并读回 top-down 像素。
+    #[cfg(not(target_env = "musl"))]
+    pub(super) fn egl_pixels(&self, importer: &crate::egl::Importer) -> Option<(Layout, Vec<u8>)> {
+        let format = self.format?;
+        if self.planes.is_empty() {
+            return None;
+        }
+        let planes: Vec<crate::egl::DmabufPlane> = self
+            .planes
+            .iter()
+            .map(|plane| crate::egl::DmabufPlane {
+                fd: plane.file.as_raw_fd(),
+                offset: plane.offset,
+                stride: plane.stride,
+                modifier: plane.modifier,
+            })
+            .collect();
+        let row = self.width.checked_mul(format.bytes_per_pixel())?;
+        let pixels = importer.read_pixels(
+            self.width as u32,
+            self.height as u32,
+            self.fourcc,
+            &planes,
+            format,
+        )?;
+        Some((
+            Layout {
+                offset: 0,
+                width: self.width,
+                height: self.height,
+                stride: row,
+                format,
+            },
+            pixels,
+        ))
     }
 
     /// 与 wl_shm 的 `BufferData::copy_pixels` 输出一致：去掉 stride padding。
@@ -365,6 +485,7 @@ fn build_buffer(
     height: i32,
     format: u32,
     flags: u32,
+    advertised: &[(u32, u64)],
 ) -> Result<DmabufData, &'static str> {
     if params.used {
         return Err("params already used");
@@ -382,31 +503,60 @@ fn build_buffer(
     let width = width as usize;
     let height = height as usize;
 
-    let mut plane = params.planes.pop().ok_or("no plane added")?;
-    if !params.planes.is_empty() {
-        return Err("multi-plane buffers are not supported");
+    if params.planes.is_empty() {
+        return Err("no plane added");
     }
-    if plane.plane_idx != 0 {
-        return Err("only plane 0 is supported");
+    // plane 必须从 0 连续编号；多 plane 常见于带 CCS 的 tiled modifier。
+    params.planes.sort_by_key(|plane| plane.plane_idx);
+    for (index, plane) in params.planes.iter().enumerate() {
+        if plane.plane_idx != index as u32 {
+            return Err("plane indices must be contiguous from 0");
+        }
+        if plane.fd < 0 {
+            return Err("plane fd missing");
+        }
     }
-    if plane.modifier != DRM_FORMAT_MOD_LINEAR && plane.modifier != DRM_FORMAT_MOD_INVALID {
-        return Err("unsupported modifier");
+    let plane0 = &params.planes[0];
+    let egl_modifier =
+        plane0.modifier != DRM_FORMAT_MOD_LINEAR && plane0.modifier != DRM_FORMAT_MOD_INVALID;
+    if egl_modifier && !advertised.contains(&(format, plane0.modifier)) {
+        return Err("modifier not advertised");
     }
-    let raw_fd = plane.fd;
-    if raw_fd < 0 {
-        return Err("plane fd missing");
-    }
-    plane.fd = -1;
-    // SAFETY：fd 由协议 add 传入，所有权已转交给这里；后续校验失败由 File
-    // 的 Drop 关闭。
-    let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
-
-    let stride = plane.stride as usize;
-    let offset = plane.offset as usize;
+    let stride = plane0.stride as usize;
+    let offset = plane0.offset as usize;
     let row = width * pixel_format.bytes_per_pixel();
     if stride < row {
         return Err("stride smaller than row");
     }
+
+    if egl_modifier {
+        let mut planes = Vec::with_capacity(params.planes.len());
+        for plane in params.planes.iter_mut() {
+            let raw_fd = std::mem::replace(&mut plane.fd, -1);
+            // SAFETY：fd 所有权从 params 转交给 File。
+            let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
+            planes.push(EglPlane {
+                file,
+                offset: plane.offset,
+                stride: plane.stride,
+                modifier: plane.modifier,
+            });
+        }
+        return Ok(DmabufData::egl_import(
+            format,
+            planes,
+            width,
+            height,
+            pixel_format,
+        ));
+    }
+    if params.planes.len() != 1 {
+        return Err("LINEAR buffers must have exactly one plane");
+    }
+    let plane = &mut params.planes[0];
+    let raw_fd = std::mem::replace(&mut plane.fd, -1);
+    // SAFETY：fd 所有权从 params 转交给 File。
+    let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
     let end = offset
         .checked_add(
             height
@@ -424,6 +574,7 @@ fn build_buffer(
         unsafe { MmapOptions::new().len(end).map(&file) }.map_err(|_| "failed to mmap dmabuf")?;
 
     Ok(DmabufData::imported(
+        format,
         file,
         map,
         offset,
@@ -522,7 +673,7 @@ mod tests {
     fn linear_import_strips_stride_padding() {
         let (file, path) = temp_file(32 * 3);
         let mut params = params_with_plane(file, 0, 32, DRM_FORMAT_MOD_LINEAR);
-        let data = build_buffer(&mut params, 4, 3, FOURCC_ARGB8888, 0).expect("import");
+        let data = build_buffer(&mut params, 4, 3, FOURCC_ARGB8888, 0, &[]).expect("import");
         let _ = std::fs::remove_file(path);
 
         let (layout, pixels) = data.copy_pixels().expect("copy");
@@ -539,7 +690,7 @@ mod tests {
     fn legacy_invalid_modifier_is_accepted() {
         let (file, path) = temp_file(4 * 4);
         let mut params = params_with_plane(file, 0, 16, DRM_FORMAT_MOD_INVALID);
-        let data = build_buffer(&mut params, 4, 1, FOURCC_XRGB8888, 0).expect("import");
+        let data = build_buffer(&mut params, 4, 1, FOURCC_XRGB8888, 0, &[]).expect("import");
         let _ = std::fs::remove_file(path);
         assert_eq!(data.copy_pixels().expect("copy").0.width, 4);
     }
@@ -548,7 +699,7 @@ mod tests {
     fn tiled_modifier_is_rejected() {
         let (file, path) = temp_file(4 * 4);
         let mut params = params_with_plane(file, 0, 16, 0x0100_0000_0000_0000);
-        assert!(build_buffer(&mut params, 4, 1, FOURCC_ARGB8888, 0).is_err());
+        assert!(build_buffer(&mut params, 4, 1, FOURCC_ARGB8888, 0, &[]).is_err());
         let _ = std::fs::remove_file(path);
     }
 
@@ -575,12 +726,12 @@ mod tests {
             ],
             used: false,
         };
-        assert!(build_buffer(&mut params, 4, 1, FOURCC_ARGB8888, 0).is_err());
+        assert!(build_buffer(&mut params, 4, 1, FOURCC_ARGB8888, 0, &[]).is_err());
         let _ = std::fs::remove_file(path);
 
         let (file, path) = temp_file(64);
         let mut params = params_with_plane(file, 0, 16, 0);
-        assert!(build_buffer(&mut params, 4, 1, 0x3231_564e, 0).is_err());
+        assert!(build_buffer(&mut params, 4, 1, 0x3231_564e, 0, &[]).is_err());
         let _ = std::fs::remove_file(path);
     }
 
@@ -588,7 +739,7 @@ mod tests {
     fn non_zero_flags_are_rejected() {
         let (file, path) = temp_file(64);
         let mut params = params_with_plane(file, 0, 16, 0);
-        assert!(build_buffer(&mut params, 4, 1, FOURCC_ARGB8888, 1).is_err());
+        assert!(build_buffer(&mut params, 4, 1, FOURCC_ARGB8888, 1, &[]).is_err());
         let _ = std::fs::remove_file(path);
     }
 

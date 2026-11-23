@@ -348,11 +348,6 @@ impl GpuProfile {
                 "GPU detected for sandbox"
             );
         }
-        if !self.hardware_icds.is_empty() {
-            tracing::debug!(
-                "hardware Vulkan ICD detected but not injected: compositor has no linux-dmabuf WSI"
-            );
-        }
     }
 }
 

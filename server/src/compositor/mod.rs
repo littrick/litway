@@ -294,6 +294,13 @@ fn init(
 
     let display = Display::<CompositorState>::new().map_err(|error| error.to_string())?;
     let display_handle = display.handle();
+    // 每个 compositor 在自己的线程上创建 EGL 上下文；失败时只广告 LINEAR。
+    #[cfg(not(target_env = "musl"))]
+    let egl = if dmabuf {
+        crate::egl::Importer::new()
+    } else {
+        None
+    };
     surface::create_globals(&display_handle);
     shm::create_globals(&display_handle);
     // 没有可访问 GPU 时不注册 dmabuf，避免软件 Vulkan 客户端误用后失败。
@@ -368,6 +375,8 @@ fn init(
             cmd_tx,
             default_config,
             configure_serial: AtomicU32::new(0),
+            #[cfg(not(target_env = "musl"))]
+            egl,
             surfaces: Mutex::new(Vec::new()),
             apps: Mutex::new(HashMap::new()),
             window_surfaces: Mutex::new(HashMap::new()),

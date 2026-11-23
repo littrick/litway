@@ -55,6 +55,9 @@ pub(super) struct CompositorState {
     pub dmabuf_params: Mutex<HashMap<u64, super::dmabuf::DmabufParams>>,
     /// 下一个 dmabuf params slot。
     pub dmabuf_slot: AtomicU64,
+    /// EGL dmabuf 导入器（仅非 musl；没有 GPU/EGL 时为 None）。
+    #[cfg(not(target_env = "musl"))]
+    pub egl: Option<crate::egl::Importer>,
     /// 全局 pointer focus；切换窗口/APP 前必须先给旧 surface 发 leave。
     pub pointer_focus: Mutex<Option<(AppId, litway_protocol::WindowId)>>,
     /// 全局 keyboard focus，处理方式同 pointer。
@@ -62,6 +65,16 @@ pub(super) struct CompositorState {
 }
 
 impl CompositorState {
+    #[cfg(not(target_env = "musl"))]
+    pub(super) fn egl_available(&self) -> bool {
+        self.egl.is_some()
+    }
+
+    #[cfg(target_env = "musl")]
+    pub(super) fn egl_available(&self) -> bool {
+        false
+    }
+
     /// 生成一个非零的 configure serial。
     pub(super) fn next_configure_serial(&self) -> u32 {
         self.configure_serial.fetch_add(1, Ordering::SeqCst) + 1
@@ -555,6 +568,8 @@ mod tests {
             cmd_tx,
             default_config: AppConfig::default(),
             configure_serial: AtomicU32::new(0),
+            #[cfg(not(target_env = "musl"))]
+            egl: None,
             surfaces: Mutex::new(vec![surface]),
             apps: Mutex::new(HashMap::from([(1, AppHandles::default())])),
             window_surfaces: Mutex::new(HashMap::new()),

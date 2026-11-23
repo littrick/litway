@@ -134,7 +134,7 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for CompositorState {
 
 impl Dispatch<wl_surface::WlSurface, Arc<Mutex<SurfaceState>>> for CompositorState {
     fn request(
-        _state: &mut Self,
+        compositor: &mut Self,
         _client: &Client,
         _resource: &wl_surface::WlSurface,
         request: wl_surface::Request,
@@ -150,7 +150,7 @@ impl Dispatch<wl_surface::WlSurface, Arc<Mutex<SurfaceState>>> for CompositorSta
                 data.lock().expect("surface poisoned").scale = scale.clamp(1, 4) as u8;
             }
             wl_surface::Request::Commit => {
-                commit_surface(data);
+                commit_surface(data, compositor);
             }
             wl_surface::Request::Frame { callback } => {
                 let callback = data_init.init(callback, ());
@@ -194,7 +194,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for CompositorState {
 }
 
 /// 应用一次 attach/commit，把像素发布到 app 的最新帧。
-fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
+fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState) {
     let mut state = data.lock().expect("surface poisoned");
 
     if let Some(attach) = state.pending_attach.take() {
@@ -236,8 +236,28 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>) {
                 .and_then(|data| data.copy_pixels())
         });
 
+    #[cfg(not(target_env = "musl"))]
+    let copied = copied.or_else(|| {
+        buffer.data::<Arc<DmabufData>>().and_then(|data| {
+            compositor
+                .egl
+                .as_ref()
+                .and_then(|importer| data.egl_pixels(importer))
+        })
+    });
+
     let Some((layout, pixels)) = copied else {
-        tracing::debug!(app = state.app_id, "buffer 布局不可用，跳过发布");
+        if let Some(data) = buffer.data::<Arc<DmabufData>>() {
+            tracing::debug!(
+                app = state.app_id,
+                has_map = data.has_map(),
+                planes = data.plane_count(),
+                egl = compositor.egl_available(),
+                "dmabuf 读回失败，跳过发布"
+            );
+        } else {
+            tracing::debug!(app = state.app_id, "buffer 布局不可用，跳过发布");
+        }
         release_buffer(&buffer);
         return;
     };

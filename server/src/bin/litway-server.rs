@@ -176,6 +176,17 @@ async fn main() -> Result<()> {
     // 后失败，容器/无权限环境要保持原来的 shm 回退。
     let dmabuf_enabled = gpu.has_hardware();
     tracing::info!(dmabuf = dmabuf_enabled, "sandbox dmabuf policy");
+    #[cfg(not(target_env = "musl"))]
+    if dmabuf_enabled {
+        match litway_server::egl::probe() {
+            Some(capabilities) => tracing::info!(
+                formats = capabilities.formats.len(),
+                modifiers = capabilities.modifiers.len(),
+                "EGL dmabuf import available"
+            ),
+            None => tracing::info!("EGL dmabuf import unavailable; dmabuf uses LINEAR mmap"),
+        }
+    }
 
     let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli)?;
     let cmd_tx = handle.command_sender();

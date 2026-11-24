@@ -14,5 +14,6 @@ pub mod h264;
 pub mod net;
 pub mod png;
 pub mod store;
+pub mod trace;
 
 pub mod ui;

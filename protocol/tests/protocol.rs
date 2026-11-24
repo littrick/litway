@@ -76,7 +76,14 @@ fn client_msgs() -> Vec<ClientMsg> {
             enabled: true,
             opus: true,
         },
-        ClientMsg::Ping { nonce: 42 },
+        ClientMsg::Ping {
+            nonce: 42,
+            client_ns: 1_700_000_000_000_000_000,
+        },
+        ClientMsg::TraceStart {
+            server_base_ns: 1_700_000_000_123_456_789,
+        },
+        ClientMsg::TraceStop,
     ]
 }
 
@@ -140,7 +147,15 @@ fn server_msgs() -> Vec<ServerMsg> {
             code: ErrorCode::BadMessage,
             message: "bad".into(),
         },
-        ServerMsg::Pong { nonce: 42 },
+        ServerMsg::Pong {
+            nonce: 42,
+            client_ns: 1_700_000_000_000_000_000,
+            server_recv_ns: 1_700_000_000_000_500_000,
+            server_send_ns: 1_700_000_000_000_600_000,
+        },
+        ServerMsg::TraceChunk {
+            data: vec![1, 2, 3, 4],
+        },
     ]
 }
 

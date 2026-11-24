@@ -128,11 +128,15 @@ fn bind_wayland(runtime_dir: &Path, name: &str) -> Result<(UnixListener, PathBuf
     Ok((listener, path))
 }
 
-fn start_wayland(cli: &Cli) -> Result<(WaylandHandle, Arc<AppRegistry>, PathBuf, PathBuf)> {
+fn start_wayland(
+    cli: &Cli,
+    trace_stream: litway_trace::TraceStreamHandle,
+) -> Result<(WaylandHandle, Arc<AppRegistry>, PathBuf, PathBuf)> {
     let runtime_dir = server_runtime_dir()?;
     let (listener, socket_path) = bind_wayland(&runtime_dir, &cli.socket_name)?;
     let registry = Arc::new(AppRegistry::new());
     registry.set_video_codec(cli.video_codec.to_codec());
+    registry.set_trace_stream(trace_stream);
     let encoder_choice = cli.video_encoder.to_choice();
     registry.set_video_encoder(encoder_choice);
     if encoder_choice == litway_video::BackendChoice::Auto
@@ -163,7 +167,10 @@ fn start_wayland(cli: &Cli) -> Result<(WaylandHandle, Arc<AppRegistry>, PathBuf,
 ///
 /// 设置 `LITWAY_TRACE=/path/to/trace.pftrace` 时额外挂载 Perfetto Layer；
 /// 日志过滤只作用于 fmt 输出，trace 文件仍能看到 debug/trace 事件与 span。
-fn init_logging() {
+///
+/// 另外始终挂载一个可动态启停的 trace 流 Layer：client 通过
+/// `TraceStart` 请求时，把本进程所有 session 的 packet 发给它。
+fn init_logging() -> litway_trace::TraceStreamHandle {
     use tracing_subscriber::Layer;
     use tracing_subscriber::filter::FilterFn;
     use tracing_subscriber::layer::SubscriberExt;
@@ -184,10 +191,20 @@ fn init_logging() {
             }
         }
     });
+
+    let (stream_layer, stream_handle) =
+        litway_trace::TraceStreamLayer::new(2, 1u64 << 32, "server/");
+    let stream_filter_handle = stream_handle.clone();
+    let stream_filter = FilterFn::new(move |metadata| {
+        stream_filter_handle.is_enabled() && litway_trace::is_litway_target(metadata)
+    });
+
     let subscriber = tracing_subscriber::registry()
         .with(fmt_layer)
-        .with(perfetto);
+        .with(perfetto)
+        .with(stream_layer.with_filter(stream_filter));
     let _ = subscriber.try_init();
+    stream_handle
 }
 
 /// 默认 shell：优先用户 SHELL，其次 bash，最后 POSIX sh。
@@ -208,7 +225,7 @@ fn default_shell() -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_logging();
+    let trace_stream = init_logging();
     // 容器里 server 常是 PID 1；orphan 孙进程会 reparent 到这里，
     // 必须有人回收，否则留下 <defunct>。
     litway_server::reaper::enable_subreaper();
@@ -245,7 +262,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli)?;
+    let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli, trace_stream)?;
     let cmd_tx = handle.command_sender();
 
     let sessions = Arc::new(SessionManager::new(

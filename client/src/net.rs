@@ -291,8 +291,14 @@ where
                             bail!("server error: {code:?} {message}");
                         }
                     }
-                    ServerMsg::Pong { nonce } => {
-                        state.note_pong(nonce);
+                    ServerMsg::Pong {
+                        nonce,
+                        client_ns: _,
+                        server_recv_ns,
+                        server_send_ns,
+                    } => {
+                        let client_recv_ns = litway_trace::now_ns();
+                        state.note_pong(nonce, client_recv_ns, server_recv_ns, server_send_ns);
                         // 把连接级 RTT 关联到 session，供 per-session 指标使用。
                         let session = state.session();
                         let rtt = state.rtt_us();
@@ -301,6 +307,24 @@ where
                                 session,
                                 rtt_us: rtt,
                             });
+                        }
+                        if crate::trace::enabled()
+                            && state.clock_ready()
+                            && state.take_trace_start()
+                        {
+                            let base = crate::trace::base_ns() as i128
+                                + i128::from(state.clock_offset_ns());
+                            let server_base_ns = base.clamp(0, i128::from(u64::MAX)) as u64;
+                            tracing::info!(
+                                offset_ms = state.clock_offset_ns() as f64 / 1e6,
+                                "trace clock aligned; starting server trace"
+                            );
+                            state.send_input(ClientMsg::TraceStart { server_base_ns });
+                        }
+                    }
+                    ServerMsg::TraceChunk { data } => {
+                        if let Some(handle) = crate::trace::handle() {
+                            handle.append_raw(&data);
                         }
                     }
                     ServerMsg::Welcome { .. } => {}

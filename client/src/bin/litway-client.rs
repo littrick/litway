@@ -300,8 +300,11 @@ fn init_logging() {
     // 与 server 相同：LITWAY_TRACE 存在时额外写一份 Perfetto trace；
     // fmt 过滤不影响 trace，debug/trace 事件仍然会进 trace 文件。
     let perfetto = std::env::var_os("LITWAY_TRACE").and_then(|path| {
-        match litway_trace::PerfettoLayer::new(&path) {
-            Ok(layer) => Some(layer.with_filter(FilterFn::new(litway_trace::is_litway_target))),
+        match litway_trace::PerfettoLayer::with_handle(&path) {
+            Ok((layer, handle)) => {
+                litway_client::trace::install(handle);
+                Some(layer.with_filter(FilterFn::new(litway_trace::is_litway_target)))
+            }
             Err(error) => {
                 eprintln!(
                     "litway-trace: 无法创建 {:?}: {error}",
@@ -538,8 +541,9 @@ async fn run_network_loop(
         loop {
             ticker.tick().await;
             let nonce = start.elapsed().as_micros() as u64 + 1;
-            ping_state.begin_ping(nonce);
-            ping_state.send_input(ClientMsg::Ping { nonce });
+            let client_ns = litway_trace::now_ns();
+            ping_state.begin_ping(nonce, client_ns);
+            ping_state.send_input(ClientMsg::Ping { nonce, client_ns });
         }
     });
 

@@ -3,7 +3,9 @@
 //! reader 整帧替换 `ArcSwapOption`，截图/控制读取同一份 `Arc`，不会看到半帧。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering,
+};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -159,10 +161,17 @@ pub struct ClientState {
     launch_error: Mutex<Option<String>>,
     /// LaunchAccepted 返回的 session id；未 Launch 时为 0。
     session: AtomicU64,
-    /// 最近一次发出、尚未收到 Pong 的 nonce 和发送时刻。
-    ping: Mutex<Option<(u64, Instant)>>,
+    /// 最近一次发出、尚未收到 Pong 的 nonce、发送时刻和 client 时钟。
+    ping: Mutex<Option<(u64, Instant, u64)>>,
     /// 最近一次测得的 TCP 往返时延（µs）。
     rtt_us: AtomicU64,
+    /// server_clock - client_clock（ns）；由最小 RTT 的 Pong 估计。
+    clock_offset_ns: AtomicI64,
+    /// clock sync 样本中的最小网络 RTT（ns）。
+    clock_best_rtt_ns: AtomicU64,
+    clock_ready: AtomicBool,
+    /// 是否已经向 server 发送 TraceStart。
+    trace_started: AtomicBool,
     /// client 指定的 session 帧率上限；0 表示沿用 server 默认。
     fps_cap: AtomicU16,
     traffic: ArcSwap<Traffic>,
@@ -187,6 +196,10 @@ impl Default for ClientState {
             session: AtomicU64::new(0),
             ping: Mutex::new(None),
             rtt_us: AtomicU64::new(0),
+            clock_offset_ns: AtomicI64::new(0),
+            clock_best_rtt_ns: AtomicU64::new(u64::MAX),
+            clock_ready: AtomicBool::new(false),
+            trace_started: AtomicBool::new(false),
             fps_cap: AtomicU16::new(0),
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
@@ -359,25 +372,66 @@ impl ClientState {
         self.session.load(Ordering::Acquire)
     }
 
-    /// 记录一次 Ping 的 nonce 和发送时刻；新的 Ping 会覆盖未完成的旧 Ping。
-    pub fn begin_ping(&self, nonce: u64) {
-        *self.ping.lock().expect("ping poisoned") = Some((nonce, Instant::now()));
+    /// 记录一次 Ping 的 nonce、发送时刻和 client 时钟；新的 Ping 会覆盖
+    /// 未完成的旧 Ping。
+    pub fn begin_ping(&self, nonce: u64, client_ns: u64) {
+        *self.ping.lock().expect("ping poisoned") = Some((nonce, Instant::now(), client_ns));
     }
 
-    /// 收到 Pong 时更新 RTT；迟到的旧 nonce 直接忽略。
-    pub fn note_pong(&self, nonce: u64) {
+    /// 收到 Pong 时更新 RTT 和时钟偏移；迟到的旧 nonce 直接忽略。
+    ///
+    /// 偏移用 4 时间戳的 NTP 公式估计，只接受网络 RTT 更小的样本。
+    pub fn note_pong(
+        &self,
+        nonce: u64,
+        client_recv_ns: u64,
+        server_recv_ns: u64,
+        server_send_ns: u64,
+    ) -> Option<i64> {
         let mut guard = self.ping.lock().expect("ping poisoned");
-        if let Some((sent, at)) = *guard
-            && sent == nonce
-        {
-            self.rtt_us
-                .store(at.elapsed().as_micros() as u64, Ordering::Relaxed);
-            *guard = None;
+        let (sent, at, client_send_ns) = (*guard)?;
+        if sent != nonce {
+            return None;
         }
+        self.rtt_us
+            .store(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        *guard = None;
+        drop(guard);
+
+        if client_recv_ns < client_send_ns || server_send_ns < server_recv_ns {
+            return None;
+        }
+        let network_rtt_ns =
+            (client_recv_ns - client_send_ns).saturating_sub(server_send_ns - server_recv_ns);
+        if network_rtt_ns >= self.clock_best_rtt_ns.load(Ordering::Relaxed) {
+            return None;
+        }
+        let offset = ((i128::from(server_recv_ns) - i128::from(client_send_ns))
+            + (i128::from(server_send_ns) - i128::from(client_recv_ns)))
+            / 2;
+        let offset = i64::try_from(offset).unwrap_or(0);
+        self.clock_best_rtt_ns
+            .store(network_rtt_ns, Ordering::Relaxed);
+        self.clock_offset_ns.store(offset, Ordering::Relaxed);
+        self.clock_ready.store(true, Ordering::Release);
+        Some(offset)
     }
 
     pub fn rtt_us(&self) -> u64 {
         self.rtt_us.load(Ordering::Relaxed)
+    }
+
+    pub fn clock_offset_ns(&self) -> i64 {
+        self.clock_offset_ns.load(Ordering::Relaxed)
+    }
+
+    pub fn clock_ready(&self) -> bool {
+        self.clock_ready.load(Ordering::Acquire)
+    }
+
+    /// 第一次调用返回 true，用于只发一次 TraceStart。
+    pub fn take_trace_start(&self) -> bool {
+        !self.trace_started.swap(true, Ordering::AcqRel)
     }
 
     pub fn set_fps_cap(&self, fps: u16) {
@@ -450,5 +504,30 @@ impl ClientState {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_offset_uses_lowest_rtt_sample() {
+        let state = ClientState::new();
+        state.begin_ping(1, 1_000);
+        // 上行 100ns、下行 100ns、server 处理 50ns：偏移为 0。
+        assert_eq!(state.note_pong(1, 1_250, 1_100, 1_150), Some(0));
+        assert!(state.clock_ready());
+        assert_eq!(state.clock_offset_ns(), 0);
+
+        // 更大的网络 RTT 不应覆盖更优样本。
+        state.begin_ping(2, 10_000);
+        assert_eq!(state.note_pong(2, 10_500, 10_400, 10_450), None);
+        assert_eq!(state.clock_offset_ns(), 0);
+
+        // 更小 RTT、server 快 1ms 的样本应被接受。
+        state.begin_ping(3, 20_000);
+        assert_eq!(state.note_pong(3, 20_100, 21_050, 21_060), Some(1_005));
+        assert_eq!(state.clock_offset_ns(), 1_005);
     }
 }

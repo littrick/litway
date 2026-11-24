@@ -151,9 +151,13 @@ pub async fn serve(
         let sessions = sessions.clone();
         let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            if let Err(error) =
-                handle_connection(stream, client_id, registry, token, cmd_tx, sessions).await
-            {
+            let result =
+                handle_connection(stream, client_id, registry.clone(), token, cmd_tx, sessions)
+                    .await;
+            if let Some(stream) = registry.trace_stream() {
+                stream.stop_if_owner(client_id);
+            }
+            if let Err(error) = result {
                 tracing::info!(%addr, %error, "tcp 连接结束");
             }
         });
@@ -822,8 +826,36 @@ where
                 }
                 let _ = control_tx.send(ServerMsg::Traffic { traffic }).await;
             }
-            ClientMsg::Ping { nonce } => {
-                let _ = control_tx.send(ServerMsg::Pong { nonce }).await;
+            ClientMsg::Ping { nonce, client_ns } => {
+                let server_recv_ns = litway_trace::now_ns();
+                let server_send_ns = litway_trace::now_ns();
+                let _ = control_tx
+                    .send(ServerMsg::Pong {
+                        nonce,
+                        client_ns,
+                        server_recv_ns,
+                        server_send_ns,
+                    })
+                    .await;
+            }
+            ClientMsg::TraceStart { server_base_ns } => {
+                let Some(stream) = registry.trace_stream() else {
+                    continue;
+                };
+                let sink_tx = control_tx.clone();
+                let sink: std::sync::Arc<dyn Fn(Vec<u8>) + Send + Sync> =
+                    std::sync::Arc::new(move |data: Vec<u8>| {
+                        // control 通道满时丢弃这块 trace，不能阻塞编码线程。
+                        let _ = sink_tx.try_send(ServerMsg::TraceChunk { data });
+                    });
+                stream.start(client_id, server_base_ns, sink);
+                tracing::info!(session = client_id, "trace streaming enabled");
+            }
+            ClientMsg::TraceStop => {
+                if let Some(stream) = registry.trace_stream() {
+                    stream.stop_if_owner(client_id);
+                    tracing::info!(session = client_id, "trace streaming disabled");
+                }
             }
             ClientMsg::SessionFps { fps } => {
                 if !(1..=240).contains(&fps) {

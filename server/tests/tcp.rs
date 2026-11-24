@@ -149,11 +149,17 @@ async fn tcp_handshake_snapshot_and_control() {
         _ => unreachable!(),
     }
 
-    write_control(&mut stream, &ClientMsg::Ping { nonce: 42 })
-        .await
-        .unwrap();
+    write_control(
+        &mut stream,
+        &ClientMsg::Ping {
+            nonce: 42,
+            client_ns: 1_700_000_000_000_000_000,
+        },
+    )
+    .await
+    .unwrap();
     let pong = next_msg(&mut stream, |msg| matches!(msg, ServerMsg::Pong { .. })).await;
-    assert!(matches!(pong, ServerMsg::Pong { nonce: 42 }));
+    assert!(matches!(pong, ServerMsg::Pong { nonce: 42, .. }));
 
     write_control(&mut stream, &ClientMsg::GetTraffic)
         .await

@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-pub const PROTOCOL_VERSION: u16 = 21;
+/// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk。
+pub const PROTOCOL_VERSION: u16 = 22;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -182,7 +183,16 @@ pub enum ClientMsg {
     },
     Ping {
         nonce: u64,
+        /// client 发送时的 UNIX epoch 纳秒。
+        client_ns: u64,
     },
+    /// client 请求把 server 全进程 trace 流到本连接。
+    TraceStart {
+        /// server 端 trace 时间原点（server 时钟的 UNIX epoch ns），
+        /// 由 client 的 trace base + clock offset 计算。
+        server_base_ns: u64,
+    },
+    TraceStop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +293,17 @@ pub enum ServerMsg {
     },
     Pong {
         nonce: u64,
+        /// 原样返回 client 的发送时间。
+        client_ns: u64,
+        /// server 收到 Ping 的时间（server 时钟 UNIX epoch ns）。
+        server_recv_ns: u64,
+        /// server 发出 Pong 的时间（server 时钟 UNIX epoch ns）。
+        server_send_ns: u64,
+    },
+    /// server 全进程 trace 的一段原始 Perfetto Trace 消息，client 直接
+    /// 追加到本地 `.pftrace` 文件。
+    TraceChunk {
+        data: Vec<u8>,
     },
 }
 

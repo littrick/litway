@@ -19,10 +19,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
-use std::time::Instant;
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id};
@@ -30,10 +29,25 @@ use tracing::{Event, Metadata, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
+mod stream;
+
+pub use stream::{TraceStreamHandle, TraceStreamLayer};
+
 /// Perfetto `TrackEvent.Type`。
-const TYPE_SLICE_BEGIN: u64 = 1;
-const TYPE_SLICE_END: u64 = 2;
-const TYPE_INSTANT: u64 = 3;
+pub(crate) const TYPE_SLICE_BEGIN: u64 = 1;
+pub(crate) const TYPE_SLICE_END: u64 = 2;
+pub(crate) const TYPE_INSTANT: u64 = 3;
+
+/// UNIX epoch 纳秒。
+///
+/// server/client 都用它做 trace 时间戳和 clock sync；跨机器时由
+/// client 的 Ping/Pong 偏移修正。
+pub fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
 
 /// 只保留 litway 自身与显式 `litway.trace` 目标，过滤掉 calloop/GPUI
 /// 等依赖的高频 TRACE 日志（calloop 每个 timer tick 会打两条）。
@@ -47,11 +61,11 @@ pub fn is_litway_target(metadata: &Metadata<'_>) -> bool {
 /// 写入是同步的（每个 packet 一次 `write_all`），只建议在调试/profile
 /// 时通过 `LITWAY_TRACE` 启用；正常路径不创建该 Layer，开销为零。
 pub struct PerfettoLayer {
-    writer: Mutex<Writer>,
+    writer: Arc<Mutex<Writer>>,
     tracks: Mutex<HashMap<ThreadId, Track>>,
     spans: Mutex<HashMap<Id, SpanInfo>>,
     next_uuid: AtomicU64,
-    base: Instant,
+    base_ns: u64,
 }
 
 struct Track {
@@ -73,30 +87,72 @@ struct Writer {
     broken: bool,
 }
 
+/// 写入 trace 文件的句柄；client 用它追加 server 流过来的原始 Perfetto
+/// packet（`Trace.packet` 消息可直接拼接）。
+#[derive(Clone)]
+pub struct TraceHandle {
+    writer: Arc<Mutex<Writer>>,
+    base_ns: u64,
+}
+
+impl TraceHandle {
+    /// 本 trace 的时间原点（UNIX epoch ns）。server 端用
+    /// `client_base + clock_offset` 作为自己的时间原点，实现对齐。
+    pub fn base_ns(&self) -> u64 {
+        self.base_ns
+    }
+
+    /// 追加一段完整的 Perfetto `Trace` 消息（来自 server）。
+    pub fn append_raw(&self, bytes: &[u8]) {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if writer.broken {
+            return;
+        }
+        if let Err(error) = writer.file.write_all(bytes) {
+            eprintln!("litway-trace: 追加 server trace 失败: {error}");
+            writer.broken = true;
+        }
+    }
+}
+
 impl PerfettoLayer {
     /// 创建/截断 trace 文件并返回 Layer。
     pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::with_handle(path).map(|(layer, _handle)| layer)
+    }
+
+    /// 创建 trace 文件，同时返回可用于追加远端 packet 的句柄。
+    pub fn with_handle(path: impl AsRef<Path>) -> io::Result<(Self, TraceHandle)> {
         let file = OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
             .open(path)?;
-        Ok(Self {
-            writer: Mutex::new(Writer {
-                file,
-                first_packet: true,
-                known_tracks: HashSet::new(),
-                broken: false,
-            }),
-            tracks: Mutex::new(HashMap::new()),
-            spans: Mutex::new(HashMap::new()),
-            next_uuid: AtomicU64::new(1),
-            base: Instant::now(),
-        })
+        let writer = Arc::new(Mutex::new(Writer {
+            file,
+            first_packet: true,
+            known_tracks: HashSet::new(),
+            broken: false,
+        }));
+        let base_ns = now_ns();
+        let handle = TraceHandle {
+            writer: writer.clone(),
+            base_ns,
+        };
+        Ok((
+            Self {
+                writer,
+                tracks: Mutex::new(HashMap::new()),
+                spans: Mutex::new(HashMap::new()),
+                next_uuid: AtomicU64::new(1),
+                base_ns,
+            },
+            handle,
+        ))
     }
 
     fn timestamp(&self) -> u64 {
-        self.base.elapsed().as_nanos().min(u64::MAX as u128) as u64
+        now_ns().saturating_sub(self.base_ns)
     }
 
     /// 当前线程的 track uuid；首次使用时写入 TrackDescriptor。
@@ -212,10 +268,10 @@ where
 }
 
 #[derive(Default)]
-struct FieldText(String);
+pub(crate) struct FieldText(pub(crate) String);
 
 impl FieldText {
-    fn push(&mut self, name: &str, value: impl std::fmt::Display) {
+    pub(crate) fn push(&mut self, name: &str, value: impl std::fmt::Display) {
         if !self.0.is_empty() {
             self.0.push(' ');
         }
@@ -258,21 +314,7 @@ impl Writer {
         data_field: u32,
         payload: &[u8],
     ) -> io::Result<()> {
-        let mut packet = Vec::new();
-        if let Some(timestamp) = timestamp {
-            put_varint_field(&mut packet, 8, timestamp);
-        }
-        // TrackEvent 要求 trusted_packet_sequence_id；固定为 1。
-        put_varint_field(&mut packet, 10, 1);
-        put_bytes_field(&mut packet, data_field, payload);
-        if self.first_packet {
-            // SEQ_INCREMENTAL_STATE_CLEARED：告知 Perfetto 这是序列首包。
-            put_varint_field(&mut packet, 13, 1);
-            self.first_packet = false;
-        }
-
-        let mut trace = Vec::with_capacity(packet.len() + 8);
-        put_bytes_field(&mut trace, 1, &packet);
+        let trace = encode_packet(1, &mut self.first_packet, timestamp, data_field, payload);
         self.file.write_all(&trace)
     }
 
@@ -302,6 +344,59 @@ impl Writer {
         }
         self.write_packet(Some(timestamp), 11, &event)
     }
+}
+
+pub(crate) fn encode_packet(
+    sequence_id: u32,
+    first_packet: &mut bool,
+    timestamp: Option<u64>,
+    data_field: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut packet = Vec::new();
+    if let Some(timestamp) = timestamp {
+        put_varint_field(&mut packet, 8, timestamp);
+    }
+    put_varint_field(&mut packet, 10, u64::from(sequence_id));
+    put_bytes_field(&mut packet, data_field, payload);
+    if *first_packet {
+        // SEQ_INCREMENTAL_STATE_CLEARED：告知 Perfetto 这是序列首包。
+        put_varint_field(&mut packet, 13, 1);
+        *first_packet = false;
+    }
+    let mut trace = Vec::with_capacity(packet.len() + 8);
+    put_bytes_field(&mut trace, 1, &packet);
+    trace
+}
+
+pub(crate) fn encode_descriptor_packet(
+    sequence_id: u32,
+    first_packet: &mut bool,
+    uuid: u64,
+    name: &str,
+) -> Vec<u8> {
+    let mut descriptor = Vec::new();
+    put_varint_field(&mut descriptor, 1, uuid);
+    put_str_field(&mut descriptor, 2, name);
+    encode_packet(sequence_id, first_packet, None, 60, &descriptor)
+}
+
+pub(crate) fn encode_event_packet(
+    sequence_id: u32,
+    first_packet: &mut bool,
+    timestamp: u64,
+    track: u64,
+    kind: u64,
+    name: Option<&str>,
+) -> Vec<u8> {
+    let mut event = Vec::new();
+    put_varint_field(&mut event, 9, kind);
+    put_varint_field(&mut event, 11, track);
+    put_str_field(&mut event, 22, "litway.trace");
+    if let Some(name) = name {
+        put_str_field(&mut event, 23, name);
+    }
+    encode_packet(sequence_id, first_packet, Some(timestamp), 11, &event)
 }
 
 fn put_varint(buf: &mut Vec<u8>, mut value: u64) {

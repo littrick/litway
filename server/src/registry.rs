@@ -15,6 +15,7 @@ use crate::traffic::TrafficCounters;
 use litway_protocol::{
     AppId, AppMetrics, FrameCodec, Metrics, SessionMetrics, WindowId, WindowMetrics,
 };
+use litway_trace::TraceStreamHandle;
 use litway_video::{BackendChoice, EncoderConfig, VideoEncoder, bitrate_for, new_encoder};
 
 /// server 内部 client 标识；每个 TCP 连接一个。
@@ -256,6 +257,7 @@ pub struct AppRegistry {
     sessions: Mutex<BTreeMap<SessionId, Arc<SessionTrafficCounters>>>,
     video_codec: Mutex<FrameCodec>,
     video_encoder: Mutex<BackendChoice>,
+    trace_stream: Mutex<Option<TraceStreamHandle>>,
 }
 
 impl AppRegistry {
@@ -270,6 +272,7 @@ impl AppRegistry {
             sessions: Mutex::new(BTreeMap::new()),
             video_codec: Mutex::new(FrameCodec::Raw),
             video_encoder: Mutex::new(BackendChoice::OpenH264),
+            trace_stream: Mutex::new(None),
         }
     }
 
@@ -288,6 +291,17 @@ impl AppRegistry {
 
     pub fn video_codec(&self) -> FrameCodec {
         *self.video_codec.lock().expect("video codec poisoned")
+    }
+
+    pub fn set_trace_stream(&self, handle: TraceStreamHandle) {
+        *self.trace_stream.lock().expect("trace stream poisoned") = Some(handle);
+    }
+
+    pub fn trace_stream(&self) -> Option<TraceStreamHandle> {
+        self.trace_stream
+            .lock()
+            .expect("trace stream poisoned")
+            .clone()
     }
 
     pub fn set_video_encoder(&self, choice: BackendChoice) {

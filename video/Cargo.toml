@@ -4,9 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = []
-# VA-API 后端需要构建机安装 libva-dev，运行机安装 libva2；
-# 默认关闭以保持 glibc/容器/musl 构建的可移植性。
+# 默认启用 VA-API；构建机需要 libva-dev，运行机需要 libva2/libva-drm2。
+# musl target 没有 vacc 依赖，会自动排除该后端。
+default = ["vaapi"]
 vaapi = ["dep:vacc-vaapi-encode", "dep:vacc-core"]
 
 [dependencies]

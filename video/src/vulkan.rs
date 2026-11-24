@@ -176,6 +176,11 @@ impl VideoEncoder for VulkanEncoder {
     }
 }
 
+/// auto 探测：创建/复用 Vulkan Video context 并检查 H.264 encode 支持。
+pub(crate) fn available() -> bool {
+    shared_context().is_some()
+}
+
 fn shared_context() -> Option<&'static VideoContext> {
     CONTEXT
         .get_or_init(|| {

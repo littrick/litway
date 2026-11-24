@@ -54,7 +54,7 @@ struct Cli {
 
     /// H.264 编码后端：openh264 为软件；vulkan/vaapi 为硬件编码；
     /// auto 在 Linux 优先 VA-API，其次 Vulkan，最后 OpenH264。
-    #[arg(long, value_enum, default_value = "openh264")]
+    #[arg(long, value_enum, default_value = "auto")]
     video_encoder: VideoEncoderArg,
 }
 
@@ -133,7 +133,15 @@ fn start_wayland(cli: &Cli) -> Result<(WaylandHandle, Arc<AppRegistry>, PathBuf,
     let (listener, socket_path) = bind_wayland(&runtime_dir, &cli.socket_name)?;
     let registry = Arc::new(AppRegistry::new());
     registry.set_video_codec(cli.video_codec.to_codec());
-    registry.set_video_encoder(cli.video_encoder.to_choice());
+    let encoder_choice = cli.video_encoder.to_choice();
+    registry.set_video_encoder(encoder_choice);
+    if encoder_choice == litway_video::BackendChoice::Auto
+        && cli.video_codec.to_codec() == FrameCodec::H264
+    {
+        // 启动时探测一次，日志里能看到实际选中的后端；失败时后续
+        // new_encoder 仍会回退 OpenH264。
+        litway_video::auto_backend();
+    }
     let config = AppConfig {
         width: cli.width,
         height: cli.height,

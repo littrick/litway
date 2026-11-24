@@ -11,7 +11,7 @@ use std::thread;
 
 use vacc_core::encoder::Encoder as _;
 use vacc_core::encoder::{EncoderConfig as VaccConfig, InputFrame};
-use vacc_vaapi_encode::VaapiEncoder as VaccVaapiEncoder;
+use vacc_vaapi_encode::{VaapiEncoder as VaccVaapiEncoder, VaapiEncoderDevice};
 
 use crate::convert::{crop_to_even, even_dimensions, frame_to_rgba, rgba_to_nv12_padded};
 use crate::{Backend, EncodeFrame, EncodedPacket, EncoderConfig, VideoEncoder};
@@ -33,6 +33,17 @@ struct Job {
     uv: Vec<u8>,
     padded: (u32, u32),
     reply: mpsc::SyncSender<Result<Option<EncodedPacket>, String>>,
+}
+
+/// auto 探测：打开 VA display 并检查 H.264 Main slice encode。
+pub(crate) fn available() -> bool {
+    match VaapiEncoderDevice::new() {
+        Ok(device) => device.supports_h264_encode(),
+        Err(error) => {
+            tracing::warn!(%error, "VA-API unavailable");
+            false
+        }
+    }
 }
 
 impl VaapiEncoder {

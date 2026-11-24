@@ -132,39 +132,89 @@ pub trait VideoEncoder: Send {
     }
 }
 
+/// 自动检测一次并缓存"合适"的后端。
+///
+/// Linux 优先 VA-API（Intel/AMD 覆盖最好，也避开 Mesa 25.2 的
+/// Vulkan Video encode GPU hang）；其次 Vulkan；最后 OpenH264。
+#[cfg(not(target_env = "musl"))]
+pub fn auto_backend() -> BackendChoice {
+    use std::sync::OnceLock;
+
+    static AUTO: OnceLock<BackendChoice> = OnceLock::new();
+    *AUTO.get_or_init(|| {
+        #[cfg(all(feature = "vaapi", target_os = "linux"))]
+        if vaapi::available() {
+            tracing::info!(backend = "vaapi", "auto-selected video encoder");
+            return BackendChoice::Vaapi;
+        }
+        if vulkan::available() {
+            tracing::info!(backend = "vulkan", "auto-selected video encoder");
+            return BackendChoice::Vulkan;
+        }
+        tracing::info!(backend = "openh264", "auto-selected video encoder");
+        BackendChoice::OpenH264
+    })
+}
+
+#[cfg(target_env = "musl")]
+pub fn auto_backend() -> BackendChoice {
+    BackendChoice::OpenH264
+}
+
 /// 按策略创建编码器；所有后端都不可用时返回 `None`（调用方回退 raw）。
 pub fn new_encoder(config: EncoderConfig) -> Option<Box<dyn VideoEncoder>> {
     #[cfg(not(target_env = "musl"))]
     {
-        // Linux 上 auto 优先 VA-API：Intel/AMD 覆盖最好，且能避开
-        // Mesa 25.2 的 Vulkan Video encode GPU hang。
+        let resolved = if config.choice == BackendChoice::Auto {
+            auto_backend()
+        } else {
+            config.choice
+        };
+
         #[cfg(all(feature = "vaapi", target_os = "linux"))]
-        if matches!(config.choice, BackendChoice::Vaapi | BackendChoice::Auto)
+        if resolved == BackendChoice::Vaapi
             && let Some(encoder) = vaapi::VaapiEncoder::new(config)
         {
             return Some(Box::new(encoder));
         }
         #[cfg(all(feature = "vaapi", target_os = "linux"))]
-        if config.choice == BackendChoice::Vaapi {
-            tracing::warn!("VA-API encoder unavailable; falling back to OpenH264");
+        if resolved == BackendChoice::Vaapi {
+            tracing::warn!("VA-API encoder unavailable; falling back");
         }
         #[cfg(not(all(feature = "vaapi", target_os = "linux")))]
         if config.choice == BackendChoice::Vaapi {
             tracing::warn!(
-                "VA-API backend not compiled (build with --features vaapi); \
+                "VA-API backend not compiled for this target; \
                  falling back to OpenH264"
             );
         }
 
-        if matches!(config.choice, BackendChoice::Vulkan | BackendChoice::Auto)
+        if resolved == BackendChoice::Vulkan
             && let Some(encoder) = vulkan::VulkanEncoder::new(config)
         {
             return Some(Box::new(encoder));
         }
-
-        if config.choice == BackendChoice::Vulkan {
-            tracing::warn!("vulkan encoder unavailable; falling back to OpenH264");
+        if resolved == BackendChoice::Vulkan {
+            tracing::warn!("vulkan encoder unavailable; falling back");
         }
+
+        // auto 的备选：首选硬件后端创建失败时，再试另一个硬件后端。
+        if config.choice == BackendChoice::Auto && resolved != BackendChoice::OpenH264 {
+            #[cfg(all(feature = "vaapi", target_os = "linux"))]
+            if resolved != BackendChoice::Vaapi
+                && let Some(encoder) = vaapi::VaapiEncoder::new(config)
+            {
+                tracing::info!(backend = "vaapi", "using fallback video encoder");
+                return Some(Box::new(encoder));
+            }
+            if resolved != BackendChoice::Vulkan
+                && let Some(encoder) = vulkan::VulkanEncoder::new(config)
+            {
+                tracing::info!(backend = "vulkan", "using fallback video encoder");
+                return Some(Box::new(encoder));
+            }
+        }
+
         openh264::OpenH264Encoder::new(config).map(|encoder| Box::new(encoder) as _)
     }
 

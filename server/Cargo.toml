@@ -4,8 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = []
-# 启用 VA-API 硬件编码；构建机需要 libva-dev（pkg-config），运行机需要 libva2。
+# 默认启用 VA-API 硬件编码；构建机需要 libva-dev（pkg-config），
+# 运行机需要 libva2/libva-drm2。musl target 自动排除。
+default = ["vaapi"]
 vaapi = ["litway-video/vaapi"]
 
 [dependencies]
@@ -15,7 +16,7 @@ calloop = "0.14"
 clap = { version = "4", features = ["derive"] }
 litway-protocol = { path = "../protocol" }
 litway-trace = { path = "../trace" }
-litway-video = { path = "../video" }
+litway-video = { path = "../video", default-features = false }
 memmap2 = "0.9"
 nix = { version = "0.30", features = ["socket", "uio", "fs", "process", "signal", "term"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }

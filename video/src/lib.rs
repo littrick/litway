@@ -2,9 +2,10 @@
 //!
 //! server 只依赖这里的 trait 和帧格式；具体后端可替换：
 //! - `openh264`：CPU 软件编码，始终可用（musl 静态构建除外）；
-//! - `vulkan`：Vulkan Video H.264 硬件编码，经 pixelforge 调用。
+//! - `vulkan`：Vulkan Video H.264 硬件编码，经 pixelforge 调用；
+//! - `vaapi`：VA-API H.264 硬件编码（Linux，需 `vaapi` feature）。
 //!
-//! 两个后端都输出 Annex B H.264，调用方继续使用现有的
+//! 所有后端都输出 Annex B H.264，调用方继续使用现有的
 //! `FrameCodec::H264` 发送路径。
 
 use std::fmt;
@@ -14,6 +15,8 @@ use litway_protocol::PixelFormat;
 mod convert;
 #[cfg(not(target_env = "musl"))]
 mod openh264;
+#[cfg(all(feature = "vaapi", target_os = "linux", not(target_env = "musl")))]
+mod vaapi;
 #[cfg(not(target_env = "musl"))]
 mod vulkan;
 
@@ -24,6 +27,7 @@ pub use convert::bitrate_for;
 pub enum Backend {
     OpenH264,
     Vulkan,
+    Vaapi,
 }
 
 impl Backend {
@@ -31,6 +35,7 @@ impl Backend {
         match self {
             Self::OpenH264 => "openh264",
             Self::Vulkan => "vulkan",
+            Self::Vaapi => "vaapi",
         }
     }
 }
@@ -44,13 +49,16 @@ impl fmt::Display for Backend {
 /// 后端选择策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendChoice {
-    /// 优先 Vulkan，失败回退 OpenH264。
+    /// Linux 优先 VA-API，其次 Vulkan；其他平台优先 Vulkan；
+    /// 全部失败回退 OpenH264。
     Auto,
     /// 只用 OpenH264。
     #[default]
     OpenH264,
     /// 只用 Vulkan；不可用或运行失败时由 `new_encoder` 回退 OpenH264。
     Vulkan,
+    /// 只用 VA-API；未编译 vaapi feature 或不可用时回退 OpenH264。
+    Vaapi,
 }
 
 impl std::str::FromStr for BackendChoice {
@@ -61,8 +69,9 @@ impl std::str::FromStr for BackendChoice {
             "auto" => Ok(Self::Auto),
             "openh264" | "open-h264" => Ok(Self::OpenH264),
             "vulkan" => Ok(Self::Vulkan),
+            "vaapi" => Ok(Self::Vaapi),
             other => Err(format!(
-                "unknown video encoder {other:?}; expected auto, openh264 or vulkan"
+                "unknown video encoder {other:?}; expected auto, openh264, vulkan or vaapi"
             )),
         }
     }
@@ -127,6 +136,26 @@ pub trait VideoEncoder: Send {
 pub fn new_encoder(config: EncoderConfig) -> Option<Box<dyn VideoEncoder>> {
     #[cfg(not(target_env = "musl"))]
     {
+        // Linux 上 auto 优先 VA-API：Intel/AMD 覆盖最好，且能避开
+        // Mesa 25.2 的 Vulkan Video encode GPU hang。
+        #[cfg(all(feature = "vaapi", target_os = "linux"))]
+        if matches!(config.choice, BackendChoice::Vaapi | BackendChoice::Auto)
+            && let Some(encoder) = vaapi::VaapiEncoder::new(config)
+        {
+            return Some(Box::new(encoder));
+        }
+        #[cfg(all(feature = "vaapi", target_os = "linux"))]
+        if config.choice == BackendChoice::Vaapi {
+            tracing::warn!("VA-API encoder unavailable; falling back to OpenH264");
+        }
+        #[cfg(not(all(feature = "vaapi", target_os = "linux")))]
+        if config.choice == BackendChoice::Vaapi {
+            tracing::warn!(
+                "VA-API backend not compiled (build with --features vaapi); \
+                 falling back to OpenH264"
+            );
+        }
+
         if matches!(config.choice, BackendChoice::Vulkan | BackendChoice::Auto)
             && let Some(encoder) = vulkan::VulkanEncoder::new(config)
         {
@@ -156,6 +185,7 @@ mod tests {
         assert_eq!("openh264".parse(), Ok(BackendChoice::OpenH264));
         assert_eq!("open-h264".parse(), Ok(BackendChoice::OpenH264));
         assert_eq!("vulkan".parse(), Ok(BackendChoice::Vulkan));
+        assert_eq!("vaapi".parse(), Ok(BackendChoice::Vaapi));
         assert!("nope".parse::<BackendChoice>().is_err());
     }
 

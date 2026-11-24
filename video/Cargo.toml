@@ -3,6 +3,12 @@ name = "litway-video"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# VA-API 后端需要构建机安装 libva-dev，运行机安装 libva2；
+# 默认关闭以保持 glibc/容器/musl 构建的可移植性。
+vaapi = ["dep:vacc-vaapi-encode", "dep:vacc-core"]
+
 [dependencies]
 litway-protocol = { path = "../protocol" }
 
@@ -11,3 +17,7 @@ openh264 = "0.9"
 pixelforge = "0.14"
 pollster = "0.4"
 tracing = "0.1"
+
+[target.'cfg(all(not(target_env = "musl"), target_os = "linux"))'.dependencies]
+vacc-vaapi-encode = { version = "0.1.2", optional = true }
+vacc-core = { version = "0.1.2", optional = true }

@@ -107,6 +107,48 @@ pub(crate) fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
+/// RGBA → 补齐到 `dst_w × dst_h` 的 NV12。
+///
+/// VA-API H.264 要求 16 对齐；超出源尺寸的部分补 0（黑），
+/// client 解码后再按 FrameMeta 的原始尺寸裁掉。
+#[allow(dead_code)] // 仅 vaapi feature 使用
+pub(crate) fn rgba_to_nv12_padded(
+    rgba: &[u8],
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    debug_assert!(src_width.is_multiple_of(2) && src_height.is_multiple_of(2));
+    debug_assert!(dst_width >= src_width && dst_height >= src_height);
+    debug_assert!(dst_width.is_multiple_of(2) && dst_height.is_multiple_of(2));
+    let i420 = rgba_to_i420(rgba, src_width, src_height);
+    let src_y = (src_width * src_height) as usize;
+    let src_uv = ((src_width / 2) * (src_height / 2)) as usize;
+    let (src_y_plane, src_chroma) = i420.split_at(src_y);
+    let (src_u, src_v) = src_chroma.split_at(src_uv);
+
+    let mut y = vec![0u8; (dst_width * dst_height) as usize];
+    for row in 0..src_height as usize {
+        let src = row * src_width as usize;
+        let dst = row * dst_width as usize;
+        y[dst..dst + src_width as usize]
+            .copy_from_slice(&src_y_plane[src..src + src_width as usize]);
+    }
+
+    let mut uv = vec![0u8; (dst_width * dst_height / 2) as usize];
+    let src_chroma_width = (src_width / 2) as usize;
+    for row in 0..(src_height / 2) as usize {
+        for col in 0..src_chroma_width {
+            let index = (row * dst_width as usize) + col * 2;
+            let src = row * src_chroma_width + col;
+            uv[index] = src_u[src];
+            uv[index + 1] = src_v[src];
+        }
+    }
+    (y, uv)
+}
+
 /// 根据分辨率选择初始码率：720p 约 2.5 Mbps，1080p 约 5 Mbps。
 pub fn bitrate_for(width: u32, height: u32) -> u32 {
     let pixels = width as u64 * height as u64;
@@ -148,6 +190,18 @@ mod tests {
         let gray = rgba_to_i420(&[128, 128, 128, 255].repeat(4), 2, 2);
         assert_eq!(gray[4], 128);
         assert_eq!(gray[5], 128);
+    }
+
+    #[test]
+    fn nv12_pads_to_16_alignment() {
+        let rgba = [255u8, 255, 255, 255].repeat(18 * 10);
+        let (y, uv) = rgba_to_nv12_padded(&rgba, 18, 10, 32, 16);
+        assert_eq!(y.len(), 32 * 16);
+        assert_eq!(uv.len(), 32 * 8);
+        assert_eq!(y[0], 235, "source pixel copied");
+        assert_eq!(uv[0], 128, "neutral chroma");
+        assert_eq!(y[10 * 32 + 18], 0, "right padding is black");
+        assert_eq!(y[10 * 32], 0, "bottom padding is black");
     }
 
     #[test]

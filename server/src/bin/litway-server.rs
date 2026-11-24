@@ -52,8 +52,8 @@ struct Cli {
     #[arg(long, value_enum, default_value = "h264")]
     video_codec: VideoCodecArg,
 
-    /// H.264 编码后端：openh264 为软件；vulkan 为 Vulkan Video 硬件编码；
-    /// auto 优先 Vulkan，失败回退 OpenH264。
+    /// H.264 编码后端：openh264 为软件；vulkan/vaapi 为硬件编码；
+    /// auto 在 Linux 优先 VA-API，其次 Vulkan，最后 OpenH264。
     #[arg(long, value_enum, default_value = "openh264")]
     video_encoder: VideoEncoderArg,
 }
@@ -78,6 +78,7 @@ enum VideoEncoderArg {
     #[value(name = "openh264")]
     OpenH264,
     Vulkan,
+    Vaapi,
     Auto,
 }
 
@@ -86,6 +87,7 @@ impl VideoEncoderArg {
         match self {
             Self::OpenH264 => litway_video::BackendChoice::OpenH264,
             Self::Vulkan => litway_video::BackendChoice::Vulkan,
+            Self::Vaapi => litway_video::BackendChoice::Vaapi,
             Self::Auto => litway_video::BackendChoice::Auto,
         }
     }

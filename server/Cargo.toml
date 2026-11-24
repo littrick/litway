@@ -3,6 +3,11 @@ name = "litway-server"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# 启用 VA-API 硬件编码；构建机需要 libva-dev（pkg-config），运行机需要 libva2。
+vaapi = ["litway-video/vaapi"]
+
 [dependencies]
 anyhow = "1"
 arc-swap = "1"

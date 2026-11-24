@@ -29,10 +29,8 @@ use tracing::{Event, Metadata, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
-mod enrich;
 mod stream;
 
-pub use enrich::enrich_file;
 pub use stream::{TraceStreamHandle, TraceStreamLayer};
 
 /// Perfetto `TrackEvent.Type`。
@@ -58,25 +56,6 @@ pub fn is_litway_target(metadata: &Metadata<'_>) -> bool {
     target == "litway.trace" || target.starts_with("litway_")
 }
 
-/// 从 `k=v k=v` 形式的字段串里取一个值。
-pub(crate) fn field_value<'a>(fields: &'a str, key: &str) -> Option<&'a str> {
-    fields.split_whitespace().find_map(|part| {
-        let (name, value) = part.split_once('=')?;
-        (name == key).then_some(value)
-    })
-}
-
-/// 每帧一个 flow id，把 server/client 各阶段的 trace point 串起来。
-pub(crate) fn flow_from_fields(fields: &str) -> Option<u64> {
-    let session = field_value(fields, "session")
-        .or_else(|| field_value(fields, "client"))?
-        .parse::<u64>()
-        .ok()?;
-    let window = field_value(fields, "window")?.parse::<u64>().ok()?;
-    let serial = field_value(fields, "serial")?.parse::<u64>().ok()?;
-    Some(((session & 0xffff) << 48) | ((window & 0xffff) << 32) | (serial & 0xffff_ffff) | 1)
-}
-
 /// tracing 事件/span 写入 Perfetto 的 Layer。
 ///
 /// 写入是同步的（每个 packet 一次 `write_all`），只建议在调试/profile
@@ -99,7 +78,6 @@ struct SpanInfo {
     name: String,
     track: u64,
     started: bool,
-    flow: Option<u64>,
 }
 
 struct Writer {
@@ -206,15 +184,8 @@ impl PerfettoLayer {
         self.emit(|writer| writer.track_descriptor(uuid, name));
     }
 
-    fn emit_track_event(
-        &self,
-        timestamp: u64,
-        track: u64,
-        kind: u64,
-        name: Option<&str>,
-        flow: Option<u64>,
-    ) {
-        self.emit(|writer| writer.track_event(timestamp, track, kind, name, flow));
+    fn emit_track_event(&self, timestamp: u64, track: u64, kind: u64, name: Option<&str>) {
+        self.emit(|writer| writer.track_event(timestamp, track, kind, name));
     }
 
     fn emit(&self, f: impl FnOnce(&mut Writer) -> io::Result<()>) {
@@ -243,14 +214,12 @@ where
             name.push_str(&fields.0);
         }
         let track = self.track_for_current_thread();
-        let flow = flow_from_fields(&name);
         self.spans.lock().unwrap_or_else(|e| e.into_inner()).insert(
             id.clone(),
             SpanInfo {
                 name,
                 track,
                 started: false,
-                flow,
             },
         );
     }
@@ -266,10 +235,9 @@ where
         info.started = true;
         let track = info.track;
         let name = info.name.clone();
-        let flow = info.flow;
         drop(spans);
         // 只在首次 enter 时 begin；async span 反复 poll 不会产生重复 slice。
-        self.emit_track_event(self.timestamp(), track, TYPE_SLICE_BEGIN, Some(&name), flow);
+        self.emit_track_event(self.timestamp(), track, TYPE_SLICE_BEGIN, Some(&name));
     }
 
     fn on_close(&self, id: Id, _ctx: Context<'_, S>) {
@@ -282,7 +250,7 @@ where
             && info.started
         {
             // end 不需要名字：Perfetto 按 track 的 slice 栈匹配最近一次 begin。
-            self.emit_track_event(self.timestamp(), info.track, TYPE_SLICE_END, None, None);
+            self.emit_track_event(self.timestamp(), info.track, TYPE_SLICE_END, None);
         }
     }
 
@@ -295,8 +263,7 @@ where
             name.push_str(&fields.0);
         }
         let track = self.track_for_current_thread();
-        let flow = flow_from_fields(&name);
-        self.emit_track_event(self.timestamp(), track, TYPE_INSTANT, Some(&name), flow);
+        self.emit_track_event(self.timestamp(), track, TYPE_INSTANT, Some(&name));
     }
 }
 
@@ -367,22 +334,15 @@ impl Writer {
         track: u64,
         kind: u64,
         name: Option<&str>,
-        flow: Option<u64>,
     ) -> io::Result<()> {
-        let payload = {
-            let mut event = Vec::new();
-            put_varint_field(&mut event, 9, kind);
-            put_varint_field(&mut event, 11, track);
-            put_str_field(&mut event, 22, "litway.trace");
-            if let Some(name) = name {
-                put_str_field(&mut event, 23, name);
-            }
-            if let Some(flow) = flow {
-                put_fixed64_field(&mut event, 47, flow);
-            }
-            event
-        };
-        self.write_packet(Some(timestamp), 11, &payload)
+        let mut event = Vec::new();
+        put_varint_field(&mut event, 9, kind);
+        put_varint_field(&mut event, 11, track);
+        put_str_field(&mut event, 22, "litway.trace");
+        if let Some(name) = name {
+            put_str_field(&mut event, 23, name);
+        }
+        self.write_packet(Some(timestamp), 11, &event)
     }
 }
 
@@ -415,22 +375,9 @@ pub(crate) fn encode_descriptor_packet(
     uuid: u64,
     name: &str,
 ) -> Vec<u8> {
-    encode_descriptor_packet_with_parent(sequence_id, first_packet, uuid, name, None)
-}
-
-pub(crate) fn encode_descriptor_packet_with_parent(
-    sequence_id: u32,
-    first_packet: &mut bool,
-    uuid: u64,
-    name: &str,
-    parent_uuid: Option<u64>,
-) -> Vec<u8> {
     let mut descriptor = Vec::new();
     put_varint_field(&mut descriptor, 1, uuid);
     put_str_field(&mut descriptor, 2, name);
-    if let Some(parent_uuid) = parent_uuid {
-        put_varint_field(&mut descriptor, 5, parent_uuid);
-    }
     encode_packet(sequence_id, first_packet, None, 60, &descriptor)
 }
 
@@ -441,7 +388,6 @@ pub(crate) fn encode_event_packet(
     track: u64,
     kind: u64,
     name: Option<&str>,
-    flow: Option<u64>,
 ) -> Vec<u8> {
     let mut event = Vec::new();
     put_varint_field(&mut event, 9, kind);
@@ -450,16 +396,7 @@ pub(crate) fn encode_event_packet(
     if let Some(name) = name {
         put_str_field(&mut event, 23, name);
     }
-    if let Some(flow) = flow {
-        // TrackEvent.flow_ids 是 repeated fixed64（wire type 1）。
-        put_fixed64_field(&mut event, 47, flow);
-    }
     encode_packet(sequence_id, first_packet, Some(timestamp), 11, &event)
-}
-
-fn put_fixed64_field(buf: &mut Vec<u8>, field: u32, value: u64) {
-    put_varint(buf, (u64::from(field) << 3) | 1);
-    buf.extend_from_slice(&value.to_le_bytes());
 }
 
 fn put_varint(buf: &mut Vec<u8>, mut value: u64) {

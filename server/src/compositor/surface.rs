@@ -329,10 +329,7 @@ pub(super) fn publish_pending(
         pixel_len: pending.pixels.len() as u32,
         codec: litway_protocol::FrameCodec::Raw,
     };
-    let client = app.owner.unwrap_or(0);
     tracing::debug!(
-        client,
-        session = client,
         app = state.app_id,
         window = window_id,
         serial = meta.serial,

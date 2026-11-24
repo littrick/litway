@@ -76,13 +76,9 @@ fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<
         };
         while let Some((meta, data)) = rx.recv().await {
             let started = std::time::Instant::now();
-            let session = state.session();
             let span = tracing::trace_span!(
                 target: "litway.trace",
                 "h264_decode",
-                client = session,
-                session,
-                app = meta.app,
                 window = meta.window,
                 serial = meta.serial,
                 bytes = data.len()
@@ -91,9 +87,6 @@ fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<
             let elapsed = started.elapsed();
             tracing::trace!(
                 target: "litway.trace",
-                client = session,
-                session,
-                app = meta.app,
                 window = meta.window,
                 serial = meta.serial,
                 ms = elapsed.as_secs_f64() * 1000.0,
@@ -339,10 +332,7 @@ where
             }
             KIND_FRAME => {
                 let (meta, pixels) = split_frame(&framed.body).context("bad frame")?;
-                let session = state.session();
                 tracing::debug!(
-                    client = session,
-                    session,
                     app = meta.app,
                     window = meta.window,
                     serial = meta.serial,

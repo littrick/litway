@@ -17,7 +17,7 @@ use tracing_subscriber::layer::Context;
 
 use crate::{
     FieldText, TYPE_INSTANT, TYPE_SLICE_BEGIN, TYPE_SLICE_END, encode_descriptor_packet,
-    encode_event_packet, flow_from_fields, now_ns,
+    encode_event_packet, now_ns,
 };
 
 const BATCH_BYTES: usize = 16 * 1024;
@@ -66,7 +66,6 @@ struct SpanInfo {
     name: String,
     track: u64,
     started: bool,
-    flow: Option<u64>,
 }
 
 impl TraceStreamLayer {
@@ -108,11 +107,6 @@ impl TraceStreamLayer {
 impl TraceStreamHandle {
     pub fn is_enabled(&self) -> bool {
         self.inner.enabled.load(Ordering::Acquire)
-    }
-
-    /// 当前 trace 接收连接是否是 `owner`。
-    pub fn is_owner(&self, owner: u64) -> bool {
-        *self.inner.owner.lock().unwrap_or_else(|e| e.into_inner()) == Some(owner)
     }
 
     /// 开始向 `sink` 输出；`base_ns` 是 server 时钟上的 trace 时间原点
@@ -193,14 +187,7 @@ impl Inner {
         uuid
     }
 
-    fn emit_event(
-        &self,
-        timestamp: u64,
-        track: u64,
-        kind: u64,
-        name: Option<&str>,
-        flow: Option<u64>,
-    ) {
+    fn emit_event(&self, timestamp: u64, track: u64, kind: u64, name: Option<&str>) {
         let batch = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.broken {
@@ -213,7 +200,6 @@ impl Inner {
                 track,
                 kind,
                 name,
-                flow,
             );
             state.batch.extend_from_slice(&packet);
             take_batch(&mut state)
@@ -266,7 +252,6 @@ where
                     name,
                     track,
                     started: false,
-                    flow: flow_from_fields(&fields.0),
                 },
             );
     }
@@ -285,15 +270,9 @@ where
         info.started = true;
         let track = info.track;
         let name = info.name.clone();
-        let flow = info.flow;
         drop(state);
-        self.inner.emit_event(
-            self.inner.timestamp(),
-            track,
-            TYPE_SLICE_BEGIN,
-            Some(&name),
-            flow,
-        );
+        self.inner
+            .emit_event(self.inner.timestamp(), track, TYPE_SLICE_BEGIN, Some(&name));
     }
 
     fn on_close(&self, id: Id, _ctx: Context<'_, S>) {
@@ -310,13 +289,8 @@ where
         if let Some(info) = info
             && info.started
         {
-            self.inner.emit_event(
-                self.inner.timestamp(),
-                info.track,
-                TYPE_SLICE_END,
-                None,
-                None,
-            );
+            self.inner
+                .emit_event(self.inner.timestamp(), info.track, TYPE_SLICE_END, None);
         }
     }
 
@@ -332,14 +306,8 @@ where
             name.push_str(&fields.0);
         }
         let track = self.inner.track_for_current_thread();
-        let flow = flow_from_fields(&name);
-        self.inner.emit_event(
-            self.inner.timestamp(),
-            track,
-            TYPE_INSTANT,
-            Some(&name),
-            flow,
-        );
+        self.inner
+            .emit_event(self.inner.timestamp(), track, TYPE_INSTANT, Some(&name));
     }
 }
 

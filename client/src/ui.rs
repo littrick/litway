@@ -460,13 +460,9 @@ impl WindowView {
             return title_changed;
         }
         self.last_upload = now;
-        let session = self.state.session();
         let span = tracing::trace_span!(
             target: "litway.trace",
             "frame_image",
-            client = session,
-            session,
-            app = frame.meta.app,
             window = self.window,
             serial = frame.meta.serial,
             width = frame.meta.width,
@@ -492,9 +488,6 @@ impl WindowView {
             }
         }
         tracing::debug!(
-            client = session,
-            session,
-            app = frame.meta.app,
             window = self.window,
             serial = frame.meta.serial,
             width = frame.meta.width,

@@ -63,6 +63,7 @@ fn client_msgs() -> Vec<ClientMsg> {
             session: 1,
             rtt_us: 1234,
         },
+        ClientMsg::SessionFps { fps: 24 },
         ClientMsg::PointerAxis {
             window: 1,
             axis: 0,

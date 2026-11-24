@@ -311,6 +311,23 @@ impl AppRegistry {
             .remove(&session);
     }
 
+    /// 把某个 client session 下所有 APP/窗口的 fps 上限设为 `fps`。
+    /// `owner=None` 表示所有 APP（legacy/global compositor）。
+    pub fn set_session_fps(&self, owner: Option<SessionId>, fps: u16) -> usize {
+        let mut updated = 0;
+        for app in self.list() {
+            if owner.is_some() && app.owner != owner {
+                continue;
+            }
+            app.config.lock().expect("app config poisoned").fps = fps;
+            for window in app.windows() {
+                window.config.lock().expect("window config poisoned").fps = fps;
+            }
+            updated += 1;
+        }
+        updated
+    }
+
     /// 标记 app 列表/元信息/配置/帧发生变化。
     pub fn bump(&self) {
         self.epoch
@@ -497,6 +514,34 @@ impl Default for AppRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_session_fps_only_updates_owned_apps() {
+        let registry = AppRegistry::new();
+        let owned = registry.add_owned(
+            1,
+            AppConfig {
+                width: 10,
+                height: 10,
+                fps: 30,
+            },
+            Some(7),
+            None,
+        );
+        let other = registry.add_owned(
+            2,
+            AppConfig {
+                width: 10,
+                height: 10,
+                fps: 30,
+            },
+            Some(8),
+            None,
+        );
+        assert_eq!(registry.set_session_fps(Some(7), 10), 1);
+        assert_eq!(owned.config.lock().expect("config").fps, 10);
+        assert_eq!(other.config.lock().expect("config").fps, 30);
+    }
 
     #[test]
     fn metrics_snapshot_includes_session_latency() {

@@ -824,6 +824,23 @@ where
             ClientMsg::Ping { nonce } => {
                 let _ = control_tx.send(ServerMsg::Pong { nonce }).await;
             }
+            ClientMsg::SessionFps { fps } => {
+                if !(1..=240).contains(&fps) {
+                    let _ = control_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::BadMessage,
+                            message: format!("invalid SessionFps {fps}"),
+                        })
+                        .await;
+                    continue;
+                }
+                if let Some(sessions) = &sessions {
+                    sessions.send_cmd(client_id, CompositorCmd::SetSessionFps { fps });
+                } else {
+                    let _ = cmd_tx.send(CompositorCmd::SetSessionFps { fps });
+                }
+                tracing::info!(client = client_id, fps, "session fps cap");
+            }
             ClientMsg::SessionLatency { session, rtt_us } => {
                 // 只接受本连接所属 session 的延迟，避免 client 伪报别人的。
                 if session == client_id {

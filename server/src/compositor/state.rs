@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,8 @@ pub(super) struct CompositorState {
     /// 本 compositor 的命令发送端，写入新 AppState。
     pub cmd_tx: calloop::channel::Sender<CompositorCmd>,
     pub default_config: AppConfig,
+    /// client 指定的 session 帧率上限；0 表示沿用 default_config。
+    pub session_fps: AtomicU16,
     /// xdg-shell configure 使用的单调 serial。
     pub configure_serial: AtomicU32,
     /// 所有存活 surface，供定时器发送 frame callback。
@@ -156,6 +158,12 @@ impl CompositorState {
     pub(super) fn apply_cmd(&self, cmd: CompositorCmd) {
         match cmd {
             CompositorCmd::ApplyConfig(app) => self.apply_config(app),
+            CompositorCmd::SetSessionFps { fps } => {
+                self.session_fps.store(fps, Ordering::Relaxed);
+                let updated = self.registry.set_session_fps(self.owner, fps);
+                self.registry.bump();
+                tracing::info!(owner = ?self.owner, fps, apps = updated, "session fps cap applied");
+            }
             CompositorCmd::PointerMotion { window, x, y } => {
                 self.pointer_motion(window, x, y, None)
             }
@@ -568,6 +576,7 @@ mod tests {
             cmd_tx,
             default_config: AppConfig::default(),
             configure_serial: AtomicU32::new(0),
+            session_fps: AtomicU16::new(0),
             #[cfg(not(target_env = "musl"))]
             egl: None,
             surfaces: Mutex::new(vec![surface]),

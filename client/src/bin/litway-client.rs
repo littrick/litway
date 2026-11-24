@@ -65,6 +65,10 @@ enum Command {
         #[arg(long, value_enum, default_value = "auto")]
         audio: AudioMode,
 
+        /// 本 client session 的帧率上限；0 表示沿用 server 默认。
+        #[arg(long, default_value_t = 0)]
+        fps: u16,
+
         /// 在 server 沙盒内启动的命令；放在 `--` 之后。
         #[arg(last = true, num_args = 0..)]
         command: Vec<String>,
@@ -400,6 +404,7 @@ fn log_filter_spec(raw: &str) -> String {
 }
 
 /// 网络循环包装：连接意外结束时通知 GUI 主循环。
+#[allow(clippy::too_many_arguments)]
 async fn run_network(
     connect: &str,
     token: Option<String>,
@@ -408,6 +413,7 @@ async fn run_network(
     command: Vec<String>,
     launch: bool,
     audio: AudioMode,
+    fps: u16,
 ) -> anyhow::Result<()> {
     let result = run_network_loop(
         connect,
@@ -417,6 +423,7 @@ async fn run_network(
         command,
         launch,
         audio,
+        fps,
     )
     .await;
     if !state.launch_exited() {
@@ -431,6 +438,7 @@ async fn run_network(
 }
 
 /// TCP 连接 + 本地控制 socket 的常驻逻辑。
+#[allow(clippy::too_many_arguments)]
 async fn run_network_loop(
     connect: &str,
     token: Option<String>,
@@ -439,7 +447,12 @@ async fn run_network_loop(
     command: Vec<String>,
     launch: bool,
     audio: AudioMode,
+    fps: u16,
 ) -> anyhow::Result<()> {
+    if fps > 240 {
+        bail!("--fps must be 0..=240");
+    }
+    state.set_fps_cap(fps);
     let stream = litway_client::net::connect(connect, token).await?;
 
     // 交互式终端才启用 PTY；管道/重定向/--no-launch 保持原样。
@@ -676,6 +689,7 @@ fn spawn_stdin_relay(tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_network_thread(
     connect: String,
     token: Option<String>,
@@ -684,6 +698,7 @@ fn spawn_network_thread(
     command: Vec<String>,
     launch: bool,
     audio: AudioMode,
+    fps: u16,
 ) -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("litway-client-net".into())
@@ -706,6 +721,7 @@ fn spawn_network_thread(
                 command,
                 launch,
                 audio,
+                fps,
             )) {
                 tracing::error!(%error, "client 网络循环退出");
             }
@@ -768,6 +784,7 @@ async fn async_main() -> anyhow::Result<()> {
             no_launch,
             titlebar,
             audio,
+            fps,
             command,
         } => {
             let gui = !*headless;
@@ -777,6 +794,7 @@ async fn async_main() -> anyhow::Result<()> {
                 gui,
                 titlebar = *titlebar,
                 audio = ?audio,
+                fps = *fps,
                 command = ?command,
                 control = ?run_control,
                 "litway-client run"
@@ -792,6 +810,7 @@ async fn async_main() -> anyhow::Result<()> {
                     command.clone(),
                     !*no_launch,
                     *audio,
+                    *fps,
                 )?;
                 return litway_client::ui::run(state, !*no_launch, *titlebar);
             }
@@ -805,6 +824,7 @@ async fn async_main() -> anyhow::Result<()> {
                 command.clone(),
                 !*no_launch,
                 *audio,
+                *fps,
             )
             .await?;
         }

@@ -249,7 +249,13 @@ where
                     }
                     ServerMsg::LaunchAccepted { session } => {
                         state.set_session(session);
-                        tracing::info!(session, "server accepted Launch");
+                        // --fps 指定的上限随 Launch 一起告诉 server；
+                        // 0 表示沿用 server 的默认值。
+                        let fps = state.fps_cap();
+                        if fps > 0 {
+                            state.send_input(ClientMsg::SessionFps { fps });
+                        }
+                        tracing::info!(session, fps, "server accepted Launch");
                     }
                     ServerMsg::LaunchExited { session, code } => {
                         tracing::info!(session, ?code, "server launch exited");

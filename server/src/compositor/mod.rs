@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -86,6 +86,8 @@ pub enum CompositorCmd {
     },
     /// 向 APP 发送 xdg_toplevel.close。
     CloseWindow { window: litway_protocol::WindowId },
+    /// client 指定的 session 帧率上限；应用到已有窗口与后续新窗口。
+    SetSessionFps { fps: u16 },
 }
 
 /// Handle to the Wayland thread. Dropping it stops the event loop and joins.
@@ -142,9 +144,14 @@ impl LoopData {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
                     let app_id = self.state.registry.alloc_app_id();
+                    let mut config = self.state.default_config;
+                    let session_fps = self.state.session_fps.load(Ordering::Relaxed);
+                    if session_fps > 0 {
+                        config.fps = session_fps;
+                    }
                     let app_state = self.state.registry.add_owned(
                         app_id,
-                        self.state.default_config,
+                        config,
                         self.state.owner,
                         Some(self.state.cmd_tx.clone()),
                     );
@@ -375,6 +382,7 @@ fn init(
             cmd_tx,
             default_config,
             configure_serial: AtomicU32::new(0),
+            session_fps: AtomicU16::new(0),
             #[cfg(not(target_env = "musl"))]
             egl,
             surfaces: Mutex::new(Vec::new()),

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-pub const PROTOCOL_VERSION: u16 = 20;
+pub const PROTOCOL_VERSION: u16 = 21;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -145,6 +145,10 @@ pub enum ClientMsg {
     SessionLatency {
         session: u64,
         rtt_us: u64,
+    },
+    /// 本 client session 的帧率上限；由 client 决定，server 按 session 应用。
+    SessionFps {
+        fps: u16,
     },
     /// 用户在本机 client 窗口上发起的窗口动作（标题栏最大化/全屏/最小化）。
     ///

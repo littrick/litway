@@ -163,6 +163,8 @@ pub struct ClientState {
     ping: Mutex<Option<(u64, Instant)>>,
     /// 最近一次测得的 TCP 往返时延（µs）。
     rtt_us: AtomicU64,
+    /// client 指定的 session 帧率上限；0 表示沿用 server 默认。
+    fps_cap: AtomicU16,
     traffic: ArcSwap<Traffic>,
     traffic_epoch: AtomicU64,
     metrics: ArcSwap<Metrics>,
@@ -185,6 +187,7 @@ impl Default for ClientState {
             session: AtomicU64::new(0),
             ping: Mutex::new(None),
             rtt_us: AtomicU64::new(0),
+            fps_cap: AtomicU16::new(0),
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
             metrics: ArcSwap::from_pointee(Metrics::default()),
@@ -375,6 +378,14 @@ impl ClientState {
 
     pub fn rtt_us(&self) -> u64 {
         self.rtt_us.load(Ordering::Relaxed)
+    }
+
+    pub fn set_fps_cap(&self, fps: u16) {
+        self.fps_cap.store(fps, Ordering::Relaxed);
+    }
+
+    pub fn fps_cap(&self) -> u16 {
+        self.fps_cap.load(Ordering::Relaxed)
     }
 
     pub fn set_traffic(&self, traffic: Traffic) {

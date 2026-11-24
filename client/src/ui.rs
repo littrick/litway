@@ -460,7 +460,16 @@ impl WindowView {
             return title_changed;
         }
         self.last_upload = now;
-        let Some(image) = frame_image(&frame) else {
+        let span = tracing::trace_span!(
+            target: "litway.trace",
+            "frame_image",
+            window = self.window,
+            serial = frame.meta.serial,
+            width = frame.meta.width,
+            height = frame.meta.height
+        );
+        let image = span.in_scope(|| frame_image(&frame));
+        let Some(image) = image else {
             return title_changed;
         };
         if let Some(window) = window {

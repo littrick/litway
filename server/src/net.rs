@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
+use tracing::Instrument;
 
 use crate::compositor::CompositorCmd;
 #[cfg(not(target_env = "musl"))]
@@ -1181,7 +1182,15 @@ where
                 window,
             } => {
                 let mut writer = writer.lock().await;
+                let span = tracing::trace_span!(
+                    target: "litway.trace",
+                    "tcp_write_frame",
+                    window = meta.window,
+                    serial = meta.serial,
+                    bytes = meta.pixel_len
+                );
                 write_frame(&mut *writer, &meta, &pixels)
+                    .instrument(span)
                     .await
                     .map_err(io_err)?;
                 drop(writer);
@@ -1200,7 +1209,15 @@ where
                 if let Some((width, height, data, _keyframe)) = encoded {
                     let encoded = encoded_meta(&meta, width, height, data.len());
                     let mut writer = writer.lock().await;
+                    let span = tracing::trace_span!(
+                        target: "litway.trace",
+                        "tcp_write_frame",
+                        window = encoded.window,
+                        serial = encoded.serial,
+                        bytes = encoded.pixel_len
+                    );
                     write_frame(&mut *writer, &encoded, &data)
+                        .instrument(span)
                         .await
                         .map_err(io_err)?;
                     drop(writer);

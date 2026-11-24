@@ -126,11 +126,34 @@ fn start_wayland(cli: &Cli) -> Result<(WaylandHandle, Arc<AppRegistry>, PathBuf,
 }
 
 /// 初始化 tracing；重复调用安全。
+///
+/// 设置 `LITWAY_TRACE=/path/to/trace.pftrace` 时额外挂载 Perfetto Layer；
+/// 日志过滤只作用于 fmt 输出，trace 文件仍能看到 debug/trace 事件与 span。
 fn init_logging() {
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::filter::FilterFn;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::{EnvFilter, fmt};
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = fmt().with_env_filter(filter).try_init();
+    let fmt_layer = fmt::layer().with_filter(filter);
+    let perfetto = std::env::var_os("LITWAY_TRACE").and_then(|path| {
+        match litway_trace::PerfettoLayer::new(&path) {
+            Ok(layer) => Some(layer.with_filter(FilterFn::new(litway_trace::is_litway_target))),
+            Err(error) => {
+                eprintln!(
+                    "litway-trace: 无法创建 {:?}: {error}",
+                    std::path::Path::new(&path)
+                );
+                None
+            }
+        }
+    });
+    let subscriber = tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(perfetto);
+    let _ = subscriber.try_init();
 }
 
 /// 默认 shell：优先用户 SHELL，其次 bash，最后 POSIX sh。

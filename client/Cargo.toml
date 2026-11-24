@@ -10,6 +10,7 @@ anyhow = "1"
 arc-swap = "1"
 clap = { version = "4", features = ["derive"] }
 litway-protocol = { path = "../protocol" }
+litway-trace = { path = "../trace" }
 log = "0.4"
 png = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "sync", "time", "signal"] }

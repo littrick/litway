@@ -46,6 +46,15 @@ impl H264Encoder {
         pixels: &[u8],
         format: PixelFormat,
     ) -> Option<(u32, u32, Vec<u8>, bool)> {
+        let span = tracing::trace_span!(
+            target: "litway.trace",
+            "h264_encode",
+            width,
+            height,
+            format = ?format,
+            pixels = pixels.len()
+        );
+        let _guard = span.enter();
         let Some(rgba) = frame_to_rgba(width, height, pixels, format) else {
             tracing::warn!(
                 width,
@@ -91,6 +100,12 @@ impl H264Encoder {
             // 码率控制跳过了这一帧；调用方应丢弃，而不是发 raw 全帧。
             return None;
         }
+        tracing::trace!(
+            target: "litway.trace",
+            bytes = data.len(),
+            keyframe,
+            "h264_output"
+        );
         Some((width, height, data, keyframe))
     }
 }

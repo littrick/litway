@@ -76,8 +76,23 @@ fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<
         };
         while let Some((meta, data)) = rx.recv().await {
             let started = std::time::Instant::now();
-            let decoded = decoder.decode(&meta, &data);
+            let span = tracing::trace_span!(
+                target: "litway.trace",
+                "h264_decode",
+                window = meta.window,
+                serial = meta.serial,
+                bytes = data.len()
+            );
+            let decoded = span.in_scope(|| decoder.decode(&meta, &data));
             let elapsed = started.elapsed();
+            tracing::trace!(
+                target: "litway.trace",
+                window = meta.window,
+                serial = meta.serial,
+                ms = elapsed.as_secs_f64() * 1000.0,
+                ok = decoded.is_some(),
+                "h264_decoded"
+            );
             if elapsed > std::time::Duration::from_millis(30) {
                 tracing::debug!(
                     window = meta.window,

@@ -3302,6 +3302,7 @@ dependencies = [
  "gpui",
  "image",
  "litway-protocol",
+ "litway-trace",
  "log",
  "nix 0.30.1",
  "openh264",
@@ -3357,6 +3358,7 @@ dependencies = [
  "clap",
  "libloading",
  "litway-protocol",
+ "litway-trace",
  "memmap2",
  "nix 0.30.1",
  "openh264",
@@ -3366,6 +3368,14 @@ dependencies = [
  "wayland-client",
  "wayland-protocols 0.32.13",
  "wayland-server",
+]
+
+[[package]]
+name = "litway-trace"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

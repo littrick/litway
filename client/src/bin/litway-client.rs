@@ -285,16 +285,35 @@ fn print_res(res: CtlRes) -> anyhow::Result<()> {
 /// 的窗口，其内部 `log_err` 打出 "window not found"。这不是 client 的
 /// 错误，也无助于定位问题。
 fn init_logging() {
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::filter::FilterFn;
+    use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::{EnvFilter, fmt};
 
     let raw = std::env::var("RUST_LOG").unwrap_or_default();
     let filter = EnvFilter::try_new(log_filter_spec(&raw))
         .unwrap_or_else(|_| EnvFilter::new("litway_client=info,warn,blade_graphics=warn"));
     // stdout 要留给 APP 的直通输出，日志统一写 stderr。
-    let subscriber = fmt()
-        .with_env_filter(filter)
+    let fmt_layer = fmt::layer()
         .with_writer(std::io::stderr)
-        .finish();
+        .with_filter(filter);
+    // 与 server 相同：LITWAY_TRACE 存在时额外写一份 Perfetto trace；
+    // fmt 过滤不影响 trace，debug/trace 事件仍然会进 trace 文件。
+    let perfetto = std::env::var_os("LITWAY_TRACE").and_then(|path| {
+        match litway_trace::PerfettoLayer::new(&path) {
+            Ok(layer) => Some(layer.with_filter(FilterFn::new(litway_trace::is_litway_target))),
+            Err(error) => {
+                eprintln!(
+                    "litway-trace: 无法创建 {:?}: {error}",
+                    std::path::Path::new(&path)
+                );
+                None
+            }
+        }
+    });
+    let subscriber = tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(perfetto);
     if tracing::subscriber::set_global_default(subscriber).is_err() {
         return;
     }

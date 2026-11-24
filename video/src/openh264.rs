@@ -56,6 +56,11 @@ impl VideoEncoder for OpenH264Encoder {
             target: "litway.trace",
             "h264_encode",
             backend = "openh264",
+            client = frame.session,
+            session = frame.session,
+            app = frame.app,
+            window = frame.window,
+            serial = frame.serial,
             width = frame.width,
             height = frame.height,
             format = ?frame.format,
@@ -111,6 +116,11 @@ impl VideoEncoder for OpenH264Encoder {
         tracing::trace!(
             target: "litway.trace",
             backend = "openh264",
+            client = frame.session,
+            session = frame.session,
+            app = frame.app,
+            window = frame.window,
+            serial = frame.serial,
             bytes = data.len(),
             keyframe,
             "h264_output"

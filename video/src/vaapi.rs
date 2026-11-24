@@ -157,6 +157,11 @@ impl VideoEncoder for VaapiEncoder {
             target: "litway.trace",
             "vaapi_encode",
             backend = "vaapi",
+            client = frame.session,
+            session = frame.session,
+            app = frame.app,
+            window = frame.window,
+            serial = frame.serial,
             width = frame.width,
             height = frame.height,
             format = ?frame.format,
@@ -205,6 +210,11 @@ impl VideoEncoder for VaapiEncoder {
                 tracing::trace!(
                     target: "litway.trace",
                     backend = "vaapi",
+                    client = frame.session,
+                    session = frame.session,
+                    app = frame.app,
+                    window = frame.window,
+                    serial = frame.serial,
                     bytes = packet.data.len(),
                     keyframe = packet.keyframe,
                     "h264_output"
@@ -280,6 +290,10 @@ mod tests {
                     height,
                     pixels: &pixels,
                     format: litway_protocol::PixelFormat::Argb8888,
+                    session: 0,
+                    app: 0,
+                    window: 0,
+                    serial: 0,
                 })
                 .expect("packet");
             assert_eq!((packet.width, packet.height), (width, height));
@@ -316,6 +330,10 @@ mod tests {
                 height,
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
+                session: 0,
+                app: 0,
+                window: 0,
+                serial: 0,
             })
             .expect("packet");
         assert_eq!((packet.width, packet.height), (width, height));
@@ -348,6 +366,10 @@ mod tests {
                 height,
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
+                session: 0,
+                app: 0,
+                window: 0,
+                serial: 0,
             }) {
                 packets += 1;
                 keyframes += u32::from(packet.keyframe);

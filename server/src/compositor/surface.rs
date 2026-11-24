@@ -329,7 +329,10 @@ pub(super) fn publish_pending(
         pixel_len: pending.pixels.len() as u32,
         codec: litway_protocol::FrameCodec::Raw,
     };
+    let client = app.owner.unwrap_or(0);
     tracing::debug!(
+        client,
+        session = client,
         app = state.app_id,
         window = window_id,
         serial = meta.serial,
@@ -337,6 +340,16 @@ pub(super) fn publish_pending(
         height = meta.height,
         bytes = meta.pixel_len,
         "frame published"
+    );
+    tracing::trace!(
+        target: "litway.trace.pipeline",
+        stage = "app_publish",
+        client,
+        session = client,
+        app = state.app_id,
+        window = window_id,
+        serial = meta.serial,
+        bytes = meta.pixel_len,
     );
     window.metrics.record_publish(meta.pixel_len as u64);
     let frame = Arc::new(Frame {

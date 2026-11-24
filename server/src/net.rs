@@ -1194,6 +1194,10 @@ fn queue_video_frame(
         if let Some(taken) = slot.take() {
             let meta = frame.meta.clone();
             let pixels = frame.pixels.clone();
+            let session = registry
+                .get(frame.meta.app)
+                .and_then(|app| app.owner)
+                .unwrap_or(0);
             let handle = tokio::task::spawn_blocking(move || {
                 let mut encoder = taken;
                 let encoded = encoder.encode(EncodeFrame {
@@ -1201,6 +1205,10 @@ fn queue_video_frame(
                     height: meta.height,
                     pixels: &pixels,
                     format: meta.format,
+                    session,
+                    app: meta.app,
+                    window: meta.window,
+                    serial: meta.serial,
                 });
                 (encoder, encoded)
             });
@@ -1225,6 +1233,7 @@ fn queue_video_frame(
 async fn flush_video_jobs<W>(
     writer: &Arc<Mutex<W>>,
     registry: &AppRegistry,
+    client_id: SessionId,
     encoders: &mut EncoderMap,
     jobs: Vec<PendingVideo>,
 ) -> io::Result<bool>
@@ -1237,6 +1246,9 @@ where
     let _ = encoders;
     #[cfg_attr(target_env = "musl", allow(unused_mut))]
     let mut all_sent = true;
+    let trace_owner = registry
+        .trace_stream()
+        .is_some_and(|stream| stream.is_owner(client_id));
     for job in jobs {
         match job {
             PendingVideo::Raw {
@@ -1248,6 +1260,9 @@ where
                 let span = tracing::trace_span!(
                     target: "litway.trace",
                     "tcp_write_frame",
+                    client = client_id,
+                    session = client_id,
+                    app = meta.app,
                     window = meta.window,
                     serial = meta.serial,
                     bytes = meta.pixel_len
@@ -1256,6 +1271,30 @@ where
                     .instrument(span)
                     .await
                     .map_err(io_err)?;
+                tracing::trace!(
+                    target: "litway.trace.pipeline",
+                    stage = "server_send",
+                    client = client_id,
+                    session = client_id,
+                    app = meta.app,
+                    window = meta.window,
+                    serial = meta.serial,
+                    bytes = meta.pixel_len,
+                );
+                if trace_owner {
+                    write_control(
+                        &mut *writer,
+                        &ServerMsg::FrameSent {
+                            session: client_id,
+                            app: meta.app,
+                            window: meta.window,
+                            serial: meta.serial,
+                            server_ns: litway_trace::now_ns(),
+                        },
+                    )
+                    .await
+                    .map_err(io_err)?;
+                }
                 drop(writer);
                 if let Some(window) = window {
                     window.metrics.record_write();
@@ -1280,6 +1319,9 @@ where
                     let span = tracing::trace_span!(
                         target: "litway.trace",
                         "tcp_write_frame",
+                        client = client_id,
+                        session = client_id,
+                        app = encoded.app,
                         window = encoded.window,
                         serial = encoded.serial,
                         bytes = encoded.pixel_len
@@ -1288,6 +1330,30 @@ where
                         .instrument(span)
                         .await
                         .map_err(io_err)?;
+                    tracing::trace!(
+                        target: "litway.trace.pipeline",
+                        stage = "server_send",
+                        client = client_id,
+                        session = client_id,
+                        app = encoded.app,
+                        window = encoded.window,
+                        serial = encoded.serial,
+                        bytes = encoded.pixel_len,
+                    );
+                    if trace_owner {
+                        write_control(
+                            &mut *writer,
+                            &ServerMsg::FrameSent {
+                                session: client_id,
+                                app: encoded.app,
+                                window: encoded.window,
+                                serial: encoded.serial,
+                                server_ns: litway_trace::now_ns(),
+                            },
+                        )
+                        .await
+                        .map_err(io_err)?;
+                    }
                     drop(writer);
                     if let Some(window) = window {
                         window.metrics.record_write();
@@ -1320,7 +1386,7 @@ where
 {
     let mut jobs = Vec::new();
     queue_video_frame(registry, encoders, frame, None, &mut jobs);
-    flush_video_jobs(writer, registry, encoders, jobs).await
+    flush_video_jobs(writer, registry, 0, encoders, jobs).await
 }
 
 async fn writer_loop<W>(
@@ -1797,7 +1863,7 @@ where
     }
 
     // 控制消息已按窗口顺序发出；这里等待本轮所有并发编码完成并写帧。
-    flush_video_jobs(writer, registry, encoders, video_jobs).await?;
+    flush_video_jobs(writer, registry, client_id, encoders, video_jobs).await?;
 
     *known = current;
     Ok(())

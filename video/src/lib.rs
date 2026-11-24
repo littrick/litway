@@ -105,6 +105,11 @@ pub struct EncodeFrame<'a> {
     pub height: u32,
     pub pixels: &'a [u8],
     pub format: PixelFormat,
+    /// trace 分类字段：client/session/app/window/serial。
+    pub session: u64,
+    pub app: u64,
+    pub window: u64,
+    pub serial: u64,
 }
 
 /// 编码后的 Annex B H.264 数据。
@@ -265,6 +270,10 @@ mod tests {
                 height: 64,
                 pixels: &pixels,
                 format: PixelFormat::Argb8888,
+                session: 0,
+                app: 0,
+                window: 0,
+                serial: 0,
             })
             .expect("encoded packet");
         assert_eq!((packet.width, packet.height), (64, 64));
@@ -291,6 +300,10 @@ mod tests {
             height: 32,
             pixels: &pixels,
             format: PixelFormat::Argb8888,
+            session: 0,
+            app: 0,
+            window: 0,
+            serial: 0,
         });
         assert_eq!(encoder.dimensions(), (32, 32));
     }

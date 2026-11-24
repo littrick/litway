@@ -49,11 +49,70 @@ pub fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
+/// 派生 pipeline 时间线使用的 tracing target。
+pub const PIPELINE_TARGET: &str = "litway.trace.pipeline";
+
 /// 只保留 litway 自身与显式 `litway.trace` 目标，过滤掉 calloop/GPUI
 /// 等依赖的高频 TRACE 日志（calloop 每个 timer tick 会打两条）。
 pub fn is_litway_target(metadata: &Metadata<'_>) -> bool {
     let target = metadata.target();
-    target == "litway.trace" || target.starts_with("litway_")
+    target == "litway.trace" || target == PIPELINE_TARGET || target.starts_with("litway_")
+}
+
+/// 从 `k=v k=v` 形式的字段串里取一个值。
+pub(crate) fn field_value<'a>(fields: &'a str, key: &str) -> Option<&'a str> {
+    fields.split_whitespace().find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+/// 每帧一个 flow id，把 server/client 各阶段的 trace point 串起来。
+pub(crate) fn flow_from_fields(fields: &str) -> Option<u64> {
+    let session = field_value(fields, "session")
+        .or_else(|| field_value(fields, "client"))?
+        .parse::<u64>()
+        .ok()?;
+    let window = field_value(fields, "window")?.parse::<u64>().ok()?;
+    let serial = field_value(fields, "serial")?.parse::<u64>().ok()?;
+    Some(((session & 0xffff) << 48) | ((window & 0xffff) << 32) | (serial & 0xffff_ffff) | 1)
+}
+
+/// 每个 `(session, app, window)` 一条派生 pipeline track。
+pub(crate) fn pipeline_track(session: u64, app: u64, window: u64) -> (u64, String) {
+    let uuid =
+        (1u64 << 48) | ((session & 0xffff) << 32) | ((app & 0xffff) << 16) | (window & 0xffff);
+    let name = format!("pipeline/client{session}/session{session}/app{app}/window{window}");
+    (uuid, name)
+}
+
+pub(crate) fn pipeline_ids(fields: &str) -> Option<(u64, u64, u64)> {
+    let session = field_value(fields, "session")
+        .or_else(|| field_value(fields, "client"))?
+        .parse()
+        .ok()?;
+    let app = field_value(fields, "app")?.parse().ok()?;
+    let window = field_value(fields, "window")?.parse().ok()?;
+    Some((session, app, window))
+}
+
+pub(crate) fn pipeline_event_name(fields: &str) -> Option<String> {
+    let stage = field_value(fields, "stage")?;
+    let (session, app, window) = pipeline_ids(fields)?;
+    let client = field_value(fields, "client")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(session);
+    let serial = field_value(fields, "serial")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut name = format!(
+        "{stage} client={client} session={session} app={app} window={window} serial={serial}"
+    );
+    if let Some(duration) = field_value(fields, "duration_us") {
+        name.push_str(" duration_us=");
+        name.push_str(duration);
+    }
+    Some(name)
 }
 
 /// tracing 事件/span 写入 Perfetto 的 Layer。
@@ -78,6 +137,7 @@ struct SpanInfo {
     name: String,
     track: u64,
     started: bool,
+    flow: Option<u64>,
 }
 
 struct Writer {
@@ -184,8 +244,33 @@ impl PerfettoLayer {
         self.emit(|writer| writer.track_descriptor(uuid, name));
     }
 
-    fn emit_track_event(&self, timestamp: u64, track: u64, kind: u64, name: Option<&str>) {
-        self.emit(|writer| writer.track_event(timestamp, track, kind, name));
+    fn emit_track_event(
+        &self,
+        timestamp: u64,
+        track: u64,
+        kind: u64,
+        name: Option<&str>,
+        flow: Option<u64>,
+    ) {
+        self.emit(|writer| writer.track_event(timestamp, track, kind, name, flow));
+    }
+
+    fn emit_pipeline(&self, fields: &str) {
+        let Some((session, app, window)) = pipeline_ids(fields) else {
+            return;
+        };
+        let Some(name) = pipeline_event_name(fields) else {
+            return;
+        };
+        let (uuid, track_name) = pipeline_track(session, app, window);
+        self.emit_track_descriptor(uuid, &track_name);
+        self.emit_track_event(
+            self.timestamp(),
+            uuid,
+            TYPE_INSTANT,
+            Some(&name),
+            flow_from_fields(fields),
+        );
     }
 
     fn emit(&self, f: impl FnOnce(&mut Writer) -> io::Result<()>) {
@@ -214,12 +299,14 @@ where
             name.push_str(&fields.0);
         }
         let track = self.track_for_current_thread();
+        let flow = flow_from_fields(&name);
         self.spans.lock().unwrap_or_else(|e| e.into_inner()).insert(
             id.clone(),
             SpanInfo {
                 name,
                 track,
                 started: false,
+                flow,
             },
         );
     }
@@ -235,9 +322,10 @@ where
         info.started = true;
         let track = info.track;
         let name = info.name.clone();
+        let flow = info.flow;
         drop(spans);
         // 只在首次 enter 时 begin；async span 反复 poll 不会产生重复 slice。
-        self.emit_track_event(self.timestamp(), track, TYPE_SLICE_BEGIN, Some(&name));
+        self.emit_track_event(self.timestamp(), track, TYPE_SLICE_BEGIN, Some(&name), flow);
     }
 
     fn on_close(&self, id: Id, _ctx: Context<'_, S>) {
@@ -250,20 +338,25 @@ where
             && info.started
         {
             // end 不需要名字：Perfetto 按 track 的 slice 栈匹配最近一次 begin。
-            self.emit_track_event(self.timestamp(), info.track, TYPE_SLICE_END, None);
+            self.emit_track_event(self.timestamp(), info.track, TYPE_SLICE_END, None, None);
         }
     }
 
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let mut fields = FieldText::default();
         event.record(&mut fields);
+        if event.metadata().target() == PIPELINE_TARGET {
+            self.emit_pipeline(&fields.0);
+            return;
+        }
         let mut name = event.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
             name.push_str(&fields.0);
         }
         let track = self.track_for_current_thread();
-        self.emit_track_event(self.timestamp(), track, TYPE_INSTANT, Some(&name));
+        let flow = flow_from_fields(&name);
+        self.emit_track_event(self.timestamp(), track, TYPE_INSTANT, Some(&name), flow);
     }
 }
 
@@ -334,15 +427,22 @@ impl Writer {
         track: u64,
         kind: u64,
         name: Option<&str>,
+        flow: Option<u64>,
     ) -> io::Result<()> {
-        let mut event = Vec::new();
-        put_varint_field(&mut event, 9, kind);
-        put_varint_field(&mut event, 11, track);
-        put_str_field(&mut event, 22, "litway.trace");
-        if let Some(name) = name {
-            put_str_field(&mut event, 23, name);
-        }
-        self.write_packet(Some(timestamp), 11, &event)
+        let payload = {
+            let mut event = Vec::new();
+            put_varint_field(&mut event, 9, kind);
+            put_varint_field(&mut event, 11, track);
+            put_str_field(&mut event, 22, "litway.trace");
+            if let Some(name) = name {
+                put_str_field(&mut event, 23, name);
+            }
+            if let Some(flow) = flow {
+                put_fixed64_field(&mut event, 47, flow);
+            }
+            event
+        };
+        self.write_packet(Some(timestamp), 11, &payload)
     }
 }
 
@@ -388,6 +488,7 @@ pub(crate) fn encode_event_packet(
     track: u64,
     kind: u64,
     name: Option<&str>,
+    flow: Option<u64>,
 ) -> Vec<u8> {
     let mut event = Vec::new();
     put_varint_field(&mut event, 9, kind);
@@ -396,7 +497,16 @@ pub(crate) fn encode_event_packet(
     if let Some(name) = name {
         put_str_field(&mut event, 23, name);
     }
+    if let Some(flow) = flow {
+        // TrackEvent.flow_ids 是 repeated fixed64（wire type 1）。
+        put_fixed64_field(&mut event, 47, flow);
+    }
     encode_packet(sequence_id, first_packet, Some(timestamp), 11, &event)
+}
+
+fn put_fixed64_field(buf: &mut Vec<u8>, field: u32, value: u64) {
+    put_varint(buf, (u64::from(field) << 3) | 1);
+    buf.extend_from_slice(&value.to_le_bytes());
 }
 
 fn put_varint(buf: &mut Vec<u8>, mut value: u64) {

@@ -101,6 +101,11 @@ impl VideoEncoder for VulkanEncoder {
             target: "litway.trace",
             "vulkan_encode",
             backend = "vulkan",
+            client = frame.session,
+            session = frame.session,
+            app = frame.app,
+            window = frame.window,
+            serial = frame.serial,
             width = frame.width,
             height = frame.height,
             format = ?frame.format,
@@ -163,6 +168,11 @@ impl VideoEncoder for VulkanEncoder {
         tracing::trace!(
             target: "litway.trace",
             backend = "vulkan",
+            client = frame.session,
+            session = frame.session,
+            app = frame.app,
+            window = frame.window,
+            serial = frame.serial,
             bytes = packet.data.len(),
             keyframe,
             "h264_output"
@@ -275,6 +285,10 @@ mod tests {
                 height,
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
+                session: 0,
+                app: 0,
+                window: 0,
+                serial: 0,
             }) else {
                 continue;
             };

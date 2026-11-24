@@ -59,7 +59,8 @@ impl VideoEncoder for OpenH264Encoder {
             width = frame.width,
             height = frame.height,
             format = ?frame.format,
-            pixels = frame.pixels.len()
+            pixels = frame.pixels.len(),
+            window = frame.window
         );
         let _guard = span.enter();
         let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
@@ -113,6 +114,7 @@ impl VideoEncoder for OpenH264Encoder {
             backend = "openh264",
             bytes = data.len(),
             keyframe,
+            window = frame.window,
             "h264_output"
         );
         Some(EncodedPacket {

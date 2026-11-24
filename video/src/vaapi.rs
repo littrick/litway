@@ -160,7 +160,8 @@ impl VideoEncoder for VaapiEncoder {
             width = frame.width,
             height = frame.height,
             format = ?frame.format,
-            pixels = frame.pixels.len()
+            pixels = frame.pixels.len(),
+            window = frame.window
         );
         let _guard = span.enter();
         let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
@@ -207,6 +208,7 @@ impl VideoEncoder for VaapiEncoder {
                     backend = "vaapi",
                     bytes = packet.data.len(),
                     keyframe = packet.keyframe,
+                    window = frame.window,
                     "h264_output"
                 );
                 Some(packet)
@@ -280,6 +282,7 @@ mod tests {
                     height,
                     pixels: &pixels,
                     format: litway_protocol::PixelFormat::Argb8888,
+                    window: 0,
                 })
                 .expect("packet");
             assert_eq!((packet.width, packet.height), (width, height));
@@ -316,6 +319,7 @@ mod tests {
                 height,
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
+                window: 0,
             })
             .expect("packet");
         assert_eq!((packet.width, packet.height), (width, height));
@@ -348,6 +352,7 @@ mod tests {
                 height,
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
+                window: 0,
             }) {
                 packets += 1;
                 keyframes += u32::from(packet.keyframe);

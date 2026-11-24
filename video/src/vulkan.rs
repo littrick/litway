@@ -104,7 +104,8 @@ impl VideoEncoder for VulkanEncoder {
             width = frame.width,
             height = frame.height,
             format = ?frame.format,
-            pixels = frame.pixels.len()
+            pixels = frame.pixels.len(),
+            window = frame.window
         );
         let _guard = span.enter();
         let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
@@ -165,6 +166,7 @@ impl VideoEncoder for VulkanEncoder {
             backend = "vulkan",
             bytes = packet.data.len(),
             keyframe,
+            window = frame.window,
             "h264_output"
         );
         Some(EncodedPacket {
@@ -275,6 +277,7 @@ mod tests {
                 height,
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
+                window: 0,
             }) else {
                 continue;
             };

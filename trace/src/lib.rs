@@ -56,6 +56,24 @@ pub fn is_litway_target(metadata: &Metadata<'_>) -> bool {
     target == "litway.trace" || target.starts_with("litway_")
 }
 
+/// 从 `k=v k=v` 形式的字段串里取一个值。
+pub(crate) fn field_value<'a>(fields: &'a str, key: &str) -> Option<&'a str> {
+    fields.split_whitespace().find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+/// 保证 trace 事件/span 带 `window` 字段；与窗口无关的事件填 0。
+pub(crate) fn ensure_window_field(fields: &mut String) {
+    if field_value(fields, "window").is_none() {
+        if !fields.is_empty() {
+            fields.push(' ');
+        }
+        fields.push_str("window=0");
+    }
+}
+
 /// tracing 事件/span 写入 Perfetto 的 Layer。
 ///
 /// 写入是同步的（每个 packet 一次 `write_all`），只建议在调试/profile
@@ -208,6 +226,7 @@ where
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _ctx: Context<'_, S>) {
         let mut fields = FieldText::default();
         attrs.record(&mut fields);
+        ensure_window_field(&mut fields.0);
         let mut name = attrs.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
@@ -257,6 +276,7 @@ where
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let mut fields = FieldText::default();
         event.record(&mut fields);
+        ensure_window_field(&mut fields.0);
         let mut name = event.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
@@ -468,6 +488,17 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read trace");
         let packets = parse_trace(&bytes);
         assert!(packets.len() >= 4, "packets: {packets:?}");
+        for packet in &packets {
+            if let Some(event) = &packet.event
+                && !event.name.is_empty()
+            {
+                assert!(
+                    event.name.contains("window="),
+                    "trace event missing window field: {}",
+                    event.name
+                );
+            }
+        }
 
         assert!(packets.iter().any(|packet| {
             packet

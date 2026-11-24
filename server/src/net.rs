@@ -1201,6 +1201,7 @@ fn queue_video_frame(
                     height: meta.height,
                     pixels: &pixels,
                     format: meta.format,
+                    window: meta.window,
                 });
                 (encoder, encoded)
             });

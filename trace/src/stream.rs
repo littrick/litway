@@ -17,7 +17,7 @@ use tracing_subscriber::layer::Context;
 
 use crate::{
     FieldText, TYPE_INSTANT, TYPE_SLICE_BEGIN, TYPE_SLICE_END, encode_descriptor_packet,
-    encode_event_packet, now_ns,
+    encode_event_packet, ensure_window_field, now_ns,
 };
 
 const BATCH_BYTES: usize = 16 * 1024;
@@ -235,6 +235,7 @@ where
         }
         let mut fields = FieldText::default();
         attrs.record(&mut fields);
+        ensure_window_field(&mut fields.0);
         let mut name = attrs.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
@@ -300,6 +301,7 @@ where
         }
         let mut fields = FieldText::default();
         event.record(&mut fields);
+        ensure_window_field(&mut fields.0);
         let mut name = event.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
@@ -345,7 +347,10 @@ mod tests {
         assert!(!data.is_empty(), "server trace packets should be produced");
         let text = String::from_utf8_lossy(&data);
         assert!(text.contains("server/"), "track name should be namespaced");
-        assert!(text.contains("stream_span"), "span name missing");
-        assert!(text.contains("stream_event"), "event name missing");
+        assert!(text.contains("stream_span window=1"), "span/window missing");
+        assert!(
+            text.contains("stream_event") && text.contains("window=0"),
+            "event/window missing"
+        );
     }
 }

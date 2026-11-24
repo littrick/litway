@@ -36,7 +36,7 @@ struct Cli {
     height: u32,
 
     /// Suggested frame rate for new apps.
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = 60)]
     fps: u16,
 
     /// Wayland socket name under $XDG_RUNTIME_DIR.

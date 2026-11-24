@@ -61,7 +61,7 @@ impl Default for AppConfig {
         Self {
             width: 1280,
             height: 720,
-            fps: 30,
+            fps: 60,
         }
     }
 }

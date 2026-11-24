@@ -162,7 +162,7 @@ fn frame_meta(width: u32, height: u32) -> FrameMeta {
 #[test]
 fn shared_frame_types_clone_shares_pixels() {
     let config = AppConfig::default();
-    assert_eq!((config.width, config.height, config.fps), (1280, 720, 30));
+    assert_eq!((config.width, config.height, config.fps), (1280, 720, 60));
 
     let meta = frame_meta(2, 2);
     let frame = Frame {

@@ -107,6 +107,9 @@ impl WindowState {
 
     pub fn set_requested(&self, requested: WindowSyncState) {
         *self.requested.lock().expect("window requested poisoned") = requested;
+        // 新的请求需要完整的重试预算；否则旧冲突的计数会让它立即被
+        // “接受 client 状态”的分支覆盖。
+        self.sync_attempts.store(0, Ordering::Relaxed);
     }
 
     pub fn requested(&self) -> WindowSyncState {

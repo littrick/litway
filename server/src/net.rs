@@ -725,6 +725,33 @@ where
                     })
                     .await;
             }
+            ClientMsg::WindowAction {
+                window,
+                maximized,
+                fullscreen,
+                minimized,
+            } => {
+                let Some((app, window_state)) = registry.find_window(window) else {
+                    tracing::debug!(window, "window action for unknown window");
+                    continue;
+                };
+                // 用户意图：更新 APP 的 requested 状态，并让 compositor
+                // 用带 maximized/fullscreen 的 configure 同步给 APP。
+                let requested = WindowSyncState {
+                    maximized,
+                    fullscreen,
+                    minimized,
+                };
+                window_state.set_requested(requested);
+                if let Some(cmd_tx) = &app.cmd_tx {
+                    let _ = cmd_tx.send(CompositorCmd::SyncWindowState {
+                        window,
+                        maximized,
+                        fullscreen,
+                    });
+                }
+                tracing::info!(window, app = app.id, ?requested, "user window action");
+            }
             ClientMsg::WindowState {
                 window,
                 maximized,

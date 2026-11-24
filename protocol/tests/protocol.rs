@@ -53,6 +53,12 @@ fn client_msgs() -> Vec<ClientMsg> {
             width: 800,
             height: 600,
         },
+        ClientMsg::WindowAction {
+            window: 1,
+            maximized: true,
+            fullscreen: false,
+            minimized: false,
+        },
         ClientMsg::PointerAxis {
             window: 1,
             axis: 0,

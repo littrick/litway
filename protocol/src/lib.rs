@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-pub const PROTOCOL_VERSION: u16 = 18;
+pub const PROTOCOL_VERSION: u16 = 19;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -140,6 +140,16 @@ pub enum ClientMsg {
         window: WindowId,
         width: u32,
         height: u32,
+    },
+    /// 用户在本机 client 窗口上发起的窗口动作（标题栏最大化/全屏/最小化）。
+    ///
+    /// 与 `WindowState` 不同：这是用户意图，server 会把它写成 APP 的
+    /// requested 状态并 configure APP，而不是当作 client 的瞬时状态回退。
+    WindowAction {
+        window: WindowId,
+        maximized: bool,
+        fullscreen: bool,
+        minimized: bool,
     },
     /// 用户关闭 client 窗口，请求 server 向 APP 发送 xdg_toplevel.close。
     CloseWindow {

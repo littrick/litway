@@ -789,6 +789,8 @@ impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let image = self.image.clone();
         let right_padding = header_right_padding(window);
+        let action_state = self.state.clone();
+        let action_window = self.window;
         div()
             .flex()
             .flex_col()
@@ -824,13 +826,13 @@ impl Render for WindowView {
                                     this.request_close(window);
                                     cx.stop_propagation();
                                 } else if x >= right - 2.0 * TITLE_BUTTON_SIZE {
-                                    window.toggle_fullscreen();
+                                    user_toggle_fullscreen(window, &this.state, this.window);
                                     cx.stop_propagation();
                                 } else if x >= right - 3.0 * TITLE_BUTTON_SIZE {
-                                    toggle_maximize(window);
+                                    user_toggle_maximize(window, &this.state, this.window);
                                     cx.stop_propagation();
                                 } else if x >= right - 4.0 * TITLE_BUTTON_SIZE {
-                                    window.minimize_window();
+                                    user_minimize(window, &this.state, this.window);
                                     cx.stop_propagation();
                                 } else if x <= HEADER_PADDING {
                                     window.start_window_resize(ResizeEdge::Left);
@@ -862,20 +864,18 @@ impl Render for WindowView {
                                 )
                                 .child(div().flex_1().text_xs().truncate().child(self.meta_text())),
                         )
-                        .child(title_button("minimize", WindowIcon::Minimize, |window| {
-                            window.minimize_window();
+                        .child(title_button("minimize", WindowIcon::Minimize, {
+                            let state = action_state.clone();
+                            move |window| user_minimize(window, &state, action_window)
                         }))
-                        .child(title_button("maximize", WindowIcon::Maximize, |window| {
-                            toggle_maximize(window);
+                        .child(title_button("maximize", WindowIcon::Maximize, {
+                            let state = action_state.clone();
+                            move |window| user_toggle_maximize(window, &state, action_window)
                         }))
-                        .child(title_button(
-                            "fullscreen",
-                            WindowIcon::Fullscreen,
-                            |window| {
-                                // 真全屏：覆盖桌面面板/菜单栏。
-                                window.toggle_fullscreen();
-                            },
-                        ))
+                        .child(title_button("fullscreen", WindowIcon::Fullscreen, {
+                            let state = action_state.clone();
+                            move |window| user_toggle_fullscreen(window, &state, action_window)
+                        }))
                         .child(
                             div()
                                 .id("close")
@@ -1099,22 +1099,32 @@ fn header_right_padding(window: &Window) -> f32 {
 
 /// 按 APP 的 xdg_toplevel.set_fullscreen/unset_fullscreen 请求设置真全屏。
 fn set_fullscreen(window: &mut Window, fullscreen: bool) {
+    tracing::debug!(
+        fullscreen,
+        current = window.is_fullscreen(),
+        maximized = window.is_maximized(),
+        "set fullscreen"
+    );
     if window.is_fullscreen() == fullscreen {
         return;
     }
-    if fullscreen && window.is_maximized() {
-        restore_window(window);
-    }
+    // 不要先手动 restore 最大化：Windows 的 restore_window 使用
+    // ShowWindowAsync，异步 restore 可能在 toggle_fullscreen 之后落地，
+    // 把刚进入的全屏又还原掉。GPUI 的 toggle 会处理最大化过渡。
     window.toggle_fullscreen();
 }
 
 /// 应用 server 的状态快照：先保证最大化/全屏互斥，再设置目标状态。
 fn apply_window_state(window: &mut Window, maximized: bool, fullscreen: bool) {
+    tracing::debug!(
+        maximized,
+        fullscreen,
+        current_maximized = window.is_maximized(),
+        current_fullscreen = window.is_fullscreen(),
+        "apply window state"
+    );
     if fullscreen {
         if !window.is_fullscreen() {
-            if window.is_maximized() {
-                restore_window(window);
-            }
             window.toggle_fullscreen();
         }
     } else if maximized {
@@ -1147,6 +1157,54 @@ fn set_maximized(window: &mut Window, maximized: bool) {
     } else {
         restore_window(window);
     }
+}
+
+/// 用户点击 client 标题栏：先应用本地动作，再把用户意图发给 server。
+///
+/// 与 `WindowState` 不同，server 会把这里的目标状态写成 APP 的 requested
+/// 并 configure APP，避免被“APP 状态优先”的同步逻辑拉回。
+fn user_toggle_maximize(window: &mut Window, state: &Arc<ClientState>, id: WindowId) {
+    let target = if window.is_fullscreen() || window.is_maximized() {
+        (false, false)
+    } else {
+        (true, false)
+    };
+    toggle_maximize(window);
+    state.send_input(ClientMsg::WindowAction {
+        window: id,
+        maximized: target.0,
+        fullscreen: target.1,
+        minimized: false,
+    });
+}
+
+fn user_toggle_fullscreen(window: &mut Window, state: &Arc<ClientState>, id: WindowId) {
+    let target = !window.is_fullscreen();
+    tracing::debug!(
+        target,
+        fullscreen = window.is_fullscreen(),
+        maximized = window.is_maximized(),
+        "user toggle fullscreen"
+    );
+    set_fullscreen(window, target);
+    state.send_input(ClientMsg::WindowAction {
+        window: id,
+        maximized: false,
+        fullscreen: target,
+        minimized: false,
+    });
+}
+
+fn user_minimize(window: &mut Window, state: &Arc<ClientState>, id: WindowId) {
+    let maximized = window.is_maximized();
+    let fullscreen = window.is_fullscreen();
+    window.minimize_window();
+    state.send_input(ClientMsg::WindowAction {
+        window: id,
+        maximized,
+        fullscreen,
+        minimized: true,
+    });
 }
 
 /// 最大化/还原切换。Windows 的 `zoom_window` 只会最大化，不会还原。

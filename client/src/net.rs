@@ -272,6 +272,15 @@ where
                     }
                     ServerMsg::Pong { nonce } => {
                         state.note_pong(nonce);
+                        // 把连接级 RTT 关联到 session，供 per-session 指标使用。
+                        let session = state.session();
+                        let rtt = state.rtt_us();
+                        if session != 0 && rtt > 0 {
+                            state.send_input(ClientMsg::SessionLatency {
+                                session,
+                                rtt_us: rtt,
+                            });
+                        }
                     }
                     ServerMsg::Welcome { .. } => {}
                 }

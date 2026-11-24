@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-pub const PROTOCOL_VERSION: u16 = 19;
+pub const PROTOCOL_VERSION: u16 = 20;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -140,6 +140,11 @@ pub enum ClientMsg {
         window: WindowId,
         width: u32,
         height: u32,
+    },
+    /// client 测得的本 session TCP 往返延迟（微秒），用于 per-session 统计。
+    SessionLatency {
+        session: u64,
+        rtt_us: u64,
     },
     /// 用户在本机 client 窗口上发起的窗口动作（标题栏最大化/全屏/最小化）。
     ///
@@ -335,6 +340,8 @@ pub struct SessionMetrics {
     pub frame_bytes_bps: u64,
     /// 采样窗口内的实际发布 fps × 1000。
     pub fps_milli: u32,
+    /// client 上报的本 session TCP RTT（微秒）；0 表示尚未上报。
+    pub latency_us: u64,
 }
 
 /// 单个 APP 的指标。

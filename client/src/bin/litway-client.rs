@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 
 use litway_client::control::{self, ControlContext};
 use litway_protocol::{
-    ClientMsg, CtlReq, CtlRes, Metrics, TerminalSize, format_bytes, format_rate,
+    ClientMsg, CtlReq, CtlRes, Metrics, TerminalSize, format_bytes, format_latency, format_rate,
 };
 
 #[derive(Debug, Parser)]
@@ -171,7 +171,7 @@ fn print_metrics(metrics: &Metrics) {
     }
     for session in &metrics.sessions {
         println!(
-            "SESSION {:<4} apps={} windows={} A2S={} S2A={} C2S={} S2C={} frames={} bytes={} coalesced={} fps={:.1}",
+            "SESSION {:<4} apps={} windows={} A2S={} S2A={} C2S={} S2C={} frames={} bytes={} coalesced={} fps={:.1} latency={}",
             session.session,
             session.apps,
             session.windows,
@@ -182,7 +182,12 @@ fn print_metrics(metrics: &Metrics) {
             session.frames_published,
             format_bytes(session.frame_bytes),
             session.coalesced,
-            session.fps_milli as f64 / 1000.0
+            session.fps_milli as f64 / 1000.0,
+            if session.latency_us > 0 {
+                format_latency(session.latency_us)
+            } else {
+                "-".to_string()
+            }
         );
         for app in metrics
             .apps

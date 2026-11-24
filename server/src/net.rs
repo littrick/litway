@@ -824,6 +824,18 @@ where
             ClientMsg::Ping { nonce } => {
                 let _ = control_tx.send(ServerMsg::Pong { nonce }).await;
             }
+            ClientMsg::SessionLatency { session, rtt_us } => {
+                // 只接受本连接所属 session 的延迟，避免 client 伪报别人的。
+                if session == client_id {
+                    registry.session_traffic(session).set_latency(rtt_us);
+                } else {
+                    tracing::debug!(
+                        session,
+                        client = client_id,
+                        "session latency for another session; ignoring"
+                    );
+                }
+            }
         }
     }
 

@@ -59,6 +59,10 @@ fn client_msgs() -> Vec<ClientMsg> {
             fullscreen: false,
             minimized: false,
         },
+        ClientMsg::SessionLatency {
+            session: 1,
+            rtt_us: 1234,
+        },
         ClientMsg::PointerAxis {
             window: 1,
             axis: 0,

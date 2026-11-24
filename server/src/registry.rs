@@ -227,6 +227,8 @@ impl AppState {
 pub struct SessionTrafficCounters {
     pub client_to_server: AtomicU64,
     pub server_to_client: AtomicU64,
+    /// client 上报的本 session TCP RTT（微秒）。
+    pub latency_us: AtomicU64,
 }
 
 impl SessionTrafficCounters {
@@ -236,6 +238,10 @@ impl SessionTrafficCounters {
 
     pub fn add_server_to_client(&self, bytes: u64) {
         self.server_to_client.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn set_latency(&self, rtt_us: u64) {
+        self.latency_us.store(rtt_us, Ordering::Relaxed);
     }
 }
 
@@ -386,6 +392,7 @@ impl AppRegistry {
             let item = sessions.get_mut(session).expect("session metrics inserted");
             item.client_to_server = stats.client_to_server.load(Ordering::Relaxed);
             item.server_to_client = stats.server_to_client.load(Ordering::Relaxed);
+            item.latency_us = stats.latency_us.load(Ordering::Relaxed);
         }
 
         let mut apps = Vec::new();
@@ -484,5 +491,23 @@ impl AppRegistry {
 impl Default for AppRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_snapshot_includes_session_latency() {
+        let registry = AppRegistry::new();
+        registry.session_traffic(7).set_latency(1234);
+        let metrics = registry.metrics_snapshot();
+        let session = metrics
+            .sessions
+            .iter()
+            .find(|session| session.session == 7)
+            .expect("session metrics");
+        assert_eq!(session.latency_us, 1234);
     }
 }

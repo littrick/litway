@@ -757,22 +757,26 @@ impl WindowView {
         } else {
             "-".to_string()
         };
-        let rtt = self.state.rtt_us();
+        // 优先使用本 session 的 S→C 速率与延迟；没有 session 指标时退回
+        // 连接级快照/RTT。
+        let traffic = self.state.traffic();
+        let metrics = self.state.metrics();
+        let session_metrics = metrics
+            .sessions
+            .iter()
+            .find(|metrics| metrics.session == session_id);
+        let server_to_client_bps = session_metrics
+            .map(|metrics| metrics.server_to_client_bps)
+            .unwrap_or(traffic.server_to_client_bps);
+        let rtt = session_metrics
+            .map(|metrics| metrics.latency_us)
+            .filter(|us| *us > 0)
+            .unwrap_or_else(|| self.state.rtt_us());
         let latency = if rtt > 0 {
             format_latency(rtt)
         } else {
             "-".to_string()
         };
-        // 优先使用本 session 的 S→C 速率；没有 session 指标时退回全局快照。
-        let traffic = self.state.traffic();
-        let server_to_client_bps = self
-            .state
-            .metrics()
-            .sessions
-            .iter()
-            .find(|metrics| metrics.session == session_id)
-            .map(|metrics| metrics.server_to_client_bps)
-            .unwrap_or(traffic.server_to_client_bps);
         format!(
             "session {} · S→C {} · 延迟 {}  |  {}x{} @ {}fps",
             session,

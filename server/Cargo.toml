@@ -10,6 +10,7 @@ calloop = "0.14"
 clap = { version = "4", features = ["derive"] }
 litway-protocol = { path = "../protocol" }
 litway-trace = { path = "../trace" }
+litway-video = { path = "../video" }
 memmap2 = "0.9"
 nix = { version = "0.30", features = ["socket", "uio", "fs", "process", "signal", "term"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
@@ -20,7 +21,6 @@ wayland-server = "0.31"
 
 [target.'cfg(not(target_env = "musl"))'.dependencies]
 libloading = "0.8"
-openh264 = "0.9"
 
 [dev-dependencies]
 wayland-client = "0.31"

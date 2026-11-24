@@ -1,0 +1,217 @@
+//! 视频编码抽象层。
+//!
+//! server 只依赖这里的 trait 和帧格式；具体后端可替换：
+//! - `openh264`：CPU 软件编码，始终可用（musl 静态构建除外）；
+//! - `vulkan`：Vulkan Video H.264 硬件编码，经 pixelforge 调用。
+//!
+//! 两个后端都输出 Annex B H.264，调用方继续使用现有的
+//! `FrameCodec::H264` 发送路径。
+
+use std::fmt;
+
+use litway_protocol::PixelFormat;
+
+mod convert;
+#[cfg(not(target_env = "musl"))]
+mod openh264;
+#[cfg(not(target_env = "musl"))]
+mod vulkan;
+
+pub use convert::bitrate_for;
+
+/// 实际使用的编码后端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    OpenH264,
+    Vulkan,
+}
+
+impl Backend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenH264 => "openh264",
+            Self::Vulkan => "vulkan",
+        }
+    }
+}
+
+impl fmt::Display for Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 后端选择策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackendChoice {
+    /// 优先 Vulkan，失败回退 OpenH264。
+    Auto,
+    /// 只用 OpenH264。
+    #[default]
+    OpenH264,
+    /// 只用 Vulkan；不可用或运行失败时由 `new_encoder` 回退 OpenH264。
+    Vulkan,
+}
+
+impl std::str::FromStr for BackendChoice {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "openh264" | "open-h264" => Ok(Self::OpenH264),
+            "vulkan" => Ok(Self::Vulkan),
+            other => Err(format!(
+                "unknown video encoder {other:?}; expected auto, openh264 or vulkan"
+            )),
+        }
+    }
+}
+
+/// 创建编码器所需配置；尺寸是输入帧尺寸。
+#[derive(Debug, Clone, Copy)]
+pub struct EncoderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u16,
+    pub bitrate_bps: u32,
+    pub choice: BackendChoice,
+}
+
+impl EncoderConfig {
+    pub fn new(width: u32, height: u32, fps: u16, bitrate_bps: u32, choice: BackendChoice) -> Self {
+        Self {
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            choice,
+        }
+    }
+}
+
+/// 一帧待编码的 CPU 像素。
+pub struct EncodeFrame<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: &'a [u8],
+    pub format: PixelFormat,
+}
+
+/// 编码后的 Annex B H.264 数据。
+pub struct EncodedPacket {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+    /// 是否 IDR/keyframe；client 可从此包开始解码。
+    pub keyframe: bool,
+}
+
+/// server 每窗口持有一个编码器。
+pub trait VideoEncoder: Send {
+    fn backend(&self) -> Backend;
+
+    /// 输入尺寸；尺寸变化时调用方重建编码器。
+    fn dimensions(&self) -> (u32, u32);
+
+    /// 编码一帧；返回 `None` 表示该帧被编码器跳过或输入无效。
+    fn encode(&mut self, frame: EncodeFrame<'_>) -> Option<EncodedPacket>;
+
+    /// 硬件后端出错后返回 false，调用方应切换到软件后端。
+    fn healthy(&self) -> bool {
+        true
+    }
+}
+
+/// 按策略创建编码器；所有后端都不可用时返回 `None`（调用方回退 raw）。
+pub fn new_encoder(config: EncoderConfig) -> Option<Box<dyn VideoEncoder>> {
+    #[cfg(not(target_env = "musl"))]
+    {
+        if matches!(config.choice, BackendChoice::Vulkan | BackendChoice::Auto)
+            && let Some(encoder) = vulkan::VulkanEncoder::new(config)
+        {
+            return Some(Box::new(encoder));
+        }
+
+        if config.choice == BackendChoice::Vulkan {
+            tracing::warn!("vulkan encoder unavailable; falling back to OpenH264");
+        }
+        openh264::OpenH264Encoder::new(config).map(|encoder| Box::new(encoder) as _)
+    }
+
+    #[cfg(target_env = "musl")]
+    {
+        let _ = config;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_backend_choices() {
+        assert_eq!("auto".parse(), Ok(BackendChoice::Auto));
+        assert_eq!("openh264".parse(), Ok(BackendChoice::OpenH264));
+        assert_eq!("open-h264".parse(), Ok(BackendChoice::OpenH264));
+        assert_eq!("vulkan".parse(), Ok(BackendChoice::Vulkan));
+        assert!("nope".parse::<BackendChoice>().is_err());
+    }
+
+    #[test]
+    fn bitrate_scales_with_resolution() {
+        assert!(bitrate_for(1280, 720) >= 800_000);
+        assert!(bitrate_for(1920, 1080) > bitrate_for(1280, 720));
+        assert!(bitrate_for(3840, 2160) <= 8_000_000);
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn openh264_backend_encodes_a_frame() {
+        let mut encoder = new_encoder(EncoderConfig::new(
+            64,
+            64,
+            30,
+            1_000_000,
+            BackendChoice::OpenH264,
+        ))
+        .expect("OpenH264 encoder");
+        assert_eq!(encoder.backend(), Backend::OpenH264);
+        let pixels = vec![32u8; 64 * 64 * 4];
+        let packet = encoder
+            .encode(EncodeFrame {
+                width: 64,
+                height: 64,
+                pixels: &pixels,
+                format: PixelFormat::Argb8888,
+            })
+            .expect("encoded packet");
+        assert_eq!((packet.width, packet.height), (64, 64));
+        assert!(packet.keyframe);
+        assert!(packet.data.starts_with(&[0, 0, 0, 1]));
+        assert!(packet.data.len() < 64 * 64 * 4);
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn dimensions_change_is_visible_to_caller() {
+        let mut encoder = new_encoder(EncoderConfig::new(
+            64,
+            64,
+            30,
+            1_000_000,
+            BackendChoice::OpenH264,
+        ))
+        .expect("OpenH264 encoder");
+        assert_eq!(encoder.dimensions(), (64, 64));
+        let pixels = vec![0u8; 32 * 32 * 4];
+        encoder.encode(EncodeFrame {
+            width: 32,
+            height: 32,
+            pixels: &pixels,
+            format: PixelFormat::Argb8888,
+        });
+        assert_eq!(encoder.dimensions(), (32, 32));
+    }
+}

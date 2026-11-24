@@ -26,14 +26,14 @@ use tracing::Instrument;
 
 use crate::compositor::CompositorCmd;
 #[cfg(not(target_env = "musl"))]
-use crate::h264::{H264Encoder, bitrate_for, encoded_meta};
+use litway_video::{EncodeFrame, EncodedPacket, VideoEncoder};
 
 #[cfg(not(target_env = "musl"))]
-type EncoderMap = HashMap<WindowId, Option<H264Encoder>>;
+type EncoderMap = HashMap<WindowId, Option<Box<dyn VideoEncoder>>>;
 #[cfg(target_env = "musl")]
 type EncoderMap = ();
 #[cfg(not(target_env = "musl"))]
-type VideoJob = tokio::task::JoinHandle<(H264Encoder, Option<(u32, u32, Vec<u8>, bool)>)>;
+type VideoJob = tokio::task::JoinHandle<(Box<dyn VideoEncoder>, Option<EncodedPacket>)>;
 
 /// 一次 scan 中待发送的视频帧。H.264 编码以 spawn_blocking 并发执行，
 /// 全部启动后再统一等待并写 TCP，避免 8 窗口时串行编码拖慢帧率。
@@ -1115,6 +1115,17 @@ struct WindowSent {
     height: u32,
 }
 
+/// 生成用于发送的 H264 FrameMeta。
+#[cfg(not(target_env = "musl"))]
+fn encoded_meta(raw: &FrameMeta, width: u32, height: u32, len: usize) -> FrameMeta {
+    let mut meta = raw.clone();
+    meta.codec = FrameCodec::H264;
+    meta.width = width;
+    meta.height = height;
+    meta.pixel_len = len as u32;
+    meta
+}
+
 /// 把一帧排进本次 scan 的待发送列表；H.264 编码在这里并发启动。
 fn queue_video_frame(
     registry: &AppRegistry,
@@ -1127,22 +1138,38 @@ fn queue_video_frame(
     if registry.video_codec() == FrameCodec::H264 && frame.meta.window != 0 {
         let width = frame.meta.width;
         let height = frame.meta.height;
-        let slot = encoders.entry(frame.meta.window).or_insert_with(|| {
-            let encoder = H264Encoder::new(bitrate_for(width, height));
-            if encoder.is_none() {
+        let slot = encoders.entry(frame.meta.window).or_insert(None);
+        if slot
+            .as_ref()
+            .is_some_and(|encoder| encoder.dimensions() != (width, height))
+        {
+            // 尺寸变化必须重建编码器；Vulkan VideoSession 的输入尺寸固定。
+            *slot = None;
+        }
+        if slot.is_none() {
+            let fps = window
+                .as_ref()
+                .map(|window| window.config.lock().expect("window config poisoned").fps)
+                .unwrap_or(60);
+            *slot = registry.new_video_encoder(width, height, fps);
+            if slot.is_none() {
                 tracing::warn!(
                     window = frame.meta.window,
                     "h264 encoder unavailable; falling back to raw frames"
                 );
             }
-            encoder
-        });
+        }
         if let Some(taken) = slot.take() {
             let meta = frame.meta.clone();
             let pixels = frame.pixels.clone();
             let handle = tokio::task::spawn_blocking(move || {
                 let mut encoder = taken;
-                let encoded = encoder.encode(meta.width, meta.height, &pixels, meta.format);
+                let encoded = encoder.encode(EncodeFrame {
+                    width: meta.width,
+                    height: meta.height,
+                    pixels: &pixels,
+                    format: meta.format,
+                });
                 (encoder, encoded)
             });
             jobs.push(PendingVideo::Encoded {
@@ -1165,6 +1192,7 @@ fn queue_video_frame(
 /// 等待本次 scan 的并发编码结果并写 TCP；返回 false 表示有帧被编码器跳过。
 async fn flush_video_jobs<W>(
     writer: &Arc<Mutex<W>>,
+    registry: &AppRegistry,
     encoders: &mut EncoderMap,
     jobs: Vec<PendingVideo>,
 ) -> io::Result<bool>
@@ -1172,7 +1200,10 @@ where
     W: AsyncWrite + Unpin,
 {
     #[cfg(target_env = "musl")]
+    let _ = registry;
+    #[cfg(target_env = "musl")]
     let _ = encoders;
+    #[cfg_attr(target_env = "musl", allow(unused_mut))]
     let mut all_sent = true;
     for job in jobs {
         match job {
@@ -1205,9 +1236,14 @@ where
                 handle,
             } => {
                 let (taken, encoded) = handle.await.map_err(io::Error::other)?;
+                let healthy = taken.healthy();
                 encoders.insert(meta.window, Some(taken));
-                if let Some((width, height, data, _keyframe)) = encoded {
-                    let encoded = encoded_meta(&meta, width, height, data.len());
+                if !healthy {
+                    registry.fallback_video_encoder();
+                }
+                if let Some(packet) = encoded {
+                    let encoded =
+                        encoded_meta(&meta, packet.width, packet.height, packet.data.len());
                     let mut writer = writer.lock().await;
                     let span = tracing::trace_span!(
                         target: "litway.trace",
@@ -1216,7 +1252,7 @@ where
                         serial = encoded.serial,
                         bytes = encoded.pixel_len
                     );
-                    write_frame(&mut *writer, &encoded, &data)
+                    write_frame(&mut *writer, &encoded, &packet.data)
                         .instrument(span)
                         .await
                         .map_err(io_err)?;
@@ -1252,7 +1288,7 @@ where
 {
     let mut jobs = Vec::new();
     queue_video_frame(registry, encoders, frame, None, &mut jobs);
-    flush_video_jobs(writer, encoders, jobs).await
+    flush_video_jobs(writer, registry, encoders, jobs).await
 }
 
 async fn writer_loop<W>(
@@ -1729,7 +1765,7 @@ where
     }
 
     // 控制消息已按窗口顺序发出；这里等待本轮所有并发编码完成并写帧。
-    flush_video_jobs(writer, encoders, video_jobs).await?;
+    flush_video_jobs(writer, registry, encoders, video_jobs).await?;
 
     *known = current;
     Ok(())
@@ -1743,6 +1779,17 @@ fn io_err(error: CodecError) -> io::Error {
 mod tests {
     use super::*;
     use litway_protocol::{FrameMeta, PixelFormat};
+    use litway_video::{BackendChoice, EncoderConfig, VideoEncoder, bitrate_for, new_encoder};
+
+    fn test_encoder(width: u32, height: u32) -> Option<Box<dyn VideoEncoder>> {
+        new_encoder(EncoderConfig::new(
+            width,
+            height,
+            60,
+            bitrate_for(width, height),
+            BackendChoice::OpenH264,
+        ))
+    }
 
     /// H.264 编码器无法输出时，必须丢弃这帧；不能回退到 raw 全帧。
     ///
@@ -1770,7 +1817,7 @@ mod tests {
             meta,
             pixels: Arc::from(vec![0u8; 16]),
         };
-        let Some(encoder) = H264Encoder::new(bitrate_for(width, height)) else {
+        let Some(encoder) = test_encoder(width, height) else {
             return;
         };
         let mut encoders: EncoderMap = Default::default();
@@ -1809,7 +1856,7 @@ mod tests {
             meta,
             pixels: Arc::from(vec![0u8; (width * height * 4) as usize]),
         };
-        let Some(encoder) = H264Encoder::new(bitrate_for(width, height)) else {
+        let Some(encoder) = test_encoder(width, height) else {
             return;
         };
         let mut encoders: EncoderMap = Default::default();

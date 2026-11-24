@@ -48,9 +48,14 @@ struct Cli {
     #[arg(long)]
     default_command: Option<String>,
 
-    /// 视频编码；h264 使用低延迟 OpenH264，raw 为调试兜底。
+    /// 视频编码；h264 使用低延迟编码，raw 为调试兜底。
     #[arg(long, value_enum, default_value = "h264")]
     video_codec: VideoCodecArg,
+
+    /// H.264 编码后端：openh264 为软件；vulkan 为 Vulkan Video 硬件编码；
+    /// auto 优先 Vulkan，失败回退 OpenH264。
+    #[arg(long, value_enum, default_value = "openh264")]
+    video_encoder: VideoEncoderArg,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -64,6 +69,24 @@ impl VideoCodecArg {
         match self {
             Self::Raw => FrameCodec::Raw,
             Self::H264 => FrameCodec::H264,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VideoEncoderArg {
+    #[value(name = "openh264")]
+    OpenH264,
+    Vulkan,
+    Auto,
+}
+
+impl VideoEncoderArg {
+    fn to_choice(self) -> litway_video::BackendChoice {
+        match self {
+            Self::OpenH264 => litway_video::BackendChoice::OpenH264,
+            Self::Vulkan => litway_video::BackendChoice::Vulkan,
+            Self::Auto => litway_video::BackendChoice::Auto,
         }
     }
 }
@@ -108,6 +131,7 @@ fn start_wayland(cli: &Cli) -> Result<(WaylandHandle, Arc<AppRegistry>, PathBuf,
     let (listener, socket_path) = bind_wayland(&runtime_dir, &cli.socket_name)?;
     let registry = Arc::new(AppRegistry::new());
     registry.set_video_codec(cli.video_codec.to_codec());
+    registry.set_video_encoder(cli.video_encoder.to_choice());
     let config = AppConfig {
         width: cli.width,
         height: cli.height,

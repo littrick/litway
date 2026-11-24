@@ -3359,9 +3359,9 @@ dependencies = [
  "libloading",
  "litway-protocol",
  "litway-trace",
+ "litway-video",
  "memmap2",
  "nix 0.30.1",
- "openh264",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3376,6 +3376,17 @@ version = "0.1.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "litway-video"
+version = "0.1.0"
+dependencies = [
+ "litway-protocol",
+ "openh264",
+ "pixelforge",
+ "pollster 0.4.0",
+ "tracing",
 ]
 
 [[package]]
@@ -4338,6 +4349,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "pixelforge"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6d9f4dbfea257d1c829a3e1bf20437d249c2dceaa87e0a4610942226aa90277"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "pixelforge-ash",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "pixelforge-ash"
+version = "0.38.1+1.4.352.f4c2ca3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d81c4ac49b6f49a334783c30092ad10953deb6345f6e0fc287ed49f47675232"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4390,6 +4423,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5da3b0203fd7ee5720aa0b5e790b591aa5d3f41c3ed2c34a3a393382198af2f7"
 
 [[package]]
+name = "pollster"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+
+[[package]]
 name = "postage"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4401,7 +4440,7 @@ dependencies = [
  "log",
  "parking_lot",
  "pin-project",
- "pollster",
+ "pollster 0.2.5",
  "static_assertions",
  "thiserror 1.0.69",
 ]

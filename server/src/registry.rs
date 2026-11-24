@@ -15,6 +15,7 @@ use crate::traffic::TrafficCounters;
 use litway_protocol::{
     AppId, AppMetrics, FrameCodec, Metrics, SessionMetrics, WindowId, WindowMetrics,
 };
+use litway_video::{BackendChoice, EncoderConfig, VideoEncoder, bitrate_for, new_encoder};
 
 /// server 内部 client 标识；每个 TCP 连接一个。
 pub type SessionId = u64;
@@ -254,6 +255,7 @@ pub struct AppRegistry {
     pub traffic: Arc<TrafficCounters>,
     sessions: Mutex<BTreeMap<SessionId, Arc<SessionTrafficCounters>>>,
     video_codec: Mutex<FrameCodec>,
+    video_encoder: Mutex<BackendChoice>,
 }
 
 impl AppRegistry {
@@ -267,6 +269,7 @@ impl AppRegistry {
             traffic: Arc::new(TrafficCounters::default()),
             sessions: Mutex::new(BTreeMap::new()),
             video_codec: Mutex::new(FrameCodec::Raw),
+            video_encoder: Mutex::new(BackendChoice::OpenH264),
         }
     }
 
@@ -285,6 +288,53 @@ impl AppRegistry {
 
     pub fn video_codec(&self) -> FrameCodec {
         *self.video_codec.lock().expect("video codec poisoned")
+    }
+
+    pub fn set_video_encoder(&self, choice: BackendChoice) {
+        *self.video_encoder.lock().expect("video encoder poisoned") = choice;
+    }
+
+    pub fn video_encoder(&self) -> BackendChoice {
+        *self.video_encoder.lock().expect("video encoder poisoned")
+    }
+
+    /// 硬件编码器运行失败后切到 OpenH264；后续新窗口/重建都走软件。
+    pub fn fallback_video_encoder(&self) {
+        let mut choice = self.video_encoder.lock().expect("video encoder poisoned");
+        if *choice != BackendChoice::OpenH264 {
+            tracing::warn!(
+                from = ?*choice,
+                "hardware video encoder failed; switching to OpenH264"
+            );
+            *choice = BackendChoice::OpenH264;
+        }
+    }
+
+    /// 为窗口创建编码器；尺寸/fps 来自窗口当前配置。
+    pub fn new_video_encoder(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u16,
+    ) -> Option<Box<dyn VideoEncoder>> {
+        let config = EncoderConfig::new(
+            width,
+            height,
+            fps,
+            bitrate_for(width, height),
+            self.video_encoder(),
+        );
+        let encoder = new_encoder(config);
+        if let Some(encoder) = &encoder {
+            tracing::info!(
+                backend = %encoder.backend(),
+                width,
+                height,
+                fps,
+                "video encoder created"
+            );
+        }
+        encoder
     }
 
     pub fn traffic_snapshot(&self) -> litway_protocol::Traffic {

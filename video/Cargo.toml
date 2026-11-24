@@ -1,0 +1,13 @@
+[package]
+name = "litway-video"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+litway-protocol = { path = "../protocol" }
+
+[target.'cfg(not(target_env = "musl"))'.dependencies]
+openh264 = "0.9"
+pixelforge = "0.14"
+pollster = "0.4"
+tracing = "0.1"

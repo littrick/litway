@@ -4,8 +4,6 @@ pub mod compositor;
 #[cfg(not(target_env = "musl"))]
 pub mod egl;
 pub mod gpu;
-#[cfg(not(target_env = "musl"))]
-pub mod h264;
 pub mod launch;
 pub mod metrics;
 pub mod net;

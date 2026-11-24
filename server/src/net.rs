@@ -260,6 +260,10 @@ async fn handle_connection(
         traffic: traffic.clone(),
         session: session_traffic.clone(),
     }));
+    // trace 走独立 unbounded 队列：控制通道满时不能丢 begin/end，
+    // 否则 server span 会大量残缺（release/4K 下常见）。
+    let (trace_tx, trace_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(trace_writer_loop(shared_writer.clone(), trace_rx));
     let writer = tokio::spawn(writer_loop(
         shared_writer.clone(),
         registry.clone(),
@@ -287,6 +291,7 @@ async fn handle_connection(
         registry,
         client_id,
         control_tx,
+        trace_tx,
         stdio_tx,
         audio_start_tx,
         cmd_tx,
@@ -316,6 +321,7 @@ async fn reader_loop<R>(
     registry: Arc<AppRegistry>,
     client_id: SessionId,
     control_tx: mpsc::Sender<ServerMsg>,
+    trace_tx: mpsc::UnboundedSender<Vec<u8>>,
     stdio_tx: mpsc::Sender<WriterEvent>,
     audio_start_tx: mpsc::Sender<bool>,
     cmd_tx: Sender<CompositorCmd>,
@@ -842,11 +848,11 @@ where
                 let Some(stream) = registry.trace_stream() else {
                     continue;
                 };
-                let sink_tx = control_tx.clone();
+                let sink_tx = trace_tx.clone();
                 let sink: std::sync::Arc<dyn Fn(Vec<u8>) + Send + Sync> =
                     std::sync::Arc::new(move |data: Vec<u8>| {
-                        // control 通道满时丢弃这块 trace，不能阻塞编码线程。
-                        let _ = sink_tx.try_send(ServerMsg::TraceChunk { data });
+                        // unbounded：不丢 trace；tracing 回调里也不能 await。
+                        let _ = sink_tx.send(data);
                     });
                 stream.start(client_id, server_base_ns, sink);
                 tracing::info!(session = client_id, "trace streaming enabled");
@@ -1322,6 +1328,24 @@ where
     let mut jobs = Vec::new();
     queue_video_frame(registry, encoders, frame, None, &mut jobs);
     flush_video_jobs(writer, registry, encoders, jobs).await
+}
+
+/// trace 专用 writer：和视频/控制共用同一把写锁，但走独立队列，
+/// 不会因为控制通道满而丢 begin/end。
+async fn trace_writer_loop<W>(
+    writer: Arc<Mutex<W>>,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    while let Some(data) = rx.recv().await {
+        let mut writer = writer.lock().await;
+        write_control(&mut *writer, &ServerMsg::TraceChunk { data })
+            .await
+            .map_err(io_err)?;
+    }
+    Ok(())
 }
 
 async fn writer_loop<W>(

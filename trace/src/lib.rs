@@ -29,8 +29,10 @@ use tracing::{Event, Metadata, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
+mod enrich;
 mod stream;
 
+pub use enrich::enrich_file;
 pub use stream::{TraceStreamHandle, TraceStreamLayer};
 
 /// Perfetto `TrackEvent.Type`。
@@ -49,14 +51,11 @@ pub fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// 派生 pipeline 时间线使用的 tracing target。
-pub const PIPELINE_TARGET: &str = "litway.trace.pipeline";
-
 /// 只保留 litway 自身与显式 `litway.trace` 目标，过滤掉 calloop/GPUI
 /// 等依赖的高频 TRACE 日志（calloop 每个 timer tick 会打两条）。
 pub fn is_litway_target(metadata: &Metadata<'_>) -> bool {
     let target = metadata.target();
-    target == "litway.trace" || target == PIPELINE_TARGET || target.starts_with("litway_")
+    target == "litway.trace" || target.starts_with("litway_")
 }
 
 /// 从 `k=v k=v` 形式的字段串里取一个值。
@@ -76,43 +75,6 @@ pub(crate) fn flow_from_fields(fields: &str) -> Option<u64> {
     let window = field_value(fields, "window")?.parse::<u64>().ok()?;
     let serial = field_value(fields, "serial")?.parse::<u64>().ok()?;
     Some(((session & 0xffff) << 48) | ((window & 0xffff) << 32) | (serial & 0xffff_ffff) | 1)
-}
-
-/// 每个 `(session, app, window)` 一条派生 pipeline track。
-pub(crate) fn pipeline_track(session: u64, app: u64, window: u64) -> (u64, String) {
-    let uuid =
-        (1u64 << 48) | ((session & 0xffff) << 32) | ((app & 0xffff) << 16) | (window & 0xffff);
-    let name = format!("pipeline/client{session}/session{session}/app{app}/window{window}");
-    (uuid, name)
-}
-
-pub(crate) fn pipeline_ids(fields: &str) -> Option<(u64, u64, u64)> {
-    let session = field_value(fields, "session")
-        .or_else(|| field_value(fields, "client"))?
-        .parse()
-        .ok()?;
-    let app = field_value(fields, "app")?.parse().ok()?;
-    let window = field_value(fields, "window")?.parse().ok()?;
-    Some((session, app, window))
-}
-
-pub(crate) fn pipeline_event_name(fields: &str) -> Option<String> {
-    let stage = field_value(fields, "stage")?;
-    let (session, app, window) = pipeline_ids(fields)?;
-    let client = field_value(fields, "client")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(session);
-    let serial = field_value(fields, "serial")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    let mut name = format!(
-        "{stage} client={client} session={session} app={app} window={window} serial={serial}"
-    );
-    if let Some(duration) = field_value(fields, "duration_us") {
-        name.push_str(" duration_us=");
-        name.push_str(duration);
-    }
-    Some(name)
 }
 
 /// tracing 事件/span 写入 Perfetto 的 Layer。
@@ -255,24 +217,6 @@ impl PerfettoLayer {
         self.emit(|writer| writer.track_event(timestamp, track, kind, name, flow));
     }
 
-    fn emit_pipeline(&self, fields: &str) {
-        let Some((session, app, window)) = pipeline_ids(fields) else {
-            return;
-        };
-        let Some(name) = pipeline_event_name(fields) else {
-            return;
-        };
-        let (uuid, track_name) = pipeline_track(session, app, window);
-        self.emit_track_descriptor(uuid, &track_name);
-        self.emit_track_event(
-            self.timestamp(),
-            uuid,
-            TYPE_INSTANT,
-            Some(&name),
-            flow_from_fields(fields),
-        );
-    }
-
     fn emit(&self, f: impl FnOnce(&mut Writer) -> io::Result<()>) {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if writer.broken {
@@ -345,10 +289,6 @@ where
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let mut fields = FieldText::default();
         event.record(&mut fields);
-        if event.metadata().target() == PIPELINE_TARGET {
-            self.emit_pipeline(&fields.0);
-            return;
-        }
         let mut name = event.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
@@ -475,9 +415,22 @@ pub(crate) fn encode_descriptor_packet(
     uuid: u64,
     name: &str,
 ) -> Vec<u8> {
+    encode_descriptor_packet_with_parent(sequence_id, first_packet, uuid, name, None)
+}
+
+pub(crate) fn encode_descriptor_packet_with_parent(
+    sequence_id: u32,
+    first_packet: &mut bool,
+    uuid: u64,
+    name: &str,
+    parent_uuid: Option<u64>,
+) -> Vec<u8> {
     let mut descriptor = Vec::new();
     put_varint_field(&mut descriptor, 1, uuid);
     put_str_field(&mut descriptor, 2, name);
+    if let Some(parent_uuid) = parent_uuid {
+        put_varint_field(&mut descriptor, 5, parent_uuid);
+    }
     encode_packet(sequence_id, first_packet, None, 60, &descriptor)
 }
 

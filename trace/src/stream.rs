@@ -16,9 +16,8 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
 use crate::{
-    FieldText, PIPELINE_TARGET, TYPE_INSTANT, TYPE_SLICE_BEGIN, TYPE_SLICE_END,
-    encode_descriptor_packet, encode_event_packet, flow_from_fields, now_ns, pipeline_event_name,
-    pipeline_ids, pipeline_track,
+    FieldText, TYPE_INSTANT, TYPE_SLICE_BEGIN, TYPE_SLICE_END, encode_descriptor_packet,
+    encode_event_packet, flow_from_fields, now_ns,
 };
 
 const BATCH_BYTES: usize = 16 * 1024;
@@ -224,45 +223,6 @@ impl Inner {
         }
     }
 
-    fn emit_pipeline(&self, fields: &str) {
-        let Some((session, app, window)) = pipeline_ids(fields) else {
-            return;
-        };
-        let Some(name) = pipeline_event_name(fields) else {
-            return;
-        };
-        let (uuid, track_name) = pipeline_track(session, app, window);
-        let batch = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.broken {
-                return;
-            }
-            if state.known_tracks.insert(uuid) {
-                let descriptor = encode_descriptor_packet(
-                    self.sequence_id,
-                    &mut state.first_packet,
-                    uuid,
-                    &track_name,
-                );
-                state.batch.extend_from_slice(&descriptor);
-            }
-            let packet = encode_event_packet(
-                self.sequence_id,
-                &mut state.first_packet,
-                self.timestamp(),
-                uuid,
-                TYPE_INSTANT,
-                Some(&name),
-                flow_from_fields(fields),
-            );
-            state.batch.extend_from_slice(&packet);
-            take_batch(&mut state)
-        };
-        if let Some(batch) = batch {
-            self.send(batch);
-        }
-    }
-
     fn send(&self, batch: Vec<u8>) {
         let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(sink) = sink {
@@ -366,10 +326,6 @@ where
         }
         let mut fields = FieldText::default();
         event.record(&mut fields);
-        if event.metadata().target() == PIPELINE_TARGET {
-            self.inner.emit_pipeline(&fields.0);
-            return;
-        }
         let mut name = event.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
@@ -411,15 +367,6 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!("stream_span", window = 1);
             span.in_scope(|| tracing::info!(bytes = 42, "stream_event"));
-            tracing::trace!(
-                target: crate::PIPELINE_TARGET,
-                stage = "app_publish",
-                client = 1,
-                session = 1,
-                app = 2,
-                window = 3,
-                serial = 4,
-            );
         });
         handle.stop_if_owner(8);
         assert!(handle.is_enabled(), "non-owner must not stop the stream");
@@ -432,10 +379,5 @@ mod tests {
         assert!(text.contains("server/"), "track name should be namespaced");
         assert!(text.contains("stream_span"), "span name missing");
         assert!(text.contains("stream_event"), "event name missing");
-        assert!(
-            text.contains("pipeline/client1/session1/app2/window3"),
-            "pipeline track missing"
-        );
-        assert!(text.contains("app_publish"), "pipeline event missing");
     }
 }

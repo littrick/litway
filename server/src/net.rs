@@ -1246,9 +1246,6 @@ where
     let _ = encoders;
     #[cfg_attr(target_env = "musl", allow(unused_mut))]
     let mut all_sent = true;
-    let trace_owner = registry
-        .trace_stream()
-        .is_some_and(|stream| stream.is_owner(client_id));
     for job in jobs {
         match job {
             PendingVideo::Raw {
@@ -1271,30 +1268,6 @@ where
                     .instrument(span)
                     .await
                     .map_err(io_err)?;
-                tracing::trace!(
-                    target: "litway.trace.pipeline",
-                    stage = "server_send",
-                    client = client_id,
-                    session = client_id,
-                    app = meta.app,
-                    window = meta.window,
-                    serial = meta.serial,
-                    bytes = meta.pixel_len,
-                );
-                if trace_owner {
-                    write_control(
-                        &mut *writer,
-                        &ServerMsg::FrameSent {
-                            session: client_id,
-                            app: meta.app,
-                            window: meta.window,
-                            serial: meta.serial,
-                            server_ns: litway_trace::now_ns(),
-                        },
-                    )
-                    .await
-                    .map_err(io_err)?;
-                }
                 drop(writer);
                 if let Some(window) = window {
                     window.metrics.record_write();
@@ -1330,30 +1303,6 @@ where
                         .instrument(span)
                         .await
                         .map_err(io_err)?;
-                    tracing::trace!(
-                        target: "litway.trace.pipeline",
-                        stage = "server_send",
-                        client = client_id,
-                        session = client_id,
-                        app = encoded.app,
-                        window = encoded.window,
-                        serial = encoded.serial,
-                        bytes = encoded.pixel_len,
-                    );
-                    if trace_owner {
-                        write_control(
-                            &mut *writer,
-                            &ServerMsg::FrameSent {
-                                session: client_id,
-                                app: encoded.app,
-                                window: encoded.window,
-                                serial: encoded.serial,
-                                server_ns: litway_trace::now_ns(),
-                            },
-                        )
-                        .await
-                        .map_err(io_err)?;
-                    }
                     drop(writer);
                     if let Some(window) = window {
                         window.metrics.record_write();

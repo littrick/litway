@@ -501,15 +501,6 @@ impl WindowView {
             height = frame.meta.height,
             "created RenderImage"
         );
-        tracing::trace!(
-            target: "litway.trace.pipeline",
-            stage = "client_render",
-            client = session,
-            session,
-            app = frame.meta.app,
-            window = self.window,
-            serial = frame.meta.serial,
-        );
         self.serial = frame.meta.serial;
         self.image = Some(image);
         if let Some(slot) = self.state.window(self.window) {

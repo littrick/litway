@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
 /// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk；
-/// v23：新增 FrameSent 与 pipeline trace 分类。
-pub const PROTOCOL_VERSION: u16 = 23;
+/// v24：移除 FrameSent；pipeline 时间线改为离线 enrichment。
+pub const PROTOCOL_VERSION: u16 = 24;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -305,15 +305,6 @@ pub enum ServerMsg {
     /// 追加到本地 `.pftrace` 文件。
     TraceChunk {
         data: Vec<u8>,
-    },
-    /// 一帧视频写完 TCP 的 server 时间，用于 client 计算 S2C 网络耗时。
-    /// 只发给正在抓 trace 的 client。
-    FrameSent {
-        session: u64,
-        app: u64,
-        window: u64,
-        serial: u64,
-        server_ns: u64,
     },
 }
 

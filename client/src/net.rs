@@ -109,15 +109,6 @@ fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<
                 );
             }
             if let Some(frame) = decoded {
-                tracing::trace!(
-                    target: "litway.trace.pipeline",
-                    stage = "client_decode",
-                    client = session,
-                    session,
-                    app = frame.meta.app,
-                    window = frame.meta.window,
-                    serial = frame.meta.serial,
-                );
                 store_frame(&state, Arc::new(frame));
             }
         }
@@ -155,9 +146,6 @@ where
     let mut audio_decoder: Option<litway_protocol::opus::OpusDecoder> = None;
     let mut audio_chunks = 0u64;
     let mut last_audio = std::time::Instant::now();
-    // (window, serial) -> (client recv ns, app, session)，用于匹配 FrameSent。
-    let mut frame_recv: std::collections::HashMap<(u64, u64), (u64, u64, u64)> =
-        std::collections::HashMap::new();
     loop {
         let framed = match read_framed(&mut stream, MAX_FRAME_BYTES).await {
             Ok(framed) => framed,
@@ -346,54 +334,12 @@ where
                             handle.append_raw(&data);
                         }
                     }
-                    ServerMsg::FrameSent {
-                        window,
-                        serial,
-                        server_ns,
-                        ..
-                    } => {
-                        if let Some((client_recv_ns, app, session)) =
-                            frame_recv.remove(&(window, serial))
-                        {
-                            let offset = i128::from(state.clock_offset_ns());
-                            let server_client_ns = i128::from(server_ns) - offset;
-                            let duration_ns = i128::from(client_recv_ns) - server_client_ns;
-                            if duration_ns >= 0 {
-                                tracing::trace!(
-                                    target: "litway.trace.pipeline",
-                                    stage = "net_s2c",
-                                    client = session,
-                                    session,
-                                    app,
-                                    window,
-                                    serial,
-                                    duration_us = (duration_ns / 1000) as u64,
-                                );
-                            }
-                        }
-                    }
                     ServerMsg::Welcome { .. } => {}
                 }
             }
             KIND_FRAME => {
                 let (meta, pixels) = split_frame(&framed.body).context("bad frame")?;
                 let session = state.session();
-                if crate::trace::enabled() {
-                    let recv_ns = litway_trace::now_ns();
-                    frame_recv.insert((meta.window, meta.serial), (recv_ns, meta.app, session));
-                    if frame_recv.len() > 4096 {
-                        frame_recv.clear();
-                    }
-                    tracing::trace!(
-                        target: "litway.trace.pipeline",
-                        stage = "client_recv",
-                        client = session,
-                        session,
-                        app = meta.app,
-                        window = meta.window,
-                        serial = meta.serial,
-                    );
-                }
                 tracing::debug!(
                     client = session,
                     session,

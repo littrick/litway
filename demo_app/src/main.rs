@@ -35,10 +35,28 @@ const CHANNELS: usize = 2;
 const CHUNK_FRAMES: usize = 480;
 /// 滑块 100% 时对应的正弦幅度（留出余量，避免削波）。
 const MAX_AMPLITUDE: f64 = 0.6;
-const DEFAULT_VOLUME: f32 = 0.47;
+/// 音量条范围：-20 dB ~ 0 dB，滑条位置按 dB 线性分布。
+const MIN_VOLUME_DB: f32 = -20.0;
+const MAX_VOLUME_DB: f32 = 0.0;
+const DEFAULT_VOLUME_DB: f32 = -10.0;
 /// 音量条在窗口中的几何位置；鼠标事件是窗口坐标，用它换算音量。
 const SLIDER_LEFT: f32 = 20.0;
 const SLIDER_WIDTH: f32 = 320.0;
+
+/// dB → 正弦幅度；0 dB 对应 MAX_AMPLITUDE，-20 dB 约 0.1 倍。
+fn amplitude_from_db(db: f32) -> f64 {
+    MAX_AMPLITUDE * 10f64.powf(f64::from(db) / 20.0)
+}
+
+/// 滑条 0..=1 位置 → dB。
+fn db_from_fraction(fraction: f32) -> f32 {
+    MIN_VOLUME_DB + fraction.clamp(0.0, 1.0) * (MAX_VOLUME_DB - MIN_VOLUME_DB)
+}
+
+/// dB → 滑条 0..=1 位置。
+fn volume_fraction(db: f32) -> f32 {
+    ((db - MIN_VOLUME_DB) / (MAX_VOLUME_DB - MIN_VOLUME_DB)).clamp(0.0, 1.0)
+}
 /// 每 0.5 秒换一个音符。
 const NOTES: [f64; 4] = [440.0, 554.37, 659.25, 880.0];
 /// 二十面体顶点使用的黄金比例。
@@ -139,8 +157,8 @@ struct Shared {
     width: u32,
     height: u32,
     app_id: String,
-    /// 音量 0..=1，按 f32 bits 存。
-    volume: AtomicU32,
+    /// 音量 dB（-20 ~ 0），按 f32 bits 存。
+    volume_db: AtomicU32,
     playing: AtomicBool,
     /// 当前正弦频率（Hz）。
     note: AtomicU32,
@@ -156,7 +174,7 @@ impl Shared {
             width,
             height,
             app_id,
-            volume: AtomicU32::new(DEFAULT_VOLUME.to_bits()),
+            volume_db: AtomicU32::new(DEFAULT_VOLUME_DB.to_bits()),
             playing: AtomicBool::new(true),
             note: AtomicU32::new(NOTES[0] as u32),
             next_window: AtomicU32::new(windows as u32),
@@ -165,8 +183,8 @@ impl Shared {
         }
     }
 
-    fn volume(&self) -> f32 {
-        f32::from_bits(self.volume.load(Ordering::Relaxed))
+    fn volume_db(&self) -> f32 {
+        f32::from_bits(self.volume_db.load(Ordering::Relaxed))
     }
 
     fn set_status(&self, status: impl Into<String>) {
@@ -310,7 +328,7 @@ fn spawn_audio(shared: Arc<Shared>) {
                 shared.note.store(note as u32, Ordering::Relaxed);
                 let playing = shared.playing.load(Ordering::Relaxed);
                 let amplitude = if playing {
-                    f64::from(shared.volume()) * MAX_AMPLITUDE
+                    amplitude_from_db(shared.volume_db())
                 } else {
                     0.0
                 };
@@ -588,10 +606,11 @@ impl DemoView {
         // HUD 整体缩放后，滑条的窗口坐标与宽度同样按 hud_scale 缩放。
         let scale = self.hud_scale.max(f32::EPSILON);
         let x = f32::from(x);
-        let volume = ((x - SLIDER_LEFT * scale) / (SLIDER_WIDTH * scale)).clamp(0.0, 1.0);
+        let fraction = ((x - SLIDER_LEFT * scale) / (SLIDER_WIDTH * scale)).clamp(0.0, 1.0);
+        let db = db_from_fraction(fraction);
         self.shared
-            .volume
-            .store(volume.to_bits(), Ordering::Relaxed);
+            .volume_db
+            .store(db.to_bits(), Ordering::Relaxed);
         cx.notify();
     }
 
@@ -736,7 +755,8 @@ impl Render for DemoView {
         let accent = Hsla::from(rgb(0x4d6fff)).opacity(0.35 + 0.55 * pulse);
 
         let shared = self.shared.clone();
-        let volume = shared.volume();
+        let volume_db = shared.volume_db();
+        let volume_pos = volume_fraction(volume_db);
         let playing = shared.playing.load(Ordering::Relaxed);
         let note = shared.note.load(Ordering::Relaxed);
         let status = shared.status();
@@ -747,7 +767,6 @@ impl Render for DemoView {
         let border = rgb(0x2b3d61);
         let text = rgb(0xdbe7ff);
         let dim = rgb(0x8fa3c7);
-        let volume_percent = volume * 100.0;
         let (gpu_line1, gpu_line2) = self.gpu.lines();
         let gpu_color = match self.gpu.status() {
             GpuStatus::Available => rgb(0x3ddc97),
@@ -857,10 +876,10 @@ impl Render for DemoView {
                         width as u32, height as u32, self.fps, self.frame, elapsed
                     )))
                     .child(div().text_size(u(12.)).text_color(dim).child(format!(
-                        "audio {} Hz · s16le · stereo · sine {} Hz · volume {:.0}% · {}",
+                        "audio {} Hz · s16le · stereo · sine {} Hz · volume {:.1} dB · {}",
                         SAMPLE_RATE,
                         note,
-                        volume_percent,
+                        volume_db,
                         if playing { "playing" } else { "paused" }
                     )))
                     .child(div().text_size(u(12.)).text_color(dim).child(format!(
@@ -1081,7 +1100,7 @@ impl Render for DemoView {
                         div()
                             .text_size(u(12.))
                             .text_color(dim)
-                            .child(format!("output volume {volume_percent:.0}%")),
+                            .child(format!("output volume {volume_db:.1} dB")),
                     )
                     .child(
                         div()
@@ -1112,9 +1131,20 @@ impl Render for DemoView {
                                     .left(px(0.))
                                     .top(px(0.))
                                     .h_full()
-                                    .w(u(SLIDER_WIDTH * volume))
+                                    .w(u(SLIDER_WIDTH * volume_pos))
                                     .bg(rgb(0x4d6fff)),
                             ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(u(10.))
+                            .text_color(dim)
+                            .child("-20 dB")
+                            .child("0 dB"),
                     ),
             )
             // ---- HUD：文字输入框 ----
@@ -1315,5 +1345,32 @@ fn paint_polyhedron(
         .to_rgb();
     if let Ok(path) = path.build() {
         window.paint_path(path, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_slider_maps_linearly_in_db() {
+        assert!((volume_fraction(MIN_VOLUME_DB) - 0.0).abs() < 1e-6);
+        assert!((volume_fraction(-10.0) - 0.5).abs() < 1e-6);
+        assert!((volume_fraction(MAX_VOLUME_DB) - 1.0).abs() < 1e-6);
+        assert!((db_from_fraction(0.0) - MIN_VOLUME_DB).abs() < 1e-6);
+        assert!((db_from_fraction(0.5) + 10.0).abs() < 1e-6);
+        assert!((db_from_fraction(1.0) - MAX_VOLUME_DB).abs() < 1e-6);
+        assert_eq!(db_from_fraction(-1.0), MIN_VOLUME_DB);
+        assert_eq!(db_from_fraction(2.0), MAX_VOLUME_DB);
+    }
+
+    #[test]
+    fn amplitude_matches_db() {
+        assert!((amplitude_from_db(0.0) - MAX_AMPLITUDE).abs() < 1e-6);
+        assert!((amplitude_from_db(-20.0) - MAX_AMPLITUDE * 0.1).abs() < 1e-6);
+        assert!(
+            (amplitude_from_db(-10.0) - MAX_AMPLITUDE * 0.316_227_77).abs() < 1e-5
+        );
+        assert_eq!(DEFAULT_VOLUME_DB, -10.0);
     }
 }

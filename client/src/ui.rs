@@ -523,6 +523,7 @@ impl WindowView {
         if window.is_some() && now.duration_since(self.last_upload) < min_interval {
             return title_changed;
         }
+        let work_start = Instant::now();
         let Some(prepared) = slot.take_prepared() else {
             return title_changed;
         };
@@ -570,6 +571,9 @@ impl WindowView {
         self.serial = serial;
         self.image = Some(image);
         if let Some(slot) = self.state.window(self.window) {
+            // UI 线程 CPU 工作：取 prepared + 创建 RenderImage + 释放旧图。
+            // GPUI 的绘制/上传不在这里，HUD 单列为 paint/display。
+            slot.record_ui_work(work_start.elapsed().as_micros() as u64);
             slot.record_rendered();
         }
         true

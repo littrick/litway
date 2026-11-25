@@ -384,6 +384,9 @@ where
                     #[cfg(not(target_env = "musl"))]
                     {
                         let window = meta.window;
+                        if let Some(slot) = state.window(window) {
+                            slot.record_arrival();
+                        }
                         let tx = match decoders.entry(window) {
                             Entry::Occupied(entry) => entry.into_mut(),
                             Entry::Vacant(entry) => {
@@ -392,6 +395,9 @@ where
                         };
                         if tx.try_send((meta, pixels.to_vec())).is_err() {
                             // 解码器跟不上时丢视频，但音频/控制流继续处理。
+                            if let Some(slot) = state.window(window) {
+                                slot.record_decode_queue_drop();
+                            }
                             tracing::warn!(window, "h264 decode queue full");
                         }
                     }
@@ -400,6 +406,9 @@ where
                         tracing::warn!(window = meta.window, "h264 frame unsupported on musl");
                     }
                     continue;
+                }
+                if let Some(slot) = state.window(meta.window) {
+                    slot.record_arrival();
                 }
                 store_frame(
                     &state,

@@ -100,8 +100,13 @@ pub struct WindowSlot {
     /// 最新一帧已转换的 BGRA 像素，等待 UI 线程取走。
     prepared: Mutex<Option<PreparedFrame>>,
     render_times: Mutex<VecDeque<Instant>>,
+    /// 从 TCP 收到帧的时间（解码前），用于到达速率。
+    arrival_times: Mutex<VecDeque<Instant>>,
     receive_gaps: Mutex<VecDeque<(Instant, u32)>>,
     received: AtomicU64,
+    arrived: AtomicU64,
+    decode_queue_dropped: AtomicU64,
+    prepared_overwritten: AtomicU64,
     rendered: AtomicU64,
     dropped: AtomicU64,
     last_serial: AtomicU64,
@@ -109,6 +114,8 @@ pub struct WindowSlot {
     render_us: AtomicU64,
     decode_samples: Mutex<VecDeque<(Instant, u64)>>,
     network_samples: Mutex<VecDeque<(Instant, u64)>>,
+    /// UI 线程创建 RenderImage + 释放旧图的耗时样本（不含 GPUI 绘制）。
+    ui_work_samples: Mutex<VecDeque<(Instant, u64)>>,
     requests: Mutex<Vec<WindowRequest>>,
 }
 
@@ -123,8 +130,12 @@ impl WindowSlot {
             latest: ArcSwapOption::empty(),
             prepared: Mutex::new(None),
             render_times: Mutex::new(VecDeque::new()),
+            arrival_times: Mutex::new(VecDeque::new()),
             receive_gaps: Mutex::new(VecDeque::new()),
             received: AtomicU64::new(0),
+            arrived: AtomicU64::new(0),
+            decode_queue_dropped: AtomicU64::new(0),
+            prepared_overwritten: AtomicU64::new(0),
             rendered: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             last_serial: AtomicU64::new(0),
@@ -132,6 +143,7 @@ impl WindowSlot {
             render_us: AtomicU64::new(0),
             decode_samples: Mutex::new(VecDeque::new()),
             network_samples: Mutex::new(VecDeque::new()),
+            ui_work_samples: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -176,6 +188,40 @@ impl WindowSlot {
         *self.received_at.lock().expect("received_at poisoned") = Some(Instant::now());
     }
 
+    /// 记录一帧从 TCP 到达（解码前）；用于到达速率。
+    pub fn record_arrival(&self) {
+        self.arrived.fetch_add(1, Ordering::Relaxed);
+        push_tick(&self.arrival_times);
+    }
+
+    /// 最近 2 秒 TCP 到达帧率（解码前）。
+    pub fn arrival_fps(&self) -> f32 {
+        tick_fps(&self.arrival_times)
+    }
+
+    /// 解码队列满导致的丢弃帧数（累计）。
+    pub fn record_decode_queue_drop(&self) {
+        self.decode_queue_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn decode_queue_dropped(&self) -> u64 {
+        self.decode_queue_dropped.load(Ordering::Relaxed)
+    }
+
+    /// 最近 2 秒解码完成帧率。
+    pub fn decoded_fps(&self) -> f32 {
+        gap_fps(&self.receive_gaps)
+    }
+
+    /// 记录 UI 线程 CPU 工作耗时：取帧 + 创建 RenderImage + 释放旧图。
+    pub fn record_ui_work(&self, us: u64) {
+        push_sample(&self.ui_work_samples, us);
+    }
+
+    pub fn ui_work_avg_us(&self) -> u64 {
+        sample_average(&self.ui_work_samples)
+    }
+
     /// 最近 2 秒按 serial 跳号估算的丢帧率（百分比）。
     pub fn drop_rate_percent(&self) -> f64 {
         let now = Instant::now();
@@ -207,7 +253,16 @@ impl WindowSlot {
     }
 
     pub fn store_prepared(&self, prepared: PreparedFrame) {
-        *self.prepared.lock().expect("prepared frame poisoned") = Some(prepared);
+        let mut slot = self.prepared.lock().expect("prepared frame poisoned");
+        if slot.is_some() {
+            // UI 还没取走上一帧就被新帧覆盖：UI 侧本地丢帧。
+            self.prepared_overwritten.fetch_add(1, Ordering::Relaxed);
+        }
+        *slot = Some(prepared);
+    }
+
+    pub fn prepared_overwritten(&self) -> u64 {
+        self.prepared_overwritten.load(Ordering::Relaxed)
     }
 
     pub fn prepared_serial(&self) -> Option<u64> {
@@ -300,6 +355,28 @@ fn tick_fps(ticks: &Mutex<VecDeque<Instant>>) -> f32 {
         0.0
     } else {
         (ticks.len() - 1) as f32 / span
+    }
+}
+
+/// 用 `receive_gaps` 的到达时间戳计算最近 2 秒解码完成帧率。
+fn gap_fps(samples: &Mutex<VecDeque<(Instant, u32)>>) -> f32 {
+    let mut samples = samples.lock().expect("gap queue poisoned");
+    let now = Instant::now();
+    let cutoff = now - std::time::Duration::from_secs(2);
+    samples.retain(|(at, _)| *at >= cutoff);
+    if samples.len() < 2 {
+        return 0.0;
+    }
+    let span = samples
+        .back()
+        .expect("samples not empty")
+        .0
+        .duration_since(samples.front().expect("samples not empty").0)
+        .as_secs_f32();
+    if span <= 0.0 {
+        0.0
+    } else {
+        (samples.len() - 1) as f32 / span
     }
 }
 
@@ -793,6 +870,46 @@ mod tests {
             slot.record_received(serial);
         }
         assert!((slot.drop_rate_percent() - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rate_chain_counters_are_distinct() {
+        let slot = WindowSlot::new(7, None, 640, 480);
+        slot.record_arrival();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        slot.record_arrival();
+        assert!(slot.arrival_fps() > 0.0);
+
+        for serial in [1, 2] {
+            slot.record_received(serial);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        for serial in [3, 4] {
+            slot.record_received(serial);
+        }
+        assert!(slot.decoded_fps() > 0.0);
+
+        let prepared = |serial| PreparedFrame {
+            serial,
+            width: 1,
+            height: 1,
+            bgra: vec![0; 4],
+        };
+        slot.store_prepared(prepared(1));
+        assert_eq!(slot.prepared_overwritten(), 0);
+        slot.store_prepared(prepared(2));
+        assert_eq!(slot.prepared_overwritten(), 1);
+        assert_eq!(slot.take_prepared().expect("prepared").serial, 2);
+        slot.store_prepared(prepared(3));
+        assert_eq!(slot.prepared_overwritten(), 1);
+
+        slot.record_decode_queue_drop();
+        slot.record_decode_queue_drop();
+        assert_eq!(slot.decode_queue_dropped(), 2);
+
+        slot.record_ui_work(1_000);
+        slot.record_ui_work(3_000);
+        assert_eq!(slot.ui_work_avg_us(), 2_000);
     }
 
     #[test]

@@ -354,6 +354,55 @@ fn wait_for_window(state: &ClientState, exit_when_empty: bool) -> bool {
     }
 }
 
+struct HudLine {
+    text: SharedString,
+    severity: HudSeverity,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HudSeverity {
+    Normal,
+    Bottleneck,
+    Secondary,
+}
+
+impl HudSeverity {
+    fn color(self) -> u32 {
+        match self {
+            Self::Normal => 0xffffff,
+            Self::Bottleneck => 0xff5c5c,
+            Self::Secondary => 0xffd166,
+        }
+    }
+}
+
+/// 按每帧耗时排序：返回 (瓶颈, 次瓶颈) 的行号。
+///
+/// FPS 行已换算成 1000/fps ms，因此可以和编码/解码耗时直接比较。
+fn bottleneck_indices(
+    metrics: impl Iterator<Item = Option<f64>>,
+) -> (Option<usize>, Option<usize>) {
+    let mut ranked: Vec<(usize, f64)> = metrics
+        .enumerate()
+        .filter_map(|(index, metric)| {
+            metric
+                .filter(|metric| *metric > 0.0)
+                .map(|metric| (index, metric))
+        })
+        .collect();
+    ranked.sort_by(|left, right| {
+        right
+            .1
+            .partial_cmp(&left.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    (
+        ranked.first().map(|(index, _)| *index),
+        ranked.get(1).map(|(index, _)| *index),
+    )
+}
+
 struct WindowView {
     state: Arc<ClientState>,
     window: WindowId,
@@ -513,7 +562,7 @@ impl WindowView {
 
     /// HUD 的 2 秒平均指标；server 数据来自周期 Metrics，client 数据来自
     /// WindowSlot 滚动样本。
-    fn hud_lines(&self) -> Vec<SharedString> {
+    fn hud_lines(&self) -> Vec<HudLine> {
         let slot = self.state.window(self.window);
         let decode_us = slot.as_ref().map(|slot| slot.decode_avg_us()).unwrap_or(0);
         let network_us = slot.as_ref().map(|slot| slot.network_avg_us()).unwrap_or(0);
@@ -541,27 +590,64 @@ impl WindowView {
                 format!("{:.1} ms", us as f64 / 1000.0)
             }
         };
-        let fps = |fps: f32| {
+        let fps_text = |fps: f32| {
             if fps <= 0.0 {
                 "-".to_string()
             } else {
                 format!("{fps:.1} fps")
             }
         };
-        vec![
-            format!(
+        // FPS 先换算成每帧间隔，和 ms 阶段放在同一量纲上排序。
+        let interval = |fps: f32| (fps > 0.0).then_some(1000.0 / f64::from(fps));
+        let rows = [
+            ("APP render", fps_text(app_fps), interval(app_fps)),
+            (
+                "server convert",
+                millis(prepare_us),
+                (prepare_us > 0).then_some(prepare_us as f64 / 1000.0),
+            ),
+            (
+                "server encode",
+                millis(submit_us),
+                (submit_us > 0).then_some(submit_us as f64 / 1000.0),
+            ),
+            (
+                "network S→C",
+                millis(network_us),
+                (network_us > 0).then_some(network_us as f64 / 1000.0),
+            ),
+            (
+                "client decode",
+                millis(decode_us),
+                (decode_us > 0).then_some(decode_us as f64 / 1000.0),
+            ),
+            ("UI loop", fps_text(ui_fps), interval(ui_fps)),
+        ];
+        let (bottleneck, secondary) = bottleneck_indices(rows.iter().map(|(_, _, metric)| *metric));
+        let mut lines = Vec::with_capacity(rows.len() + 1);
+        lines.push(HudLine {
+            text: format!(
                 "window {} · app {}",
                 self.window,
                 slot.as_ref().map(|slot| slot.app).unwrap_or(0)
             )
             .into(),
-            format!("APP render      {}", fps(app_fps)).into(),
-            format!("server convert  {}", millis(prepare_us)).into(),
-            format!("server encode   {}", millis(submit_us)).into(),
-            format!("network S→C     {}", millis(network_us)).into(),
-            format!("client decode   {}", millis(decode_us)).into(),
-            format!("UI loop         {}", fps(ui_fps)).into(),
-        ]
+            severity: HudSeverity::Normal,
+        });
+        for (index, (label, value, _)) in rows.into_iter().enumerate() {
+            let severity = if bottleneck == Some(index) {
+                HudSeverity::Bottleneck
+            } else if secondary == Some(index) {
+                HudSeverity::Secondary
+            } else {
+                HudSeverity::Normal
+            };
+            lines.push(HudLine {
+                text: format!("{label:<15} {value}").into(),
+                severity,
+            });
+        }
+        lines
     }
 
     /// 流量/RTT/HUD 更新时触发重绘；画面静止时标题栏和 HUD 也能刷新。
@@ -1090,7 +1176,11 @@ impl Render for WindowView {
                             .bg(rgba(0x0000004d))
                             .text_size(px(11.))
                             .text_color(rgb(0xffffff))
-                            .children(hud.into_iter().map(|line| div().child(line))),
+                            .children(hud.into_iter().map(|line| {
+                                div()
+                                    .text_color(rgb(line.severity.color()))
+                                    .child(line.text)
+                            })),
                     )
                     .child(
                         div()
@@ -1614,5 +1704,30 @@ mod tests {
         let image = frame_image(&frame).expect("image");
         let bytes = image.as_bytes(0).expect("frame bytes");
         assert_eq!(bytes, &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn ranks_bottleneck_and_secondary_by_frame_interval() {
+        // APP 55fps≈18ms，UI 34fps≈29.8ms，其余为处理耗时。
+        let (bottleneck, secondary) = bottleneck_indices(
+            [
+                Some(18.1),
+                Some(7.4),
+                Some(5.8),
+                Some(0.4),
+                Some(7.3),
+                Some(29.8),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(bottleneck, Some(5));
+        assert_eq!(secondary, Some(0));
+    }
+
+    #[test]
+    fn ignores_missing_bottleneck_metrics() {
+        let (bottleneck, secondary) = bottleneck_indices([None, Some(10.0), None].into_iter());
+        assert_eq!(bottleneck, Some(1));
+        assert_eq!(secondary, None);
     }
 }

@@ -50,7 +50,11 @@ impl VaapiEncoder {
     pub(crate) fn new(config: EncoderConfig) -> Option<Self> {
         let width = config.width;
         let height = config.height;
-        let (padded_width, padded_height) = padded_dimensions(width, height);
+        // 必须和 encode() 使用同一套 even→padded 尺寸：奇数窗口
+        // （例如 3888x2177）如果这里直接从原始尺寸补 16，会和提交的
+        // 3888x2176 不匹配，VA-API 报 invalid state 后整条链路回退软编。
+        let (even_width, even_height) = even_dimensions(width, height);
+        let (padded_width, padded_height) = padded_dimensions(even_width, even_height);
         if padded_width == 0 || padded_height == 0 {
             return None;
         }
@@ -164,6 +168,7 @@ impl VideoEncoder for VaapiEncoder {
             window = frame.window
         );
         let _guard = span.enter();
+        let prepare_started = std::time::Instant::now();
         let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
         else {
             tracing::warn!(
@@ -188,6 +193,8 @@ impl VideoEncoder for VaapiEncoder {
         );
         let (padded_width, padded_height) = padded_dimensions(width, height);
         let (y, uv) = rgba_to_nv12_padded(&rgba, width, height, padded_width, padded_height);
+        let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
+        let submit_started = std::time::Instant::now();
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let job = Job {
@@ -203,6 +210,17 @@ impl VideoEncoder for VaapiEncoder {
         }
         match reply_rx.recv() {
             Ok(Ok(Some(packet))) => {
+                let submit_ms = submit_started.elapsed().as_secs_f64() * 1000.0;
+                tracing::trace!(
+                    target: "litway.trace",
+                    backend = "vaapi",
+                    bytes = packet.data.len(),
+                    keyframe = packet.keyframe,
+                    window = frame.window,
+                    prepare_ms,
+                    submit_ms,
+                    "vaapi_breakdown"
+                );
                 tracing::trace!(
                     target: "litway.trace",
                     backend = "vaapi",
@@ -363,6 +381,43 @@ mod tests {
             keyframes >= 2,
             "expected initial + recovery IDR, got {keyframes}"
         );
+    }
+
+    /// 奇数窗口会被裁到偶数再补 16；encoder 和提交尺寸必须一致。
+    #[test]
+    #[ignore = "需要 VA-API H.264 编码设备"]
+    fn handles_odd_dimensions_without_fallback() {
+        use openh264::decoder::Decoder;
+        use openh264::formats::YUVSource;
+
+        let (width, height) = (319u32, 239u32);
+        let mut encoder = new_encoder(EncoderConfig::new(
+            width,
+            height,
+            30,
+            2_000_000,
+            BackendChoice::Vaapi,
+        ))
+        .expect("encoder");
+        assert_eq!(encoder.backend(), Backend::Vaapi);
+        let pixels = test_pixels(width, height, 0);
+        let packet = encoder
+            .encode(EncodeFrame {
+                width,
+                height,
+                pixels: &pixels,
+                format: litway_protocol::PixelFormat::Argb8888,
+                window: 1,
+            })
+            .expect("packet");
+        // 对外仍报告原始尺寸；client 解码后裁剪补边。
+        assert_eq!((packet.width, packet.height), (319, 239));
+        let mut decoder = Decoder::new().expect("openh264 decoder");
+        let frame = decoder
+            .decode(&packet.data)
+            .expect("decode")
+            .expect("decoded frame");
+        assert_eq!(frame.dimensions(), (320, 240));
     }
 
     fn test_pixels(width: u32, height: u32, n: u32) -> Vec<u8> {

@@ -97,6 +97,11 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
             loop {
                 let current = state.windows();
+                tracing::trace!(
+                    target: "litway.trace",
+                    windows = windows.len(),
+                    "ui_tick"
+                );
                 if exit_when_empty && let Some(error) = state.launch_error() {
                     tracing::error!(%error, "launch failed; exiting client");
                     let _ = cx.update(|cx| cx.quit());

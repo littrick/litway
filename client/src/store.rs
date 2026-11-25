@@ -100,6 +100,7 @@ pub struct WindowSlot {
     /// 最新一帧已转换的 BGRA 像素，等待 UI 线程取走。
     prepared: Mutex<Option<PreparedFrame>>,
     render_times: Mutex<VecDeque<Instant>>,
+    receive_gaps: Mutex<VecDeque<(Instant, u32)>>,
     received: AtomicU64,
     rendered: AtomicU64,
     dropped: AtomicU64,
@@ -122,6 +123,7 @@ impl WindowSlot {
             latest: ArcSwapOption::empty(),
             prepared: Mutex::new(None),
             render_times: Mutex::new(VecDeque::new()),
+            receive_gaps: Mutex::new(VecDeque::new()),
             received: AtomicU64::new(0),
             rendered: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -162,12 +164,32 @@ impl WindowSlot {
 
     pub fn record_received(&self, serial: u64) {
         let previous = self.last_serial.swap(serial, Ordering::Relaxed);
-        if previous > 0 && serial > previous + 1 {
-            self.dropped
-                .fetch_add(serial - previous - 1, Ordering::Relaxed);
-        }
+        let gap = if previous > 0 && serial > previous + 1 {
+            let gap = (serial - previous - 1).min(u64::from(u32::MAX)) as u32;
+            self.dropped.fetch_add(u64::from(gap), Ordering::Relaxed);
+            gap
+        } else {
+            0
+        };
+        push_gap(&self.receive_gaps, gap);
         self.received.fetch_add(1, Ordering::Relaxed);
         *self.received_at.lock().expect("received_at poisoned") = Some(Instant::now());
+    }
+
+    /// 最近 2 秒按 serial 跳号估算的丢帧率（百分比）。
+    pub fn drop_rate_percent(&self) -> f64 {
+        let now = Instant::now();
+        let cutoff = now - std::time::Duration::from_secs(2);
+        let mut samples = self.receive_gaps.lock().expect("receive gaps poisoned");
+        samples.retain(|(at, _)| *at >= cutoff);
+        let received = samples.len() as u64;
+        let dropped: u64 = samples.iter().map(|(_, gap)| u64::from(*gap)).sum();
+        let total = received + dropped;
+        if total == 0 {
+            0.0
+        } else {
+            dropped as f64 * 100.0 / total as f64
+        }
     }
 
     pub fn record_rendered(&self) {
@@ -232,6 +254,19 @@ impl WindowSlot {
         self.width.store(width, Ordering::Relaxed);
         self.height.store(height, Ordering::Relaxed);
         self.fps.store(fps, Ordering::Relaxed);
+    }
+}
+
+fn push_gap(samples: &Mutex<VecDeque<(Instant, u32)>>, gap: u32) {
+    let mut samples = samples.lock().expect("gap queue poisoned");
+    let now = Instant::now();
+    samples.push_back((now, gap));
+    let cutoff = now - std::time::Duration::from_secs(2);
+    while samples.front().is_some_and(|(at, _)| *at < cutoff) {
+        samples.pop_front();
+    }
+    while samples.len() > 512 {
+        samples.pop_front();
     }
 }
 
@@ -330,6 +365,7 @@ pub struct ClientState {
     metrics: ArcSwap<Metrics>,
     ui_ticks: Mutex<VecDeque<Instant>>,
     change: tokio::sync::Notify,
+    process_path: Mutex<Option<String>>,
 }
 
 impl Default for ClientState {
@@ -359,6 +395,7 @@ impl Default for ClientState {
             metrics: ArcSwap::from_pointee(Metrics::default()),
             ui_ticks: Mutex::new(VecDeque::new()),
             change: tokio::sync::Notify::new(),
+            process_path: Mutex::new(None),
         }
     }
 }
@@ -589,6 +626,17 @@ impl ClientState {
         !self.trace_started.swap(true, Ordering::AcqRel)
     }
 
+    pub fn set_process_path(&self, path: Option<String>) {
+        *self.process_path.lock().expect("process path poisoned") = path;
+    }
+
+    pub fn process_path(&self) -> Option<String> {
+        self.process_path
+            .lock()
+            .expect("process path poisoned")
+            .clone()
+    }
+
     pub fn notify_change(&self) {
         self.change.notify_one();
     }
@@ -741,6 +789,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         slot.record_rendered();
         assert!(slot.render_fps() > 0.0);
+        for serial in [1, 2, 4, 5] {
+            slot.record_received(serial);
+        }
+        assert!((slot.drop_rate_percent() - 20.0).abs() < 0.01);
     }
 
     #[test]

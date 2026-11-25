@@ -475,6 +475,7 @@ async fn run_network_loop(
         bail!("--fps must be 0..=240");
     }
     state.set_fps_cap(fps);
+    state.set_process_path(command.first().cloned());
     let stream = litway_client::net::connect(connect, token).await?;
 
     // 交互式终端才启用 PTY；管道/重定向/--no-launch 保持原样。

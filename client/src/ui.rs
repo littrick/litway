@@ -637,7 +637,7 @@ impl WindowView {
             ("UI render", fps_text(render_fps), interval(render_fps)),
         ];
         let (bottleneck, secondary) = bottleneck_indices(rows.iter().map(|(_, _, metric)| *metric));
-        let mut lines = Vec::with_capacity(rows.len() + 1);
+        let mut lines = Vec::with_capacity(rows.len() + 3);
         lines.push(HudLine {
             text: format!(
                 "window {} · app {}",
@@ -645,6 +645,11 @@ impl WindowView {
                 slot.as_ref().map(|slot| slot.app).unwrap_or(0)
             )
             .into(),
+            severity: HudSeverity::Normal,
+        });
+        let process = self.state.process_path().unwrap_or_else(|| "-".into());
+        lines.push(HudLine {
+            text: format!("{:<15} {process}", "process").into(),
             severity: HudSeverity::Normal,
         });
         for (index, (label, value, _)) in rows.into_iter().enumerate() {
@@ -660,6 +665,14 @@ impl WindowView {
                 severity,
             });
         }
+        let drop = slot
+            .as_ref()
+            .map(|slot| format!("{:.1}%", slot.drop_rate_percent()))
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(HudLine {
+            text: format!("{:<15} {drop}", "drop rate").into(),
+            severity: HudSeverity::Normal,
+        });
         lines
     }
 

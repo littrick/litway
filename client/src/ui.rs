@@ -382,30 +382,137 @@ impl HudSeverity {
     }
 }
 
-/// 按每帧耗时排序：返回 (瓶颈, 次瓶颈) 的行号。
+/// HUD 管线中的一行对应一个速率边界。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    App,
+    Convert,
+    Encode,
+    Network,
+    Decode,
+    Ui,
+}
+
+/// 端到端速率链的瓶颈。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bottleneck {
+    None,
+    App,
+    ServerEncode,
+    Network,
+    ClientDecode,
+    ClientUi,
+}
+
+impl Bottleneck {
+    /// 该瓶颈会点亮哪些 HUD 行；server encode 同时包含 CPU 转换和 GPU 编码。
+    fn stages(self) -> &'static [Stage] {
+        match self {
+            Self::None => &[],
+            Self::App => &[Stage::App],
+            Self::ServerEncode => &[Stage::Convert, Stage::Encode],
+            Self::Network => &[Stage::Network],
+            Self::ClientDecode => &[Stage::Decode],
+            Self::ClientUi => &[Stage::Ui],
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "-",
+            Self::App => "APP publish",
+            Self::ServerEncode => "server encode",
+            Self::Network => "network/backpressure",
+            Self::ClientDecode => "client decode",
+            Self::ClientUi => "UI display",
+        }
+    }
+}
+
+/// 最近 2 秒各级速率（fps），用于按“哪一级掉速最多”判定瓶颈。
 ///
-/// FPS 行已换算成 1000/fps ms，因此可以和编码/解码耗时直接比较。
-fn bottleneck_indices(
-    metrics: impl Iterator<Item = Option<f64>>,
-) -> (Option<usize>, Option<usize>) {
-    let mut ranked: Vec<(usize, f64)> = metrics
-        .enumerate()
-        .filter_map(|(index, metric)| {
-            metric
-                .filter(|metric| *metric > 0.0)
-                .map(|metric| (index, metric))
-        })
-        .collect();
-    ranked.sort_by(|left, right| {
+/// 不直接比较各阶段耗时：下游的帧间隔会被上游产帧速率封顶，和上游
+/// 的每帧工作时间不是同一量纲。
+#[derive(Clone, Copy, Debug, Default)]
+struct RateChain {
+    publish_fps: f64,
+    encoded_fps: f64,
+    arrived_fps: f64,
+    decoded_fps: f64,
+    displayed_fps: f64,
+    target_fps: f64,
+    /// UI 上传/显示上限（单窗口 60fps，多窗口按预算降低）。
+    display_cap_fps: f64,
+    /// 编码线程 busy；只用来区分「编码器饱和」还是「写出/网络背压」。
+    encode_busy: f64,
+}
+
+/// 相对掉速：`out < input` 时返回 0..1。
+fn stage_deficit(out: f64, input: f64) -> f64 {
+    if input <= 0.0 || out <= 0.0 {
+        0.0
+    } else {
+        ((input - out) / input).clamp(0.0, 1.0)
+    }
+}
+
+/// 返回 (瓶颈, 次瓶颈)。阈值内视为正常。
+fn detect_bottleneck(chain: &RateChain) -> (Bottleneck, Bottleneck) {
+    const THRESHOLD: f64 = 0.05;
+    let mut candidates: Vec<(Bottleneck, f64)> = Vec::new();
+
+    // APP 没到目标帧率：源头供给不足。
+    candidates.push((
+        Bottleneck::App,
+        stage_deficit(chain.publish_fps, chain.target_fps),
+    ));
+
+    // server 输出不足：busy 高说明编码器饱和，busy 低说明卡在写出/背压。
+    let encoded_deficit = stage_deficit(chain.encoded_fps, chain.publish_fps);
+    if encoded_deficit > 0.0 {
+        let stage = if chain.encode_busy >= 0.85 {
+            Bottleneck::ServerEncode
+        } else {
+            Bottleneck::Network
+        };
+        candidates.push((stage, encoded_deficit));
+    }
+    candidates.push((
+        Bottleneck::Network,
+        stage_deficit(chain.arrived_fps, chain.encoded_fps),
+    ));
+
+    candidates.push((
+        Bottleneck::ClientDecode,
+        stage_deficit(chain.decoded_fps, chain.arrived_fps),
+    ));
+
+    let ui_input = if chain.display_cap_fps > 0.0 {
+        chain.decoded_fps.min(chain.display_cap_fps)
+    } else {
+        chain.decoded_fps
+    };
+    candidates.push((
+        Bottleneck::ClientUi,
+        stage_deficit(chain.displayed_fps, ui_input),
+    ));
+
+    // 同一 stage 可能由多条边界产生（例如 network 出现两次），保留最大。
+    candidates.sort_by(|left, right| {
         right
             .1
             .partial_cmp(&left.1)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.0.cmp(&right.0))
     });
+    let mut ranked: Vec<Bottleneck> = Vec::new();
+    for (stage, deficit) in candidates {
+        if deficit > THRESHOLD && !ranked.contains(&stage) {
+            ranked.push(stage);
+        }
+    }
     (
-        ranked.first().map(|(index, _)| *index),
-        ranked.get(1).map(|(index, _)| *index),
+        ranked.first().copied().unwrap_or(Bottleneck::None),
+        ranked.get(1).copied().unwrap_or(Bottleneck::None),
     )
 }
 
@@ -591,8 +698,20 @@ impl WindowView {
             .iter()
             .flat_map(|app| app.windows.iter())
             .find(|metrics| metrics.window == self.window);
-        let app_fps = window_metrics
-            .map(|metrics| metrics.fps_milli as f32 / 1000.0)
+        let target_fps = slot
+            .as_ref()
+            .map(|slot| slot.fps())
+            .filter(|fps| *fps > 0)
+            .or_else(|| {
+                slot.as_ref().and_then(|slot| {
+                    self.state
+                        .get(slot.app)
+                        .map(|app| app.config.lock().expect("app config poisoned").fps)
+                })
+            })
+            .unwrap_or(0);
+        let publish = window_metrics
+            .map(|metrics| f64::from(metrics.fps_milli) / 1000.0)
             .unwrap_or(0.0);
         let prepare_us = window_metrics
             .map(|metrics| metrics.encode_prepare_us_avg)
@@ -600,7 +719,59 @@ impl WindowView {
         let submit_us = window_metrics
             .map(|metrics| metrics.encode_submit_us_avg)
             .unwrap_or(0);
-        let render_fps = slot.as_ref().map(|slot| slot.render_fps()).unwrap_or(0.0);
+        let encoded_raw = window_metrics
+            .map(|metrics| f64::from(metrics.encoded_fps_milli) / 1000.0)
+            .unwrap_or(0.0);
+        let arrived = slot
+            .as_ref()
+            .map(|slot| f64::from(slot.arrival_fps()))
+            .unwrap_or(0.0);
+        let decoded = slot
+            .as_ref()
+            .map(|slot| f64::from(slot.decoded_fps()))
+            .unwrap_or(0.0);
+        // server 的 encoded 速率晚一拍到达；缺失时用 client 到达速率兜底，
+        // 避免把“还没采样”误判成 100% 掉速。
+        let encoded = if encoded_raw > 0.0 {
+            encoded_raw
+        } else {
+            arrived
+        };
+        // metrics 晚一拍时同理，避免误报 APP 没产帧。
+        let publish_eff = publish.max(encoded);
+        let displayed = f64::from(slot.as_ref().map(|slot| slot.render_fps()).unwrap_or(0.0));
+        let ui_work_us = slot.as_ref().map(|slot| slot.ui_work_avg_us()).unwrap_or(0);
+        let display_cap_fps =
+            1_000_000.0 / upload_interval(self.state.windows().len()).as_micros() as f64;
+        let encode_busy = window_metrics
+            .map(|metrics| {
+                let busy = f64::from(metrics.encode_busy_pm) / 1000.0;
+                if busy > 0.0 {
+                    busy
+                } else if encoded > 0.0 {
+                    (metrics.encode_prepare_us_avg + metrics.encode_submit_us_avg) as f64
+                        / 1_000_000.0
+                        * encoded
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        let convert_busy = prepare_us as f64 / 1_000_000.0 * encoded;
+        let submit_busy = submit_us as f64 / 1_000_000.0 * encoded;
+        let decode_busy = decode_us as f64 / 1_000_000.0 * decoded;
+        let ui_busy = ui_work_us as f64 / 1_000_000.0 * displayed;
+        let chain = RateChain {
+            publish_fps: publish_eff,
+            encoded_fps: encoded,
+            arrived_fps: arrived,
+            decoded_fps: decoded,
+            displayed_fps: displayed,
+            target_fps: f64::from(target_fps),
+            display_cap_fps,
+            encode_busy,
+        };
+        let (bottleneck, secondary) = detect_bottleneck(&chain);
         let session_id = self.state.session();
         let session_text = if session_id > 0 {
             session_id.to_string()
@@ -624,18 +795,6 @@ impl WindowView {
         } else {
             "-".to_string()
         };
-        let target_fps = slot
-            .as_ref()
-            .map(|slot| slot.fps())
-            .filter(|fps| *fps > 0)
-            .or_else(|| {
-                slot.as_ref().and_then(|slot| {
-                    self.state
-                        .get(slot.app)
-                        .map(|app| app.config.lock().expect("app config poisoned").fps)
-                })
-            })
-            .unwrap_or(0);
         let (stream_width, stream_height) = slot.as_ref().map(|slot| slot.size()).unwrap_or((0, 0));
 
         let millis = |us: u64| {
@@ -645,41 +804,64 @@ impl WindowView {
                 format!("{:.1} ms", us as f64 / 1000.0)
             }
         };
-        let fps_text = |fps: f32| {
+        let fps_text = |fps: f64| {
             if fps <= 0.0 {
                 "-".to_string()
             } else {
                 format!("{fps:.1} fps")
             }
         };
-        // FPS 先换算成每帧间隔，和 ms 阶段放在同一量纲上排序。
-        let interval = |fps: f32| (fps > 0.0).then_some(1000.0 / f64::from(fps));
-        let rows = [
-            ("APP render", fps_text(app_fps), interval(app_fps)),
+        let pct = |fraction: f64| {
+            if fraction <= 0.0 {
+                "-".to_string()
+            } else {
+                format!("{:.0}%", fraction * 100.0)
+            }
+        };
+        let rows: [(Stage, &str, String); 6] = [
+            (Stage::App, "APP publish", fps_text(publish)),
             (
+                Stage::Convert,
                 "server convert",
-                millis(prepare_us),
-                (prepare_us > 0).then_some(prepare_us as f64 / 1000.0),
+                format!("{} · {}", millis(prepare_us), pct(convert_busy)),
             ),
             (
+                Stage::Encode,
                 "server encode",
-                millis(submit_us),
-                (submit_us > 0).then_some(submit_us as f64 / 1000.0),
+                format!(
+                    "{} · {} · out {}",
+                    millis(submit_us),
+                    pct(submit_busy),
+                    fps_text(encoded)
+                ),
             ),
             (
+                Stage::Network,
                 "network S→C",
-                millis(network_us),
-                (network_us > 0).then_some(network_us as f64 / 1000.0),
+                format!("{} · {}", fps_text(arrived), millis(network_us)),
             ),
             (
+                Stage::Decode,
                 "client decode",
-                millis(decode_us),
-                (decode_us > 0).then_some(decode_us as f64 / 1000.0),
+                format!(
+                    "{} · {} · out {}",
+                    millis(decode_us),
+                    pct(decode_busy),
+                    fps_text(decoded)
+                ),
             ),
-            ("UI render", fps_text(render_fps), interval(render_fps)),
+            (
+                Stage::Ui,
+                "UI display",
+                format!(
+                    "{} · cpu {} · {}",
+                    fps_text(displayed),
+                    millis(ui_work_us),
+                    pct(ui_busy)
+                ),
+            ),
         ];
-        let (bottleneck, secondary) = bottleneck_indices(rows.iter().map(|(_, _, metric)| *metric));
-        let mut lines = Vec::with_capacity(rows.len() + 8);
+        let mut lines = Vec::with_capacity(rows.len() + 10);
         let separator = || HudLine {
             text: "────────────────────".into(),
             severity: HudSeverity::Muted,
@@ -709,10 +891,10 @@ impl WindowView {
         lines.push(metadata("latency", latency));
         lines.push(separator());
 
-        for (index, (label, value, _)) in rows.into_iter().enumerate() {
-            let severity = if bottleneck == Some(index) {
+        for (index, (stage, label, value)) in rows.into_iter().enumerate() {
+            let severity = if bottleneck.stages().contains(&stage) {
                 HudSeverity::Bottleneck
-            } else if secondary == Some(index) {
+            } else if secondary.stages().contains(&stage) {
                 HudSeverity::Secondary
             } else {
                 HudSeverity::Normal
@@ -723,12 +905,65 @@ impl WindowView {
             });
         }
 
+        let bottleneck_text = match bottleneck {
+            Bottleneck::None => "none (target cap)".to_string(),
+            Bottleneck::App => format!(
+                "{} · {} / {} fps",
+                Bottleneck::App.label(),
+                fps_text(publish),
+                target_fps
+            ),
+            Bottleneck::ServerEncode => format!(
+                "{} · {} busy · out {}",
+                Bottleneck::ServerEncode.label(),
+                pct(encode_busy),
+                fps_text(encoded)
+            ),
+            Bottleneck::Network => format!(
+                "{} · arrived {}",
+                Bottleneck::Network.label(),
+                fps_text(arrived)
+            ),
+            Bottleneck::ClientDecode => format!(
+                "{} · {} busy · out {}",
+                Bottleneck::ClientDecode.label(),
+                pct(decode_busy),
+                fps_text(decoded)
+            ),
+            Bottleneck::ClientUi => format!(
+                "{} · {} · cpu {}",
+                Bottleneck::ClientUi.label(),
+                fps_text(displayed),
+                millis(ui_work_us)
+            ),
+        };
+        lines.push(HudLine {
+            text: format!("{:<15} {bottleneck_text}", "bottleneck").into(),
+            severity: if bottleneck == Bottleneck::None {
+                HudSeverity::Muted
+            } else {
+                HudSeverity::Bottleneck
+            },
+        });
+
         lines.push(separator());
         let drop = slot
             .as_ref()
             .map(|slot| format!("{:.1}%", slot.drop_rate_percent()))
             .unwrap_or_else(|| "-".to_string());
         lines.push(metadata("drop rate", drop));
+        // 累计丢弃计数：用于区分 serial 跳号里的 server 跳过、解码队列满
+        // 和 UI 来不及取帧；只在出现时显示。
+        let (qdrop, overwritten) = slot
+            .as_ref()
+            .map(|slot| (slot.decode_queue_dropped(), slot.prepared_overwritten()))
+            .unwrap_or((0, 0));
+        if qdrop > 0 || overwritten > 0 {
+            lines.push(metadata(
+                "drops",
+                format!("decq {qdrop} · ui {overwritten}"),
+            ));
+        }
         lines
     }
 
@@ -1720,28 +1955,75 @@ mod tests {
         assert_eq!(bytes, &[1, 2, 3, 255]);
     }
 
-    #[test]
-    fn ranks_bottleneck_and_secondary_by_frame_interval() {
-        // APP 55fps≈18ms，UI 34fps≈29.8ms，其余为处理耗时。
-        let (bottleneck, secondary) = bottleneck_indices(
-            [
-                Some(18.1),
-                Some(7.4),
-                Some(5.8),
-                Some(0.4),
-                Some(7.3),
-                Some(29.8),
-            ]
-            .into_iter(),
-        );
-        assert_eq!(bottleneck, Some(5));
-        assert_eq!(secondary, Some(0));
+    fn chain(
+        publish: f64,
+        encoded: f64,
+        arrived: f64,
+        decoded: f64,
+        displayed: f64,
+    ) -> RateChain {
+        RateChain {
+            publish_fps: publish,
+            encoded_fps: encoded,
+            arrived_fps: arrived,
+            decoded_fps: decoded,
+            displayed_fps: displayed,
+            target_fps: 60.0,
+            display_cap_fps: 60.0,
+            encode_busy: 0.0,
+        }
     }
 
     #[test]
-    fn ignores_missing_bottleneck_metrics() {
-        let (bottleneck, secondary) = bottleneck_indices([None, Some(10.0), None].into_iter());
-        assert_eq!(bottleneck, Some(1));
-        assert_eq!(secondary, None);
+    fn classifies_server_encode_bottleneck() {
+        // 4K：APP 35.3fps，server 编码只输出 17.1fps；APP 是第二限制。
+        let mut chain = chain(35.3, 17.1, 17.1, 17.1, 17.1);
+        chain.encode_busy = 0.96;
+        let (bottleneck, secondary) = detect_bottleneck(&chain);
+        assert_eq!(bottleneck, Bottleneck::ServerEncode);
+        assert_eq!(secondary, Bottleneck::App);
+    }
+
+    #[test]
+    fn classifies_app_bottleneck() {
+        // 720p：下游都跟得上，APP publish 只有 54.8/60。
+        let (bottleneck, secondary) = detect_bottleneck(&chain(54.8, 54.3, 54.3, 54.3, 54.3));
+        assert_eq!(bottleneck, Bottleneck::App);
+        assert_eq!(secondary, Bottleneck::None);
+    }
+
+    #[test]
+    fn classifies_client_decode_bottleneck() {
+        let (bottleneck, secondary) = detect_bottleneck(&chain(60.0, 60.0, 60.0, 30.0, 30.0));
+        assert_eq!(bottleneck, Bottleneck::ClientDecode);
+        assert_eq!(secondary, Bottleneck::None);
+    }
+
+    #[test]
+    fn classifies_client_ui_bottleneck() {
+        let (bottleneck, secondary) = detect_bottleneck(&chain(60.0, 60.0, 60.0, 60.0, 45.0));
+        assert_eq!(bottleneck, Bottleneck::ClientUi);
+        assert_eq!(secondary, Bottleneck::None);
+    }
+
+    #[test]
+    fn classifies_network_bottleneck() {
+        let (bottleneck, secondary) = detect_bottleneck(&chain(60.0, 60.0, 30.0, 30.0, 30.0));
+        assert_eq!(bottleneck, Bottleneck::Network);
+        assert_eq!(secondary, Bottleneck::None);
+    }
+
+    #[test]
+    fn ui_upload_cap_is_not_a_bottleneck() {
+        // 解码 120fps，但 UI 预算只允许 60fps：这是有意限速，不是瓶颈。
+        let (bottleneck, _) = detect_bottleneck(&chain(60.0, 60.0, 60.0, 120.0, 60.0));
+        assert_eq!(bottleneck, Bottleneck::None);
+    }
+
+    #[test]
+    fn healthy_chain_has_no_bottleneck() {
+        let (bottleneck, secondary) = detect_bottleneck(&chain(60.0, 60.0, 60.0, 60.0, 60.0));
+        assert_eq!(bottleneck, Bottleneck::None);
+        assert_eq!(secondary, Bottleneck::None);
     }
 }

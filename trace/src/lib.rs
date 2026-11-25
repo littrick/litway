@@ -49,11 +49,26 @@ pub fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// 只保留 litway 自身与显式 `litway.trace` 目标，过滤掉 calloop/GPUI
-/// 等依赖的高频 TRACE 日志（calloop 每个 timer tick 会打两条）。
+/// 只保留显式 `litway.trace` 事件，以及 litway 自身的 WARN/ERROR 日志。
+///
+/// 普通 debug/info 日志（如每个窗口的 `frame published`、`frame received`）
+/// 已经由显式 span 覆盖，写进 trace 只会和关键事件重复；高频 TRACE 日志
+/// 也会把 Perfetto 时间轴淹没。
 pub fn is_litway_target(metadata: &Metadata<'_>) -> bool {
     let target = metadata.target();
-    target == "litway.trace" || target.starts_with("litway_")
+    target == "litway.trace"
+        || (target.starts_with("litway_") && *metadata.level() <= tracing::Level::WARN)
+}
+
+/// 用 `window` + `serial` 生成跨进程的 Perfetto flow id。
+///
+/// 同一帧在 server/client 两端的 `app_publish`、`server_convert`、
+/// `server_encode`、`tcp_write_frame`、`network_s2c`、`client_decode`、
+/// `ui_display` 会共享同一个 flow id，Perfetto 据此画出流程箭头。
+pub(crate) fn flow_id_from_fields(fields: &str) -> Option<u64> {
+    let window = field_value(fields, "window")?.parse::<u64>().ok()?;
+    let serial = field_value(fields, "serial")?.parse::<u64>().ok()?;
+    (serial > 0).then_some((window << 32) | (serial & 0xffff_ffff))
 }
 
 /// 从 `k=v k=v` 形式的字段串里取一个值。
@@ -96,6 +111,7 @@ struct SpanInfo {
     name: String,
     track: u64,
     started: bool,
+    flow_id: Option<u64>,
 }
 
 struct Writer {
@@ -202,8 +218,15 @@ impl PerfettoLayer {
         self.emit(|writer| writer.track_descriptor(uuid, name));
     }
 
-    fn emit_track_event(&self, timestamp: u64, track: u64, kind: u64, name: Option<&str>) {
-        self.emit(|writer| writer.track_event(timestamp, track, kind, name));
+    fn emit_track_event(
+        &self,
+        timestamp: u64,
+        track: u64,
+        kind: u64,
+        name: Option<&str>,
+        flow_id: Option<u64>,
+    ) {
+        self.emit(|writer| writer.track_event(timestamp, track, kind, name, flow_id));
     }
 
     fn emit(&self, f: impl FnOnce(&mut Writer) -> io::Result<()>) {
@@ -227,6 +250,7 @@ where
         let mut fields = FieldText::default();
         attrs.record(&mut fields);
         ensure_window_field(&mut fields.0);
+        let flow_id = flow_id_from_fields(&fields.0);
         let mut name = attrs.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
@@ -239,6 +263,7 @@ where
                 name,
                 track,
                 started: false,
+                flow_id,
             },
         );
     }
@@ -254,9 +279,16 @@ where
         info.started = true;
         let track = info.track;
         let name = info.name.clone();
+        let flow_id = info.flow_id;
         drop(spans);
         // 只在首次 enter 时 begin；async span 反复 poll 不会产生重复 slice。
-        self.emit_track_event(self.timestamp(), track, TYPE_SLICE_BEGIN, Some(&name));
+        self.emit_track_event(
+            self.timestamp(),
+            track,
+            TYPE_SLICE_BEGIN,
+            Some(&name),
+            flow_id,
+        );
     }
 
     fn on_close(&self, id: Id, _ctx: Context<'_, S>) {
@@ -269,7 +301,7 @@ where
             && info.started
         {
             // end 不需要名字：Perfetto 按 track 的 slice 栈匹配最近一次 begin。
-            self.emit_track_event(self.timestamp(), info.track, TYPE_SLICE_END, None);
+            self.emit_track_event(self.timestamp(), info.track, TYPE_SLICE_END, None, None);
         }
     }
 
@@ -277,13 +309,14 @@ where
         let mut fields = FieldText::default();
         event.record(&mut fields);
         ensure_window_field(&mut fields.0);
+        let flow_id = flow_id_from_fields(&fields.0);
         let mut name = event.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
             name.push_str(&fields.0);
         }
         let track = self.track_for_current_thread();
-        self.emit_track_event(self.timestamp(), track, TYPE_INSTANT, Some(&name));
+        self.emit_track_event(self.timestamp(), track, TYPE_INSTANT, Some(&name), flow_id);
     }
 }
 
@@ -354,14 +387,9 @@ impl Writer {
         track: u64,
         kind: u64,
         name: Option<&str>,
+        flow_id: Option<u64>,
     ) -> io::Result<()> {
-        let mut event = Vec::new();
-        put_varint_field(&mut event, 9, kind);
-        put_varint_field(&mut event, 11, track);
-        put_str_field(&mut event, 22, "litway.trace");
-        if let Some(name) = name {
-            put_str_field(&mut event, 23, name);
-        }
+        let event = encode_track_event(kind, track, name, flow_id);
         self.write_packet(Some(timestamp), 11, &event)
     }
 }
@@ -401,13 +429,11 @@ pub(crate) fn encode_descriptor_packet(
     encode_packet(sequence_id, first_packet, None, 60, &descriptor)
 }
 
-pub(crate) fn encode_event_packet(
-    sequence_id: u32,
-    first_packet: &mut bool,
-    timestamp: u64,
-    track: u64,
+pub(crate) fn encode_track_event(
     kind: u64,
+    track: u64,
     name: Option<&str>,
+    flow_id: Option<u64>,
 ) -> Vec<u8> {
     let mut event = Vec::new();
     put_varint_field(&mut event, 9, kind);
@@ -416,6 +442,22 @@ pub(crate) fn encode_event_packet(
     if let Some(name) = name {
         put_str_field(&mut event, 23, name);
     }
+    if let Some(flow_id) = flow_id {
+        put_fixed64_field(&mut event, 47, flow_id);
+    }
+    event
+}
+
+pub(crate) fn encode_event_packet(
+    sequence_id: u32,
+    first_packet: &mut bool,
+    timestamp: u64,
+    track: u64,
+    kind: u64,
+    name: Option<&str>,
+    flow_id: Option<u64>,
+) -> Vec<u8> {
+    let event = encode_track_event(kind, track, name, flow_id);
     encode_packet(sequence_id, first_packet, Some(timestamp), 11, &event)
 }
 
@@ -436,6 +478,11 @@ fn put_bytes_field(buf: &mut Vec<u8>, field: u32, value: &[u8]) {
     put_varint(buf, (u64::from(field) << 3) | 2);
     put_varint(buf, value.len() as u64);
     buf.extend_from_slice(value);
+}
+
+fn put_fixed64_field(buf: &mut Vec<u8>, field: u32, value: u64) {
+    put_varint(buf, (u64::from(field) << 3) | 1);
+    buf.extend_from_slice(&value.to_le_bytes());
 }
 
 fn put_str_field(buf: &mut Vec<u8>, field: u32, value: &str) {
@@ -464,6 +511,7 @@ mod tests {
         kind: u64,
         track: u64,
         name: String,
+        flow_ids: Vec<u64>,
     }
 
     #[derive(Debug)]
@@ -559,6 +607,68 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[test]
+    fn exports_flow_ids_from_window_and_serial() {
+        use tracing_subscriber::filter::LevelFilter;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let path = temp_path("flow");
+        let layer = PerfettoLayer::new(&path).expect("create trace");
+        let subscriber = tracing_subscriber::registry().with(layer.with_filter(LevelFilter::TRACE));
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("server_encode", window = 3, serial = 7);
+            span.in_scope(|| tracing::info!(window = 3, serial = 7, "app_publish"));
+        });
+
+        let packets = parse_trace(&std::fs::read(&path).expect("read trace"));
+        let expected = (3u64 << 32) | 7;
+        let begin = packets
+            .iter()
+            .find_map(|packet| {
+                packet
+                    .event
+                    .as_ref()
+                    .filter(|event| event.kind == TYPE_SLICE_BEGIN)
+            })
+            .expect("begin event");
+        assert_eq!(begin.flow_ids, vec![expected]);
+        let instant = packets
+            .iter()
+            .find_map(|packet| {
+                packet
+                    .event
+                    .as_ref()
+                    .filter(|event| event.kind == TYPE_INSTANT)
+            })
+            .expect("instant event");
+        assert_eq!(instant.flow_ids, vec![expected]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn filter_keeps_explicit_trace_and_warnings_only() {
+        use tracing_subscriber::filter::FilterFn;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let path = temp_path("filter");
+        let layer = PerfettoLayer::new(&path).expect("create trace");
+        let subscriber = tracing_subscriber::registry()
+            .with(layer.with_filter(FilterFn::new(is_litway_target)));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "litway.trace", "keep_trace_debug");
+            tracing::debug!(target: "litway_client", "drop_client_debug");
+            tracing::warn!(target: "litway_client", "keep_client_warn");
+            tracing::warn!(target: "calloop", "drop_calloop_warn");
+        });
+
+        let text = String::from_utf8_lossy(&std::fs::read(&path).expect("read trace")).into_owned();
+        assert!(text.contains("keep_trace_debug"));
+        assert!(!text.contains("drop_client_debug"));
+        assert!(text.contains("keep_client_warn"));
+        assert!(!text.contains("drop_calloop_warn"));
+        let _ = std::fs::remove_file(path);
+    }
+
     fn parse_trace(bytes: &[u8]) -> Vec<ParsedPacket> {
         let mut packets = Vec::new();
         let mut pos = 0;
@@ -607,6 +717,7 @@ mod tests {
             kind: 0,
             track: 0,
             name: String::new(),
+            flow_ids: Vec::new(),
         };
         let mut pos = 0;
         while pos < bytes.len() {
@@ -617,6 +728,14 @@ mod tests {
                 (23, 2) => {
                     let value = read_len(bytes, &mut pos).expect("event name");
                     event.name = String::from_utf8_lossy(value).into_owned();
+                }
+                (47, 1) => {
+                    let end = pos.checked_add(8).expect("flow id end");
+                    let value = bytes.get(pos..end).expect("flow id bytes");
+                    event.flow_ids.push(u64::from_le_bytes(
+                        value.try_into().expect("flow id fixed64"),
+                    ));
+                    pos = end;
                 }
                 (_, _) => skip_value(bytes, &mut pos, wire).expect("skip event field"),
             }

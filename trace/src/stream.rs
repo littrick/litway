@@ -17,7 +17,7 @@ use tracing_subscriber::layer::Context;
 
 use crate::{
     FieldText, TYPE_INSTANT, TYPE_SLICE_BEGIN, TYPE_SLICE_END, encode_descriptor_packet,
-    encode_event_packet, ensure_window_field, now_ns,
+    encode_event_packet, ensure_window_field, flow_id_from_fields, now_ns,
 };
 
 const BATCH_BYTES: usize = 16 * 1024;
@@ -66,6 +66,7 @@ struct SpanInfo {
     name: String,
     track: u64,
     started: bool,
+    flow_id: Option<u64>,
 }
 
 impl TraceStreamLayer {
@@ -187,7 +188,14 @@ impl Inner {
         uuid
     }
 
-    fn emit_event(&self, timestamp: u64, track: u64, kind: u64, name: Option<&str>) {
+    fn emit_event(
+        &self,
+        timestamp: u64,
+        track: u64,
+        kind: u64,
+        name: Option<&str>,
+        flow_id: Option<u64>,
+    ) {
         let batch = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.broken {
@@ -200,6 +208,7 @@ impl Inner {
                 track,
                 kind,
                 name,
+                flow_id,
             );
             state.batch.extend_from_slice(&packet);
             take_batch(&mut state)
@@ -236,6 +245,7 @@ where
         let mut fields = FieldText::default();
         attrs.record(&mut fields);
         ensure_window_field(&mut fields.0);
+        let flow_id = flow_id_from_fields(&fields.0);
         let mut name = attrs.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
@@ -253,6 +263,7 @@ where
                     name,
                     track,
                     started: false,
+                    flow_id,
                 },
             );
     }
@@ -271,9 +282,15 @@ where
         info.started = true;
         let track = info.track;
         let name = info.name.clone();
+        let flow_id = info.flow_id;
         drop(state);
-        self.inner
-            .emit_event(self.inner.timestamp(), track, TYPE_SLICE_BEGIN, Some(&name));
+        self.inner.emit_event(
+            self.inner.timestamp(),
+            track,
+            TYPE_SLICE_BEGIN,
+            Some(&name),
+            flow_id,
+        );
     }
 
     fn on_close(&self, id: Id, _ctx: Context<'_, S>) {
@@ -291,7 +308,7 @@ where
             && info.started
         {
             self.inner
-                .emit_event(self.inner.timestamp(), info.track, TYPE_SLICE_END, None);
+                .emit_event(self.inner.timestamp(), info.track, TYPE_SLICE_END, None, None);
         }
     }
 
@@ -302,6 +319,7 @@ where
         let mut fields = FieldText::default();
         event.record(&mut fields);
         ensure_window_field(&mut fields.0);
+        let flow_id = flow_id_from_fields(&fields.0);
         let mut name = event.metadata().name().to_owned();
         if !fields.0.is_empty() {
             name.push(' ');
@@ -309,7 +327,7 @@ where
         }
         let track = self.inner.track_for_current_thread();
         self.inner
-            .emit_event(self.inner.timestamp(), track, TYPE_INSTANT, Some(&name));
+            .emit_event(self.inner.timestamp(), track, TYPE_INSTANT, Some(&name), flow_id);
     }
 }
 

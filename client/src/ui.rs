@@ -14,9 +14,9 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations, WindowHandle,
     WindowOptions, canvas, div, img, point, prelude::*, px, rgb, rgba, size,
 };
-use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId, format_latency, format_rate};
+use litway_protocol::{ClientMsg, WindowId, format_latency, format_rate};
 
-use crate::store::{ClientState, WindowRequest, WindowSlot};
+use crate::store::{ClientState, PreparedFrame, WindowRequest, WindowSlot};
 
 /// 标题栏字号；标题栏高度以它为基准，改字号时整体等比变化。
 const HEADER_FONT_SIZE: f32 = 14.0;
@@ -325,7 +325,11 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                     }
                 }
 
-                gpui::Timer::after(Duration::from_millis(16)).await;
+                // 帧/状态到达时立即刷新；没有事件时每 250ms 刷新 HUD。
+                tokio::select! {
+                    _ = state.changed() => {}
+                    _ = gpui::Timer::after(Duration::from_millis(250)) => {}
+                }
             }
         })
         .detach();
@@ -498,10 +502,10 @@ impl WindowView {
             self.server_size_pending = true;
         }
         self.size = slot_size;
-        let Some(frame) = slot.latest.load_full() else {
+        let Some(serial) = slot.prepared_serial() else {
             return title_changed;
         };
-        if frame.meta.serial == self.serial {
+        if serial == self.serial {
             return title_changed;
         }
         let now = Instant::now();
@@ -517,16 +521,25 @@ impl WindowView {
         if window.is_some() && now.duration_since(self.last_upload) < min_interval {
             return title_changed;
         }
+        let Some(prepared) = slot.take_prepared() else {
+            return title_changed;
+        };
+        if prepared.serial == self.serial {
+            return title_changed;
+        }
+        let serial = prepared.serial;
+        let width = prepared.width;
+        let height = prepared.height;
         self.last_upload = now;
         let span = tracing::trace_span!(
             target: "litway.trace",
             "frame_image",
             window = self.window,
-            serial = frame.meta.serial,
-            width = frame.meta.width,
-            height = frame.meta.height
+            serial,
+            width,
+            height
         );
-        let image = span.in_scope(|| frame_image(&frame));
+        let image = span.in_scope(|| frame_image(prepared));
         let Some(image) = image else {
             return title_changed;
         };
@@ -547,12 +560,12 @@ impl WindowView {
         }
         tracing::debug!(
             window = self.window,
-            serial = frame.meta.serial,
-            width = frame.meta.width,
-            height = frame.meta.height,
+            serial,
+            width,
+            height,
             "created RenderImage"
         );
-        self.serial = frame.meta.serial;
+        self.serial = serial;
         self.image = Some(image);
         if let Some(slot) = self.state.window(self.window) {
             slot.record_rendered();
@@ -581,7 +594,7 @@ impl WindowView {
         let submit_us = window_metrics
             .map(|metrics| metrics.encode_submit_us_avg)
             .unwrap_or(0);
-        let ui_fps = self.state.ui_fps();
+        let render_fps = slot.as_ref().map(|slot| slot.render_fps()).unwrap_or(0.0);
 
         let millis = |us: u64| {
             if us == 0 {
@@ -621,7 +634,7 @@ impl WindowView {
                 millis(decode_us),
                 (decode_us > 0).then_some(decode_us as f64 / 1000.0),
             ),
-            ("UI loop", fps_text(ui_fps), interval(ui_fps)),
+            ("UI render", fps_text(render_fps), interval(render_fps)),
         ];
         let (bottleneck, secondary) = bottleneck_indices(rows.iter().map(|(_, _, metric)| *metric));
         let mut lines = Vec::with_capacity(rows.len() + 1);
@@ -1634,35 +1647,17 @@ fn window_title(window: WindowId, slot: &WindowSlot) -> SharedString {
     name.into()
 }
 
-/// 把私有协议的紧凑像素转换成 GPUI 需要的 BGRA `RenderImage`。
-fn frame_image(frame: &Frame) -> Option<Arc<RenderImage>> {
-    let width = frame.meta.width;
-    let height = frame.meta.height;
-    let expected = width as usize * height as usize * 4;
-    if width == 0 || height == 0 || frame.pixels.len() != expected {
-        return None;
-    }
-
-    let mut bgra = Vec::with_capacity(expected);
-    for pixel in frame.pixels.as_chunks::<4>().0 {
-        match frame.meta.format {
-            PixelFormat::Xrgb8888 => bgra.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]),
-            PixelFormat::Argb8888 => bgra.extend_from_slice(&pixel[0..4]),
-            PixelFormat::Xbgr8888 => bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]),
-            PixelFormat::Abgr8888 => {
-                bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]])
-            }
-        }
-    }
-
-    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
+/// 把已经转换好的 BGRA 像素包装成 GPUI `RenderImage`；像素转换已在
+/// 解码/网络线程完成，这里只做所有权转移和图像对象构造。
+fn frame_image(prepared: PreparedFrame) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(prepared.width, prepared.height, prepared.bgra)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use litway_protocol::AppId;
+    use litway_protocol::{AppId, Frame, PixelFormat};
 
     #[test]
     fn maps_punctuation_keys() {
@@ -1701,7 +1696,8 @@ mod tests {
             },
             pixels: vec![1, 2, 3, 0].into(),
         };
-        let image = frame_image(&frame).expect("image");
+        let prepared = PreparedFrame::from_frame(&frame).expect("prepared");
+        let image = frame_image(prepared).expect("image");
         let bytes = image.as_bytes(0).expect("frame bytes");
         assert_eq!(bytes, &[1, 2, 3, 255]);
     }

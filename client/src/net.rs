@@ -127,8 +127,12 @@ fn store_frame(state: &ClientState, frame: Arc<Frame>) {
             )
         });
         window.record_received(frame.meta.serial);
+        if let Some(prepared) = crate::store::PreparedFrame::from_frame(&frame) {
+            window.store_prepared(prepared);
+        }
         window.latest.store(Some(frame));
     }
+    state.notify_change();
 }
 
 /// 持续读取 server 推送，更新本地 AppStore；连接关闭时返回 `Ok(())`。
@@ -157,6 +161,15 @@ where
         match framed.kind {
             KIND_CONTROL => {
                 let msg: ServerMsg = decode_control(&framed.body).context("bad control message")?;
+                if !matches!(
+                    &msg,
+                    ServerMsg::FrameSent { .. }
+                        | ServerMsg::Pong { .. }
+                        | ServerMsg::TraceChunk { .. }
+                        | ServerMsg::Welcome { .. }
+                ) {
+                    state.notify_change();
+                }
                 match msg {
                     ServerMsg::AppOpened { app } => {
                         state.open(app);

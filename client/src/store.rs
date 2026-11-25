@@ -11,7 +11,9 @@ use std::time::Instant;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 
-use litway_protocol::{AppConfig, AppId, AppMeta, ClientMsg, Frame, Metrics, Traffic, WindowId};
+use litway_protocol::{
+    AppConfig, AppId, AppMeta, ClientMsg, Frame, Metrics, PixelFormat, Traffic, WindowId,
+};
 
 #[derive(Debug)]
 pub struct AppSlot {
@@ -45,6 +47,48 @@ pub enum WindowRequest {
 }
 
 /// 单个 toplevel 窗口在 client 侧的状态。
+/// 已转换好的窗口帧；像素转换在解码/网络线程完成，UI 线程只创建
+/// `RenderImage`，避免占用 GPUI 主循环。
+#[derive(Debug)]
+pub struct PreparedFrame {
+    pub serial: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl PreparedFrame {
+    pub fn from_frame(frame: &Frame) -> Option<Self> {
+        let width = frame.meta.width;
+        let height = frame.meta.height;
+        let expected = width as usize * height as usize * 4;
+        if width == 0 || height == 0 || frame.pixels.len() != expected {
+            return None;
+        }
+        let mut bgra = Vec::with_capacity(expected);
+        for pixel in frame.pixels.as_chunks::<4>().0 {
+            match frame.meta.format {
+                PixelFormat::Xrgb8888 => {
+                    bgra.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255])
+                }
+                PixelFormat::Argb8888 => bgra.extend_from_slice(&pixel[0..4]),
+                PixelFormat::Xbgr8888 => {
+                    bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255])
+                }
+                PixelFormat::Abgr8888 => {
+                    bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]])
+                }
+            }
+        }
+        Some(Self {
+            serial: frame.meta.serial,
+            width,
+            height,
+            bgra,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct WindowSlot {
     pub app: AppId,
@@ -53,6 +97,9 @@ pub struct WindowSlot {
     pub height: AtomicU32,
     pub fps: AtomicU16,
     pub latest: ArcSwapOption<Frame>,
+    /// 最新一帧已转换的 BGRA 像素，等待 UI 线程取走。
+    prepared: Mutex<Option<PreparedFrame>>,
+    render_times: Mutex<VecDeque<Instant>>,
     received: AtomicU64,
     rendered: AtomicU64,
     dropped: AtomicU64,
@@ -73,6 +120,8 @@ impl WindowSlot {
             height: AtomicU32::new(height),
             fps: AtomicU16::new(0),
             latest: ArcSwapOption::empty(),
+            prepared: Mutex::new(None),
+            render_times: Mutex::new(VecDeque::new()),
             received: AtomicU64::new(0),
             rendered: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -123,10 +172,35 @@ impl WindowSlot {
 
     pub fn record_rendered(&self) {
         self.rendered.fetch_add(1, Ordering::Relaxed);
+        push_tick(&self.render_times);
         if let Some(at) = *self.received_at.lock().expect("received_at poisoned") {
             self.render_us
                 .store(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+    }
+
+    /// 最近 2 秒该窗口实际创建 RenderImage 的频率。
+    pub fn render_fps(&self) -> f32 {
+        tick_fps(&self.render_times)
+    }
+
+    pub fn store_prepared(&self, prepared: PreparedFrame) {
+        *self.prepared.lock().expect("prepared frame poisoned") = Some(prepared);
+    }
+
+    pub fn prepared_serial(&self) -> Option<u64> {
+        self.prepared
+            .lock()
+            .expect("prepared frame poisoned")
+            .as_ref()
+            .map(|prepared| prepared.serial)
+    }
+
+    pub fn take_prepared(&self) -> Option<PreparedFrame> {
+        self.prepared
+            .lock()
+            .expect("prepared frame poisoned")
+            .take()
     }
 
     pub fn record_decode(&self, us: u64) {
@@ -158,6 +232,39 @@ impl WindowSlot {
         self.width.store(width, Ordering::Relaxed);
         self.height.store(height, Ordering::Relaxed);
         self.fps.store(fps, Ordering::Relaxed);
+    }
+}
+
+fn push_tick(ticks: &Mutex<VecDeque<Instant>>) {
+    let mut ticks = ticks.lock().expect("tick queue poisoned");
+    let now = Instant::now();
+    ticks.push_back(now);
+    let cutoff = now - std::time::Duration::from_secs(2);
+    while ticks.front().is_some_and(|at| *at < cutoff) {
+        ticks.pop_front();
+    }
+    while ticks.len() > 512 {
+        ticks.pop_front();
+    }
+}
+
+fn tick_fps(ticks: &Mutex<VecDeque<Instant>>) -> f32 {
+    let mut ticks = ticks.lock().expect("tick queue poisoned");
+    let now = Instant::now();
+    let cutoff = now - std::time::Duration::from_secs(2);
+    ticks.retain(|at| *at >= cutoff);
+    if ticks.len() < 2 {
+        return 0.0;
+    }
+    let span = ticks
+        .back()
+        .expect("ticks not empty")
+        .duration_since(*ticks.front().expect("ticks not empty"))
+        .as_secs_f32();
+    if span <= 0.0 {
+        0.0
+    } else {
+        (ticks.len() - 1) as f32 / span
     }
 }
 
@@ -222,6 +329,7 @@ pub struct ClientState {
     traffic_epoch: AtomicU64,
     metrics: ArcSwap<Metrics>,
     ui_ticks: Mutex<VecDeque<Instant>>,
+    change: tokio::sync::Notify,
 }
 
 impl Default for ClientState {
@@ -250,6 +358,7 @@ impl Default for ClientState {
             traffic_epoch: AtomicU64::new(0),
             metrics: ArcSwap::from_pointee(Metrics::default()),
             ui_ticks: Mutex::new(VecDeque::new()),
+            change: tokio::sync::Notify::new(),
         }
     }
 }
@@ -480,6 +589,14 @@ impl ClientState {
         !self.trace_started.swap(true, Ordering::AcqRel)
     }
 
+    pub fn notify_change(&self) {
+        self.change.notify_one();
+    }
+
+    pub async fn changed(&self) {
+        self.change.notified().await;
+    }
+
     pub fn record_ui_tick(&self) {
         let mut ticks = self.ui_ticks.lock().expect("ui ticks poisoned");
         let now = Instant::now();
@@ -620,6 +737,10 @@ mod tests {
         slot.record_network(400);
         slot.record_network(600);
         assert_eq!(slot.network_avg_us(), 500);
+        slot.record_rendered();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        slot.record_rendered();
+        assert!(slot.render_fps() > 0.0);
     }
 
     #[test]

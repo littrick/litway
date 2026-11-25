@@ -1276,6 +1276,7 @@ where
                 drop(writer);
                 if let Some(window) = window {
                     window.metrics.record_write();
+                    window.metrics.record_output(0, 0);
                 }
             }
             #[cfg(not(target_env = "musl"))]
@@ -1323,6 +1324,9 @@ where
                     drop(writer);
                     if let Some(window) = window {
                         window.metrics.record_write();
+                        window
+                            .metrics
+                            .record_output(packet.prepare_us, packet.submit_us);
                     }
                 } else {
                     // 编码器跳帧或输入无效：直接丢弃，绝不回退 raw。

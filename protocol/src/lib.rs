@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
 /// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk；
 /// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent。
-pub const PROTOCOL_VERSION: u16 = 23;
+pub const PROTOCOL_VERSION: u16 = 24;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -415,6 +415,14 @@ pub struct WindowMetrics {
     pub encode_prepare_us_avg: u64,
     /// 2 秒窗口内 server GPU 上传/编码平均耗时（微秒）。
     pub encode_submit_us_avg: u64,
+    /// 累计 server 已输出（编码完成或 raw 写出）的帧数，用于计算输出速率。
+    pub frames_encoded: u64,
+    /// 累计编码线程忙碌时间（prepare + submit，微秒）。
+    pub encode_busy_us: u64,
+    /// 最近 2 秒 server 编码输出 fps（milli）。raw 路径也计入。
+    pub encoded_fps_milli: u32,
+    /// 最近 2 秒编码线程忙碌比例（per mille，可超过 1000）。
+    pub encode_busy_pm: u32,
     /// client 已接收的帧数。
     pub client_received: u64,
     /// client 已创建 RenderImage 的帧数。

@@ -32,6 +32,10 @@ pub struct WindowMetricsCounters {
     pub frame_bytes: AtomicU64,
     pub coalesced: AtomicU64,
     pub publish_to_write_us: AtomicU64,
+    /// 已输出到 TCP 的帧数（H.264 编码完成 / raw 写出）。
+    pub frames_encoded: AtomicU64,
+    /// 编码线程累计忙碌时间（prepare + submit，微秒）。
+    pub encode_busy_us: AtomicU64,
     published_at: Mutex<Option<Instant>>,
     /// 最近 2 秒的 (时间, CPU 转换 us, GPU 上传/编码 us)。
     encode_timings: Mutex<VecDeque<(Instant, u64, u64)>>,
@@ -64,6 +68,17 @@ impl WindowMetricsCounters {
         while samples.len() > 512 {
             samples.pop_front();
         }
+    }
+
+    /// 记录一帧已输出（H.264 编码完成或 raw 写出）。
+    ///
+    /// `prepare_us`/`submit_us` 是这一帧占用的编码线程时间；raw 路径传 0。
+    /// 与 `record_encode_timing` 分开：timing 只维护 2 秒均值，本方法维护
+    /// 累计输出数和忙时间，用来计算吞吐与 busy 比例。
+    pub fn record_output(&self, prepare_us: u64, submit_us: u64) {
+        self.frames_encoded.fetch_add(1, Ordering::Relaxed);
+        self.encode_busy_us
+            .fetch_add(prepare_us.saturating_add(submit_us), Ordering::Relaxed);
     }
 
     /// 最近 2 秒的编码阶段平均耗时。
@@ -545,6 +560,8 @@ impl AppRegistry {
                 session.frame_bytes = session.frame_bytes.saturating_add(frame_bytes);
                 session.coalesced = session.coalesced.saturating_add(coalesced);
                 let (prepare_avg, submit_avg) = window.metrics.encode_averages();
+                let frames_encoded = window.metrics.frames_encoded.load(Ordering::Relaxed);
+                let encode_busy_us = window.metrics.encode_busy_us.load(Ordering::Relaxed);
                 app_metrics.windows.push(WindowMetrics {
                     window: window.id,
                     app: app.id,
@@ -564,6 +581,8 @@ impl AppRegistry {
                     publish_to_write_us: window.metrics.publish_to_write_us.load(Ordering::Relaxed),
                     encode_prepare_us_avg: prepare_avg,
                     encode_submit_us_avg: submit_avg,
+                    frames_encoded,
+                    encode_busy_us,
                     ..WindowMetrics::default()
                 });
             }

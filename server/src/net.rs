@@ -1263,6 +1263,16 @@ where
                     .instrument(span)
                     .await
                     .map_err(io_err)?;
+                write_control(
+                    &mut *writer,
+                    &ServerMsg::FrameSent {
+                        window: meta.window,
+                        serial: meta.serial,
+                        server_ns: litway_trace::now_ns(),
+                    },
+                )
+                .await
+                .map_err(io_err)?;
                 drop(writer);
                 if let Some(window) = window {
                     window.metrics.record_write();
@@ -1281,6 +1291,11 @@ where
                     registry.fallback_video_encoder();
                 }
                 if let Some(packet) = encoded {
+                    if let Some(window) = &window {
+                        window
+                            .metrics
+                            .record_encode_timing(packet.prepare_us, packet.submit_us);
+                    }
                     let encoded =
                         encoded_meta(&meta, packet.width, packet.height, packet.data.len());
                     let mut writer = writer.lock().await;
@@ -1295,6 +1310,16 @@ where
                         .instrument(span)
                         .await
                         .map_err(io_err)?;
+                    write_control(
+                        &mut *writer,
+                        &ServerMsg::FrameSent {
+                            window: encoded.window,
+                            serial: encoded.serial,
+                            server_ns: litway_trace::now_ns(),
+                        },
+                    )
+                    .await
+                    .map_err(io_err)?;
                     drop(writer);
                     if let Some(window) = window {
                         window.metrics.record_write();

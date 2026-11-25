@@ -2,7 +2,7 @@
 //!
 //! Wayland 线程写、TCP task 读；这里只放可廉价克隆的句柄，像素数据在 `Arc` 后面。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -33,6 +33,8 @@ pub struct WindowMetricsCounters {
     pub coalesced: AtomicU64,
     pub publish_to_write_us: AtomicU64,
     published_at: Mutex<Option<Instant>>,
+    /// 最近 2 秒的 (时间, CPU 转换 us, GPU 上传/编码 us)。
+    encode_timings: Mutex<VecDeque<(Instant, u64, u64)>>,
 }
 
 impl WindowMetricsCounters {
@@ -51,6 +53,34 @@ impl WindowMetricsCounters {
             self.publish_to_write_us
                 .store(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+    }
+
+    pub fn record_encode_timing(&self, prepare_us: u64, submit_us: u64) {
+        let mut samples = self
+            .encode_timings
+            .lock()
+            .expect("window encode timings poisoned");
+        samples.push_back((Instant::now(), prepare_us, submit_us));
+        while samples.len() > 512 {
+            samples.pop_front();
+        }
+    }
+
+    /// 最近 2 秒的编码阶段平均耗时。
+    pub fn encode_averages(&self) -> (u64, u64) {
+        let cutoff = Instant::now() - std::time::Duration::from_secs(2);
+        let mut samples = self
+            .encode_timings
+            .lock()
+            .expect("window encode timings poisoned");
+        samples.retain(|(at, _, _)| *at > cutoff);
+        if samples.is_empty() {
+            return (0, 0);
+        }
+        let count = samples.len() as u64;
+        let prepare = samples.iter().map(|(_, prepare, _)| prepare).sum::<u64>();
+        let submit = samples.iter().map(|(_, _, submit)| submit).sum::<u64>();
+        (prepare / count, submit / count)
     }
 }
 
@@ -514,6 +544,7 @@ impl AppRegistry {
                     session.frames_published.saturating_add(frames_published);
                 session.frame_bytes = session.frame_bytes.saturating_add(frame_bytes);
                 session.coalesced = session.coalesced.saturating_add(coalesced);
+                let (prepare_avg, submit_avg) = window.metrics.encode_averages();
                 app_metrics.windows.push(WindowMetrics {
                     window: window.id,
                     app: app.id,
@@ -531,6 +562,8 @@ impl AppRegistry {
                     frame_bytes,
                     coalesced,
                     publish_to_write_us: window.metrics.publish_to_write_us.load(Ordering::Relaxed),
+                    encode_prepare_us_avg: prepare_avg,
+                    encode_submit_us_avg: submit_avg,
                     ..WindowMetrics::default()
                 });
             }
@@ -618,5 +651,30 @@ mod tests {
             .find(|session| session.session == 7)
             .expect("session metrics");
         assert_eq!(session.latency_us, 1234);
+    }
+
+    #[test]
+    fn metrics_snapshot_includes_encode_averages() {
+        let registry = AppRegistry::new();
+        let app = registry.add(
+            1,
+            AppConfig {
+                width: 10,
+                height: 10,
+                fps: 30,
+            },
+        );
+        let window = app.add_window(9);
+        window.metrics.record_encode_timing(1_000, 2_000);
+        window.metrics.record_encode_timing(3_000, 4_000);
+        let metrics = registry.metrics_snapshot();
+        let window = metrics
+            .apps
+            .iter()
+            .flat_map(|app| app.windows.iter())
+            .find(|window| window.window == 9)
+            .expect("window metrics");
+        assert_eq!(window.encode_prepare_us_avg, 2_000);
+        assert_eq!(window.encode_submit_us_avg, 3_000);
     }
 }

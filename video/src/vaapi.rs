@@ -113,6 +113,8 @@ impl VaapiEncoder {
                                 height,
                                 data: au.data,
                                 keyframe: au.is_idr,
+                                prepare_us: 0,
+                                submit_us: 0,
                             })
                         })
                         .map_err(|error| error.to_string());
@@ -209,8 +211,10 @@ impl VideoEncoder for VaapiEncoder {
             return None;
         }
         match reply_rx.recv() {
-            Ok(Ok(Some(packet))) => {
+            Ok(Ok(Some(mut packet))) => {
                 let submit_ms = submit_started.elapsed().as_secs_f64() * 1000.0;
+                packet.prepare_us = (prepare_ms * 1000.0) as u64;
+                packet.submit_us = (submit_ms * 1000.0) as u64;
                 tracing::trace!(
                     target: "litway.trace",
                     backend = "vaapi",

@@ -12,7 +12,7 @@ use gpui::{
     KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
     Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta, ScrollWheelEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations, WindowHandle,
-    WindowOptions, canvas, div, img, point, prelude::*, px, rgb, size,
+    WindowOptions, canvas, div, img, point, prelude::*, px, rgb, rgba, size,
 };
 use litway_protocol::{ClientMsg, Frame, PixelFormat, WindowId, format_latency, format_rate};
 
@@ -97,6 +97,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
             loop {
                 let current = state.windows();
+                state.record_ui_tick();
                 tracing::trace!(
                     target: "litway.trace",
                     windows = windows.len(),
@@ -390,6 +391,8 @@ struct WindowView {
     settle_until: Instant,
     last_fullscreen: bool,
     last_maximized: bool,
+    /// HUD 文本刷新节流。
+    last_hud_at: Instant,
 }
 
 impl WindowView {
@@ -426,6 +429,7 @@ impl WindowView {
             settle_until: Instant::now(),
             last_fullscreen: false,
             last_maximized: false,
+            last_hud_at: Instant::now(),
         };
         // 首帧不受预算限制；否则窗口打开后会先空白 100ms。
         view.refresh(None, Duration::ZERO);
@@ -507,16 +511,73 @@ impl WindowView {
         true
     }
 
-    /// 流量/RTT 更新时触发重绘；画面静止时标题栏也能刷新。
+    /// HUD 的 2 秒平均指标；server 数据来自周期 Metrics，client 数据来自
+    /// WindowSlot 滚动样本。
+    fn hud_lines(&self) -> Vec<SharedString> {
+        let slot = self.state.window(self.window);
+        let decode_us = slot.as_ref().map(|slot| slot.decode_avg_us()).unwrap_or(0);
+        let network_us = slot.as_ref().map(|slot| slot.network_avg_us()).unwrap_or(0);
+        let metrics = self.state.metrics();
+        let window_metrics = metrics
+            .apps
+            .iter()
+            .flat_map(|app| app.windows.iter())
+            .find(|metrics| metrics.window == self.window);
+        let app_fps = window_metrics
+            .map(|metrics| metrics.fps_milli as f32 / 1000.0)
+            .unwrap_or(0.0);
+        let prepare_us = window_metrics
+            .map(|metrics| metrics.encode_prepare_us_avg)
+            .unwrap_or(0);
+        let submit_us = window_metrics
+            .map(|metrics| metrics.encode_submit_us_avg)
+            .unwrap_or(0);
+        let ui_fps = self.state.ui_fps();
+
+        let millis = |us: u64| {
+            if us == 0 {
+                "-".to_string()
+            } else {
+                format!("{:.1} ms", us as f64 / 1000.0)
+            }
+        };
+        let fps = |fps: f32| {
+            if fps <= 0.0 {
+                "-".to_string()
+            } else {
+                format!("{fps:.1} fps")
+            }
+        };
+        vec![
+            format!(
+                "window {} · app {}",
+                self.window,
+                slot.as_ref().map(|slot| slot.app).unwrap_or(0)
+            )
+            .into(),
+            format!("APP render      {}", fps(app_fps)).into(),
+            format!("server convert  {}", millis(prepare_us)).into(),
+            format!("server encode   {}", millis(submit_us)).into(),
+            format!("network S→C     {}", millis(network_us)).into(),
+            format!("client decode   {}", millis(decode_us)).into(),
+            format!("UI loop         {}", fps(ui_fps)).into(),
+        ]
+    }
+
+    /// 流量/RTT/HUD 更新时触发重绘；画面静止时标题栏和 HUD 也能刷新。
     fn refresh_meta(&mut self) -> bool {
         let epoch = self.state.traffic_epoch();
         let rtt = self.state.rtt_us();
-        if epoch == self.last_traffic_epoch && rtt == self.last_rtt_us {
-            return false;
+        let traffic_changed = epoch != self.last_traffic_epoch || rtt != self.last_rtt_us;
+        if traffic_changed {
+            self.last_traffic_epoch = epoch;
+            self.last_rtt_us = rtt;
         }
-        self.last_traffic_epoch = epoch;
-        self.last_rtt_us = rtt;
-        true
+        let hud_due = self.last_hud_at.elapsed() >= Duration::from_millis(250);
+        if hud_due {
+            self.last_hud_at = Instant::now();
+        }
+        traffic_changed || hud_due
     }
 
     fn apply_size(&mut self, window: &mut Window) -> bool {
@@ -806,6 +867,7 @@ impl WindowView {
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let image = self.image.clone();
+        let hud = self.hud_lines();
         let right_padding = header_right_padding(window);
         let action_state = self.state.clone();
         let action_window = self.window;
@@ -1013,6 +1075,22 @@ impl Render for WindowView {
                                     .child("waiting for the first frame")
                                     .into_any_element(),
                             }),
+                    )
+                    .child(
+                        div()
+                            .id("hud")
+                            .absolute()
+                            .top(px(8.))
+                            .left(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .p(px(8.))
+                            .rounded(px(4.))
+                            .bg(rgba(0x0000004d))
+                            .text_size(px(11.))
+                            .text_color(rgb(0xffffff))
+                            .children(hud.into_iter().map(|line| div().child(line))),
                     )
                     .child(
                         div()

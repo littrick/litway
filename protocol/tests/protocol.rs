@@ -156,6 +156,11 @@ fn server_msgs() -> Vec<ServerMsg> {
         ServerMsg::TraceChunk {
             data: vec![1, 2, 3, 4],
         },
+        ServerMsg::FrameSent {
+            window: 1,
+            serial: 2,
+            server_ns: 1_700_000_000_000_000_000,
+        },
     ]
 }
 

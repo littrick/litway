@@ -2,7 +2,7 @@
 //!
 //! reader 整帧替换 `ArcSwapOption`，截图/控制读取同一份 `Arc`，不会看到半帧。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering,
 };
@@ -59,6 +59,8 @@ pub struct WindowSlot {
     last_serial: AtomicU64,
     received_at: Mutex<Option<Instant>>,
     render_us: AtomicU64,
+    decode_samples: Mutex<VecDeque<(Instant, u64)>>,
+    network_samples: Mutex<VecDeque<(Instant, u64)>>,
     requests: Mutex<Vec<WindowRequest>>,
 }
 
@@ -77,6 +79,8 @@ impl WindowSlot {
             last_serial: AtomicU64::new(0),
             received_at: Mutex::new(None),
             render_us: AtomicU64::new(0),
+            decode_samples: Mutex::new(VecDeque::new()),
+            network_samples: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -125,6 +129,22 @@ impl WindowSlot {
         }
     }
 
+    pub fn record_decode(&self, us: u64) {
+        push_sample(&self.decode_samples, us);
+    }
+
+    pub fn record_network(&self, us: u64) {
+        push_sample(&self.network_samples, us);
+    }
+
+    pub fn decode_avg_us(&self) -> u64 {
+        sample_average(&self.decode_samples)
+    }
+
+    pub fn network_avg_us(&self) -> u64 {
+        sample_average(&self.network_samples)
+    }
+
     pub fn client_metrics(&self) -> (u64, u64, u64, u64) {
         (
             self.received.load(Ordering::Relaxed),
@@ -139,6 +159,30 @@ impl WindowSlot {
         self.height.store(height, Ordering::Relaxed);
         self.fps.store(fps, Ordering::Relaxed);
     }
+}
+
+fn push_sample(samples: &Mutex<VecDeque<(Instant, u64)>>, value: u64) {
+    let mut samples = samples.lock().expect("sample queue poisoned");
+    let now = Instant::now();
+    samples.push_back((now, value));
+    let cutoff = now - std::time::Duration::from_secs(2);
+    while samples.front().is_some_and(|(at, _)| *at < cutoff) {
+        samples.pop_front();
+    }
+    while samples.len() > 512 {
+        samples.pop_front();
+    }
+}
+
+fn sample_average(samples: &Mutex<VecDeque<(Instant, u64)>>) -> u64 {
+    let now = Instant::now();
+    let cutoff = now - std::time::Duration::from_secs(2);
+    let mut samples = samples.lock().expect("sample queue poisoned");
+    samples.retain(|(at, _)| *at >= cutoff);
+    if samples.is_empty() {
+        return 0;
+    }
+    samples.iter().map(|(_, value)| *value).sum::<u64>() / samples.len() as u64
 }
 
 /// 所有已知 app/window 的最新帧 + 最近一次流量快照。
@@ -177,6 +221,7 @@ pub struct ClientState {
     traffic: ArcSwap<Traffic>,
     traffic_epoch: AtomicU64,
     metrics: ArcSwap<Metrics>,
+    ui_ticks: Mutex<VecDeque<Instant>>,
 }
 
 impl Default for ClientState {
@@ -204,6 +249,7 @@ impl Default for ClientState {
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
             metrics: ArcSwap::from_pointee(Metrics::default()),
+            ui_ticks: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -434,6 +480,40 @@ impl ClientState {
         !self.trace_started.swap(true, Ordering::AcqRel)
     }
 
+    pub fn record_ui_tick(&self) {
+        let mut ticks = self.ui_ticks.lock().expect("ui ticks poisoned");
+        let now = Instant::now();
+        ticks.push_back(now);
+        let cutoff = now - std::time::Duration::from_secs(2);
+        while ticks.front().is_some_and(|at| *at < cutoff) {
+            ticks.pop_front();
+        }
+        while ticks.len() > 512 {
+            ticks.pop_front();
+        }
+    }
+
+    /// 最近 2 秒 client UI loop 的实际 tick 率。
+    pub fn ui_fps(&self) -> f32 {
+        let mut ticks = self.ui_ticks.lock().expect("ui ticks poisoned");
+        let now = Instant::now();
+        let cutoff = now - std::time::Duration::from_secs(2);
+        ticks.retain(|at| *at >= cutoff);
+        if ticks.len() < 2 {
+            return 0.0;
+        }
+        let span = ticks
+            .back()
+            .expect("ticks not empty")
+            .duration_since(*ticks.front().expect("ticks not empty"))
+            .as_secs_f32();
+        if span <= 0.0 {
+            0.0
+        } else {
+            (ticks.len() - 1) as f32 / span
+        }
+    }
+
     pub fn set_fps_cap(&self, fps: u16) {
         self.fps_cap.store(fps, Ordering::Relaxed);
     }
@@ -529,5 +609,25 @@ mod tests {
         state.begin_ping(3, 20_000);
         assert_eq!(state.note_pong(3, 20_100, 21_050, 21_060), Some(1_005));
         assert_eq!(state.clock_offset_ns(), 1_005);
+    }
+
+    #[test]
+    fn rolling_stage_averages_track_recent_samples() {
+        let slot = WindowSlot::new(7, None, 640, 480);
+        slot.record_decode(1_000);
+        slot.record_decode(3_000);
+        assert_eq!(slot.decode_avg_us(), 2_000);
+        slot.record_network(400);
+        slot.record_network(600);
+        assert_eq!(slot.network_avg_us(), 500);
+    }
+
+    #[test]
+    fn ui_fps_tracks_recent_ticks() {
+        let state = ClientState::new();
+        state.record_ui_tick();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        state.record_ui_tick();
+        assert!(state.ui_fps() > 0.0);
     }
 }

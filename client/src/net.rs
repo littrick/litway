@@ -93,6 +93,9 @@ fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<
                 ok = decoded.is_some(),
                 "h264_decoded"
             );
+            if let Some(window) = state.window(meta.window) {
+                window.record_decode(elapsed.as_micros() as u64);
+            }
             if elapsed > std::time::Duration::from_millis(30) {
                 tracing::debug!(
                     window = meta.window,
@@ -139,6 +142,9 @@ where
     let mut audio_decoder: Option<litway_protocol::opus::OpusDecoder> = None;
     let mut audio_chunks = 0u64;
     let mut last_audio = std::time::Instant::now();
+    // (window, serial) -> client 收到帧的 UNIX epoch ns，用于 FrameSent 网络耗时。
+    let mut frame_recv: std::collections::HashMap<(u64, u64), u64> =
+        std::collections::HashMap::new();
     loop {
         let framed = match read_framed(&mut stream, MAX_FRAME_BYTES).await {
             Ok(framed) => framed,
@@ -327,11 +333,31 @@ where
                             handle.append_raw(&data);
                         }
                     }
+                    ServerMsg::FrameSent {
+                        window,
+                        serial,
+                        server_ns,
+                    } => {
+                        if let Some(client_recv_ns) = frame_recv.remove(&(window, serial)) {
+                            let offset = i128::from(state.clock_offset_ns());
+                            let server_client_ns = i128::from(server_ns) - offset;
+                            let duration_ns = i128::from(client_recv_ns) - server_client_ns;
+                            if duration_ns >= 0
+                                && let Some(slot) = state.window(window)
+                            {
+                                slot.record_network((duration_ns / 1000) as u64);
+                            }
+                        }
+                    }
                     ServerMsg::Welcome { .. } => {}
                 }
             }
             KIND_FRAME => {
                 let (meta, pixels) = split_frame(&framed.body).context("bad frame")?;
+                frame_recv.insert((meta.window, meta.serial), litway_trace::now_ns());
+                if frame_recv.len() > 4096 {
+                    frame_recv.clear();
+                }
                 tracing::debug!(
                     app = meta.app,
                     window = meta.window,

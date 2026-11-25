@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 /// v4：新增 `kind=2` stdio 字节流；v5：Launch 增加 PTY/终端尺寸；
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
-/// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk。
-pub const PROTOCOL_VERSION: u16 = 22;
+/// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk；
+/// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent。
+pub const PROTOCOL_VERSION: u16 = 23;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -305,6 +306,12 @@ pub enum ServerMsg {
     TraceChunk {
         data: Vec<u8>,
     },
+    /// 一帧视频写完 TCP 的 server 时间，client 用来计算网络耗时。
+    FrameSent {
+        window: u64,
+        serial: u64,
+        server_ns: u64,
+    },
 }
 
 /// 以 B/KiB/MiB/GiB/TiB 自适应格式化字节数。
@@ -404,6 +411,10 @@ pub struct WindowMetrics {
     pub fps_milli: u32,
     /// 最近一帧从 publish 到写出 TCP 的耗时。
     pub publish_to_write_us: u64,
+    /// 2 秒窗口内 server CPU 像素转换平均耗时（微秒）。
+    pub encode_prepare_us_avg: u64,
+    /// 2 秒窗口内 server GPU 上传/编码平均耗时（微秒）。
+    pub encode_submit_us_avg: u64,
     /// client 已接收的帧数。
     pub client_received: u64,
     /// client 已创建 RenderImage 的帧数。

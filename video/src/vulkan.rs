@@ -108,6 +108,7 @@ impl VideoEncoder for VulkanEncoder {
             window = frame.window
         );
         let _guard = span.enter();
+        let prepare_started = std::time::Instant::now();
         let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
         else {
             tracing::warn!(
@@ -127,6 +128,8 @@ impl VideoEncoder for VulkanEncoder {
             height,
         );
         let yuv = rgba_to_i420(&rgba, width, height);
+        let prepare_us = prepare_started.elapsed().as_micros() as u64;
+        let submit_started = std::time::Instant::now();
 
         let slot = match self.encoder.input_slot() {
             Ok(slot) => slot,
@@ -174,6 +177,8 @@ impl VideoEncoder for VulkanEncoder {
             height,
             data: packet.data,
             keyframe,
+            prepare_us,
+            submit_us: submit_started.elapsed().as_micros() as u64,
         })
     }
 }

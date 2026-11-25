@@ -63,6 +63,7 @@ impl VideoEncoder for OpenH264Encoder {
             window = frame.window
         );
         let _guard = span.enter();
+        let prepare_started = std::time::Instant::now();
         let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
         else {
             tracing::warn!(
@@ -91,6 +92,8 @@ impl VideoEncoder for OpenH264Encoder {
         );
         let source = RgbaSliceU8::new(&rgba, (width as usize, height as usize));
         let yuv = YUVBuffer::from_rgba8_source(source);
+        let prepare_us = prepare_started.elapsed().as_micros() as u64;
+        let submit_started = std::time::Instant::now();
         if self.force_keyframe {
             self.encoder.force_intra_frame();
             self.force_keyframe = false;
@@ -122,6 +125,8 @@ impl VideoEncoder for OpenH264Encoder {
             height,
             data,
             keyframe,
+            prepare_us,
+            submit_us: submit_started.elapsed().as_micros() as u64,
         })
     }
 }

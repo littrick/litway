@@ -116,6 +116,10 @@ pub struct EncodedPacket {
     pub data: Vec<u8>,
     /// 是否 IDR/keyframe；client 可从此包开始解码。
     pub keyframe: bool,
+    /// CPU 像素转换（RGBA/NV12）耗时，微秒。
+    pub prepare_us: u64,
+    /// GPU 上传 + 编码耗时，微秒。
+    pub submit_us: u64,
 }
 
 /// server 每窗口持有一个编码器。

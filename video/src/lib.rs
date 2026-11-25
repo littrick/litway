@@ -107,6 +107,8 @@ pub struct EncodeFrame<'a> {
     pub format: PixelFormat,
     /// trace 里用于标识来源窗口；0 表示未知。
     pub window: u64,
+    /// 帧序号；trace 里与 publish/network/decode 等阶段关联。
+    pub serial: u64,
 }
 
 /// 编码后的 Annex B H.264 数据。
@@ -272,6 +274,7 @@ mod tests {
                 pixels: &pixels,
                 format: PixelFormat::Argb8888,
                 window: 0,
+                serial: 0,
             })
             .expect("encoded packet");
         assert_eq!((packet.width, packet.height), (64, 64));
@@ -299,6 +302,7 @@ mod tests {
             pixels: &pixels,
             format: PixelFormat::Argb8888,
             window: 0,
+            serial: 0,
         });
         assert_eq!(encoder.dimensions(), (32, 32));
     }

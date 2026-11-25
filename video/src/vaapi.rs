@@ -159,44 +159,57 @@ impl VideoEncoder for VaapiEncoder {
         if self.failed || (frame.width, frame.height) != (self.width, self.height) {
             return None;
         }
+        let prepare_started = std::time::Instant::now();
+        let (width, height, padded_width, padded_height, y, uv) = {
+            let span = tracing::trace_span!(
+                target: "litway.trace",
+                "server_convert",
+                backend = "vaapi",
+                window = frame.window,
+                serial = frame.serial,
+                width = frame.width,
+                height = frame.height
+            );
+            let _guard = span.enter();
+            let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
+            else {
+                tracing::warn!(
+                    width = frame.width,
+                    height = frame.height,
+                    ?frame.format,
+                    pixels = frame.pixels.len(),
+                    "invalid VA-API h264 input"
+                );
+                return None;
+            };
+            let (width, height) = even_dimensions(frame.width, frame.height);
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let rgba = crop_to_even(
+                &rgba,
+                frame.width as usize,
+                frame.height as usize,
+                width,
+                height,
+            );
+            let (padded_width, padded_height) = padded_dimensions(width, height);
+            let (y, uv) =
+                rgba_to_nv12_padded(&rgba, width, height, padded_width, padded_height);
+            (width, height, padded_width, padded_height, y, uv)
+        };
+        let prepare_us = prepare_started.elapsed().as_micros() as u64;
+        let submit_started = std::time::Instant::now();
         let span = tracing::trace_span!(
             target: "litway.trace",
-            "vaapi_encode",
+            "server_encode",
             backend = "vaapi",
-            width = frame.width,
-            height = frame.height,
-            format = ?frame.format,
-            pixels = frame.pixels.len(),
-            window = frame.window
+            window = frame.window,
+            serial = frame.serial,
+            width,
+            height
         );
         let _guard = span.enter();
-        let prepare_started = std::time::Instant::now();
-        let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
-        else {
-            tracing::warn!(
-                width = frame.width,
-                height = frame.height,
-                ?frame.format,
-                pixels = frame.pixels.len(),
-                "invalid VA-API h264 input"
-            );
-            return None;
-        };
-        let (width, height) = even_dimensions(frame.width, frame.height);
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let rgba = crop_to_even(
-            &rgba,
-            frame.width as usize,
-            frame.height as usize,
-            width,
-            height,
-        );
-        let (padded_width, padded_height) = padded_dimensions(width, height);
-        let (y, uv) = rgba_to_nv12_padded(&rgba, width, height, padded_width, padded_height);
-        let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
-        let submit_started = std::time::Instant::now();
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let job = Job {
@@ -212,27 +225,8 @@ impl VideoEncoder for VaapiEncoder {
         }
         match reply_rx.recv() {
             Ok(Ok(Some(mut packet))) => {
-                let submit_ms = submit_started.elapsed().as_secs_f64() * 1000.0;
-                packet.prepare_us = (prepare_ms * 1000.0) as u64;
-                packet.submit_us = (submit_ms * 1000.0) as u64;
-                tracing::trace!(
-                    target: "litway.trace",
-                    backend = "vaapi",
-                    bytes = packet.data.len(),
-                    keyframe = packet.keyframe,
-                    window = frame.window,
-                    prepare_ms,
-                    submit_ms,
-                    "vaapi_breakdown"
-                );
-                tracing::trace!(
-                    target: "litway.trace",
-                    backend = "vaapi",
-                    bytes = packet.data.len(),
-                    keyframe = packet.keyframe,
-                    window = frame.window,
-                    "h264_output"
-                );
+                packet.prepare_us = prepare_us;
+                packet.submit_us = submit_started.elapsed().as_micros() as u64;
                 Some(packet)
             }
             Ok(Ok(None)) => None,
@@ -305,6 +299,7 @@ mod tests {
                     pixels: &pixels,
                     format: litway_protocol::PixelFormat::Argb8888,
                     window: 0,
+                    serial: 0,
                 })
                 .expect("packet");
             assert_eq!((packet.width, packet.height), (width, height));
@@ -342,6 +337,7 @@ mod tests {
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
                 window: 0,
+                serial: 0,
             })
             .expect("packet");
         assert_eq!((packet.width, packet.height), (width, height));
@@ -375,6 +371,7 @@ mod tests {
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
                 window: 0,
+                serial: 0,
             }) {
                 packets += 1;
                 keyframes += u32::from(packet.keyframe);
@@ -412,6 +409,7 @@ mod tests {
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
                 window: 1,
+                serial: 0,
             })
             .expect("packet");
         // 对外仍报告原始尺寸；client 解码后裁剪补边。

@@ -338,6 +338,17 @@ pub(super) fn publish_pending(
         bytes = meta.pixel_len,
         "frame published"
     );
+    // HUD 的 APP publish 阶段；与 encode/network/decode 共享 flow id。
+    tracing::trace!(
+        target: "litway.trace",
+        app = state.app_id,
+        window = window_id,
+        serial = meta.serial,
+        width = meta.width,
+        height = meta.height,
+        bytes = meta.pixel_len,
+        "app_publish"
+    );
     window.metrics.record_publish(meta.pixel_len as u64);
     let frame = Arc::new(Frame {
         meta,

@@ -52,74 +52,81 @@ impl VideoEncoder for OpenH264Encoder {
     fn encode(&mut self, frame: EncodeFrame<'_>) -> Option<EncodedPacket> {
         self.width = frame.width;
         self.height = frame.height;
-        let span = tracing::trace_span!(
-            target: "litway.trace",
-            "h264_encode",
-            backend = "openh264",
-            width = frame.width,
-            height = frame.height,
-            format = ?frame.format,
-            pixels = frame.pixels.len(),
-            window = frame.window
-        );
-        let _guard = span.enter();
         let prepare_started = std::time::Instant::now();
-        let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
-        else {
-            tracing::warn!(
+        let (yuv, width, height) = {
+            let span = tracing::trace_span!(
+                target: "litway.trace",
+                "server_convert",
+                backend = "openh264",
+                window = frame.window,
+                serial = frame.serial,
                 width = frame.width,
-                height = frame.height,
-                ?frame.format,
-                pixels = frame.pixels.len(),
-                "invalid h264 input"
+                height = frame.height
             );
-            return None;
-        };
-        let (source_width, source_height) = (frame.width, frame.height);
-        let (width, height) = even_dimensions(frame.width, frame.height);
-        if width == 0 || height == 0 {
-            return None;
-        }
-        // source_* 是输入缓冲区的真实尺寸，必须保留奇数宽度；否则
-        // crop_to_even 会误以为无需裁剪，OpenH264 收到长度不符的 RGBA
-        // 会直接断言 panic（GPUI 窗口曾被配置成 1483 宽）。
-        let rgba = crop_to_even(
-            &rgba,
-            source_width as usize,
-            source_height as usize,
-            width,
-            height,
-        );
-        let source = RgbaSliceU8::new(&rgba, (width as usize, height as usize));
-        let yuv = YUVBuffer::from_rgba8_source(source);
-        let prepare_us = prepare_started.elapsed().as_micros() as u64;
-        let submit_started = std::time::Instant::now();
-        if self.force_keyframe {
-            self.encoder.force_intra_frame();
-            self.force_keyframe = false;
-        }
-        let stream = match self.encoder.encode(&yuv) {
-            Ok(stream) => stream,
-            Err(error) => {
-                tracing::warn!(?error, "openh264 encode failed; requesting keyframe");
-                self.force_keyframe = true;
+            let _guard = span.enter();
+            let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
+            else {
+                tracing::warn!(
+                    width = frame.width,
+                    height = frame.height,
+                    ?frame.format,
+                    pixels = frame.pixels.len(),
+                    "invalid h264 input"
+                );
+                return None;
+            };
+            let (source_width, source_height) = (frame.width, frame.height);
+            let (width, height) = even_dimensions(frame.width, frame.height);
+            if width == 0 || height == 0 {
                 return None;
             }
+            // source_* 是输入缓冲区的真实尺寸，必须保留奇数宽度；否则
+            // crop_to_even 会误以为无需裁剪，OpenH264 收到长度不符的 RGBA
+            // 会直接断言 panic（GPUI 窗口曾被配置成 1483 宽）。
+            let rgba = crop_to_even(
+                &rgba,
+                source_width as usize,
+                source_height as usize,
+                width,
+                height,
+            );
+            let source = RgbaSliceU8::new(&rgba, (width as usize, height as usize));
+            let yuv = YUVBuffer::from_rgba8_source(source);
+            (yuv, width, height)
         };
-        let keyframe = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
-        let data = stream.to_vec();
-        if data.is_empty() {
-            // 码率控制跳过了这一帧；调用方应丢弃，而不是发 raw 全帧。
-            return None;
-        }
-        tracing::trace!(
-            target: "litway.trace",
-            backend = "openh264",
-            bytes = data.len(),
-            keyframe,
-            window = frame.window,
-            "h264_output"
-        );
+        let prepare_us = prepare_started.elapsed().as_micros() as u64;
+        let submit_started = std::time::Instant::now();
+        let (data, keyframe) = {
+            let span = tracing::trace_span!(
+                target: "litway.trace",
+                "server_encode",
+                backend = "openh264",
+                window = frame.window,
+                serial = frame.serial,
+                width,
+                height
+            );
+            let _guard = span.enter();
+            if self.force_keyframe {
+                self.encoder.force_intra_frame();
+                self.force_keyframe = false;
+            }
+            let stream = match self.encoder.encode(&yuv) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    tracing::warn!(?error, "openh264 encode failed; requesting keyframe");
+                    self.force_keyframe = true;
+                    return None;
+                }
+            };
+            let keyframe = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
+            let data = stream.to_vec();
+            if data.is_empty() {
+                // 码率控制跳过了这一帧；调用方应丢弃，而不是发 raw 全帧。
+                return None;
+            }
+            (data, keyframe)
+        };
         Some(EncodedPacket {
             width,
             height,

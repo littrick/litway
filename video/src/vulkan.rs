@@ -97,39 +97,50 @@ impl VideoEncoder for VulkanEncoder {
         if width == 0 || height == 0 {
             return None;
         }
-        let span = tracing::trace_span!(
-            target: "litway.trace",
-            "vulkan_encode",
-            backend = "vulkan",
-            width = frame.width,
-            height = frame.height,
-            format = ?frame.format,
-            pixels = frame.pixels.len(),
-            window = frame.window
-        );
-        let _guard = span.enter();
         let prepare_started = std::time::Instant::now();
-        let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
-        else {
-            tracing::warn!(
+        let yuv = {
+            let span = tracing::trace_span!(
+                target: "litway.trace",
+                "server_convert",
+                backend = "vulkan",
+                window = frame.window,
+                serial = frame.serial,
                 width = frame.width,
-                height = frame.height,
-                ?frame.format,
-                pixels = frame.pixels.len(),
-                "invalid Vulkan h264 input"
+                height = frame.height
             );
-            return None;
+            let _guard = span.enter();
+            let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
+            else {
+                tracing::warn!(
+                    width = frame.width,
+                    height = frame.height,
+                    ?frame.format,
+                    pixels = frame.pixels.len(),
+                    "invalid Vulkan h264 input"
+                );
+                return None;
+            };
+            let rgba = crop_to_even(
+                &rgba,
+                frame.width as usize,
+                frame.height as usize,
+                width,
+                height,
+            );
+            rgba_to_i420(&rgba, width, height)
         };
-        let rgba = crop_to_even(
-            &rgba,
-            frame.width as usize,
-            frame.height as usize,
-            width,
-            height,
-        );
-        let yuv = rgba_to_i420(&rgba, width, height);
         let prepare_us = prepare_started.elapsed().as_micros() as u64;
         let submit_started = std::time::Instant::now();
+        let span = tracing::trace_span!(
+            target: "litway.trace",
+            "server_encode",
+            backend = "vulkan",
+            window = frame.window,
+            serial = frame.serial,
+            width,
+            height
+        );
+        let _guard = span.enter();
 
         let slot = match self.encoder.input_slot() {
             Ok(slot) => slot,
@@ -164,14 +175,6 @@ impl VideoEncoder for VulkanEncoder {
             return None;
         }
         let keyframe = packet.is_key_frame();
-        tracing::trace!(
-            target: "litway.trace",
-            backend = "vulkan",
-            bytes = packet.data.len(),
-            keyframe,
-            window = frame.window,
-            "h264_output"
-        );
         Some(EncodedPacket {
             width,
             height,
@@ -283,6 +286,7 @@ mod tests {
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
                 window: 0,
+                serial: 0,
             }) else {
                 continue;
             };

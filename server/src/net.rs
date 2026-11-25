@@ -1208,6 +1208,7 @@ fn queue_video_frame(
                     pixels: &pixels,
                     format: meta.format,
                     window: meta.window,
+                    serial: meta.serial,
                 });
                 (encoder, encoded)
             });
@@ -1257,7 +1258,8 @@ where
                     "tcp_write_frame",
                     window = meta.window,
                     serial = meta.serial,
-                    bytes = meta.pixel_len
+                    bytes = meta.pixel_len,
+                    keyframe = true
                 );
                 write_frame(&mut *writer, &meta, &pixels)
                     .instrument(span)
@@ -1305,7 +1307,8 @@ where
                         "tcp_write_frame",
                         window = encoded.window,
                         serial = encoded.serial,
-                        bytes = encoded.pixel_len
+                        bytes = encoded.pixel_len,
+                        keyframe = packet.keyframe
                     );
                     write_frame(&mut *writer, &encoded, &packet.data)
                         .instrument(span)

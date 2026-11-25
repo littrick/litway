@@ -520,10 +520,14 @@ impl ClientState {
     }
 
     pub fn remove_window(&self, window: WindowId) -> Option<Arc<WindowSlot>> {
+        // 服务端 WindowClosed 之后不能再把 closed 标记清掉：否则关闭窗口时
+        // 已经在途的帧/WindowOpened 会重新 open_window，UI 循环再创建一个
+        // 没有后续帧的静态窗口。窗口 ID 在本 session 内单调递增、不复用，
+        // 因此保留标记是安全的。
         self.closed_windows
             .lock()
             .expect("closed windows poisoned")
-            .remove(&window);
+            .insert(window);
         self.windows
             .write()
             .expect("client state poisoned")
@@ -545,6 +549,17 @@ impl ClientState {
     }
 
     pub fn remove_app_windows(&self, app: AppId) {
+        let removed: Vec<WindowId> = self
+            .windows
+            .read()
+            .expect("client state poisoned")
+            .iter()
+            .filter_map(|(id, slot)| (slot.app == app).then_some(*id))
+            .collect();
+        if !removed.is_empty() {
+            let mut closed = self.closed_windows.lock().expect("closed windows poisoned");
+            closed.extend(removed);
+        }
         self.windows
             .write()
             .expect("client state poisoned")
@@ -910,6 +925,38 @@ mod tests {
         slot.record_ui_work(1_000);
         slot.record_ui_work(3_000);
         assert_eq!(slot.ui_work_avg_us(), 2_000);
+    }
+
+    #[test]
+    fn server_close_keeps_window_closed() {
+        let state = ClientState::new();
+        state.open_window(7, 1, None, 640, 480);
+        state.mark_window_closed(7);
+        // 服务端 WindowClosed 只移除 slot，不能清掉 closed 标记。
+        state.remove_window(7);
+        assert!(state.window(7).is_none());
+        assert!(
+            state.is_window_closed(7),
+            "server WindowClosed must not clear the closed mark"
+        );
+        // 没有用户关闭、直接由服务端移除的窗口也应标记为关闭。
+        state.open_window(8, 1, None, 640, 480);
+        state.remove_window(8);
+        assert!(state.is_window_closed(8));
+    }
+
+    #[test]
+    fn app_close_marks_windows_closed() {
+        let state = ClientState::new();
+        state.open_window(1, 10, None, 640, 480);
+        state.open_window(2, 10, None, 640, 480);
+        state.open_window(3, 11, None, 640, 480);
+        state.remove_app_windows(10);
+        assert!(state.is_window_closed(1));
+        assert!(state.is_window_closed(2));
+        assert!(!state.is_window_closed(3));
+        assert!(state.window(1).is_none());
+        assert!(state.window(3).is_some());
     }
 
     #[test]

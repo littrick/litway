@@ -106,6 +106,11 @@ fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<
 
 /// 把一帧放入 app/window 的 latest 槽。
 fn store_frame(state: &ClientState, frame: Arc<Frame>) {
+    // 窗口已关闭后，server 在途的帧不能把 WindowSlot 重新建出来；否则 UI
+    // 循环会为这个 id 再开一个没有后续帧的静态窗口。
+    if frame.meta.window != 0 && state.is_window_closed(frame.meta.window) {
+        return;
+    }
     let slot = state.open(frame.meta.app);
     slot.latest.store(Some(frame.clone()));
     if frame.meta.window != 0 {
@@ -189,7 +194,10 @@ where
                         width,
                         height,
                     } => {
-                        state.open_window(window, app, title, width, height);
+                        // 用户已在本地点过关闭：忽略迟到的 WindowOpened。
+                        if !state.is_window_closed(window) {
+                            state.open_window(window, app, title, width, height);
+                        }
                     }
                     ServerMsg::WindowMeta { window, title } => {
                         if let Some(slot) = state.window(window) {
@@ -503,4 +511,38 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use litway_protocol::PixelFormat;
+
+    #[test]
+    fn late_frame_does_not_reopen_closed_window() {
+        let state = ClientState::new();
+        state.open_window(7, 1, None, 2, 2);
+        state.mark_window_closed(7);
+        state.remove_window(7);
+        let frame = Arc::new(Frame {
+            meta: FrameMeta {
+                app: 1,
+                window: 7,
+                serial: 1,
+                width: 2,
+                height: 2,
+                format: PixelFormat::Xrgb8888,
+                transform: 0,
+                scale: 1,
+                pixel_len: 16,
+                codec: FrameCodec::Raw,
+            },
+            pixels: vec![0u8; 16].into(),
+        });
+        store_frame(&state, frame);
+        assert!(
+            state.window(7).is_none(),
+            "a late frame must not recreate a closed window"
+        );
+    }
 }

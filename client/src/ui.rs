@@ -118,7 +118,13 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                 }
 
                 for (id, slot) in &current {
-                    if windows.contains_key(id) || state.is_window_closed(*id) {
+                    // current 是循环开始时的快照；server 可能已发 WindowClosed，
+                    // 不能只靠 closed 标记，必须确认 slot 仍然存在，否则会从
+                    // 旧快照重新打开一个没有后续帧的静态窗口。
+                    if windows.contains_key(id)
+                        || state.is_window_closed(*id)
+                        || state.window(*id).is_none()
+                    {
                         continue;
                     }
                     let id = *id;

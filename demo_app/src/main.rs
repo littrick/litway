@@ -38,7 +38,7 @@ const MAX_AMPLITUDE: f64 = 0.6;
 /// 音量条范围：-20 dB ~ 0 dB，滑条位置按 dB 线性分布。
 const MIN_VOLUME_DB: f32 = -20.0;
 const MAX_VOLUME_DB: f32 = 0.0;
-const DEFAULT_VOLUME_DB: f32 = -10.0;
+const DEFAULT_VOLUME_DB: f32 = -15.0;
 /// 音量条在窗口中的几何位置；鼠标事件是窗口坐标，用它换算音量。
 const SLIDER_LEFT: f32 = 20.0;
 const SLIDER_WIDTH: f32 = 320.0;
@@ -56,6 +56,11 @@ fn db_from_fraction(fraction: f32) -> f32 {
 /// dB → 滑条 0..=1 位置。
 fn volume_fraction(db: f32) -> f32 {
     ((db - MIN_VOLUME_DB) / (MAX_VOLUME_DB - MIN_VOLUME_DB)).clamp(0.0, 1.0)
+}
+
+/// 吸附到 1 dB 挡位；滑条只能得到 -20、-19、…、0 dB。
+fn quantize_db(db: f32) -> f32 {
+    db.round().clamp(MIN_VOLUME_DB, MAX_VOLUME_DB)
 }
 /// 每 0.5 秒换一个音符。
 const NOTES: [f64; 4] = [440.0, 554.37, 659.25, 880.0];
@@ -607,7 +612,7 @@ impl DemoView {
         let scale = self.hud_scale.max(f32::EPSILON);
         let x = f32::from(x);
         let fraction = ((x - SLIDER_LEFT * scale) / (SLIDER_WIDTH * scale)).clamp(0.0, 1.0);
-        let db = db_from_fraction(fraction);
+        let db = quantize_db(db_from_fraction(fraction));
         self.shared
             .volume_db
             .store(db.to_bits(), Ordering::Relaxed);
@@ -876,7 +881,7 @@ impl Render for DemoView {
                         width as u32, height as u32, self.fps, self.frame, elapsed
                     )))
                     .child(div().text_size(u(12.)).text_color(dim).child(format!(
-                        "audio {} Hz · s16le · stereo · sine {} Hz · volume {:.1} dB · {}",
+                        "audio {} Hz · s16le · stereo · sine {} Hz · volume {:.0} dB · {}",
                         SAMPLE_RATE,
                         note,
                         volume_db,
@@ -1100,7 +1105,7 @@ impl Render for DemoView {
                         div()
                             .text_size(u(12.))
                             .text_color(dim)
-                            .child(format!("output volume {volume_db:.1} dB")),
+                            .child(format!("output volume {volume_db:.0} dB")),
                     )
                     .child(
                         div()
@@ -1365,12 +1370,26 @@ mod tests {
     }
 
     #[test]
+    fn volume_snaps_to_1db_steps() {
+        assert_eq!(quantize_db(-19.6), -20.0);
+        assert_eq!(quantize_db(-19.4), -19.0);
+        assert_eq!(quantize_db(-0.6), -1.0);
+        assert_eq!(quantize_db(-0.4), 0.0);
+        assert_eq!(quantize_db(-30.0), MIN_VOLUME_DB);
+        assert_eq!(quantize_db(3.0), MAX_VOLUME_DB);
+        // 滑条 52% ≈ -9.6 dB → -10；53% ≈ -9.4 dB → -9。
+        assert_eq!(quantize_db(db_from_fraction(0.52)), -10.0);
+        assert_eq!(quantize_db(db_from_fraction(0.53)), -9.0);
+    }
+
+    #[test]
     fn amplitude_matches_db() {
         assert!((amplitude_from_db(0.0) - MAX_AMPLITUDE).abs() < 1e-6);
         assert!((amplitude_from_db(-20.0) - MAX_AMPLITUDE * 0.1).abs() < 1e-6);
         assert!(
             (amplitude_from_db(-10.0) - MAX_AMPLITUDE * 0.316_227_77).abs() < 1e-5
         );
-        assert_eq!(DEFAULT_VOLUME_DB, -10.0);
+        assert_eq!(DEFAULT_VOLUME_DB, -15.0);
+        assert!((volume_fraction(DEFAULT_VOLUME_DB) - 0.25).abs() < 1e-6);
     }
 }

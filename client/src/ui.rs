@@ -366,6 +366,7 @@ struct HudLine {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HudSeverity {
     Normal,
+    Muted,
     Bottleneck,
     Secondary,
 }
@@ -374,6 +375,7 @@ impl HudSeverity {
     fn color(self) -> u32 {
         match self {
             Self::Normal => 0xffffff,
+            Self::Muted => 0x8a8f98,
             Self::Bottleneck => 0xff5c5c,
             Self::Secondary => 0xffd166,
         }
@@ -595,6 +597,42 @@ impl WindowView {
             .map(|metrics| metrics.encode_submit_us_avg)
             .unwrap_or(0);
         let render_fps = slot.as_ref().map(|slot| slot.render_fps()).unwrap_or(0.0);
+        let session_id = self.state.session();
+        let session_text = if session_id > 0 {
+            session_id.to_string()
+        } else {
+            "-".to_string()
+        };
+        let session_metrics = metrics
+            .sessions
+            .iter()
+            .find(|metrics| metrics.session == session_id);
+        let traffic = self.state.traffic();
+        let s2c_bps = session_metrics
+            .map(|metrics| metrics.server_to_client_bps)
+            .unwrap_or(traffic.server_to_client_bps);
+        let rtt_us = session_metrics
+            .map(|metrics| metrics.latency_us)
+            .filter(|us| *us > 0)
+            .unwrap_or_else(|| self.state.rtt_us());
+        let latency = if rtt_us > 0 {
+            format_latency(rtt_us)
+        } else {
+            "-".to_string()
+        };
+        let target_fps = slot
+            .as_ref()
+            .map(|slot| slot.fps())
+            .filter(|fps| *fps > 0)
+            .or_else(|| {
+                slot.as_ref().and_then(|slot| {
+                    self.state
+                        .get(slot.app)
+                        .map(|app| app.config.lock().expect("app config poisoned").fps)
+                })
+            })
+            .unwrap_or(0);
+        let (stream_width, stream_height) = slot.as_ref().map(|slot| slot.size()).unwrap_or((0, 0));
 
         let millis = |us: u64| {
             if us == 0 {
@@ -637,21 +675,36 @@ impl WindowView {
             ("UI render", fps_text(render_fps), interval(render_fps)),
         ];
         let (bottleneck, secondary) = bottleneck_indices(rows.iter().map(|(_, _, metric)| *metric));
-        let mut lines = Vec::with_capacity(rows.len() + 3);
+        let mut lines = Vec::with_capacity(rows.len() + 8);
+        let separator = || HudLine {
+            text: "────────────────────".into(),
+            severity: HudSeverity::Muted,
+        };
+        let metadata = |label: &str, value: String| HudLine {
+            text: format!("{label:<15} {value}").into(),
+            severity: HudSeverity::Normal,
+        };
+
         lines.push(HudLine {
             text: format!(
-                "window {} · app {}",
+                "window {} · app {} · session {}",
                 self.window,
-                slot.as_ref().map(|slot| slot.app).unwrap_or(0)
+                slot.as_ref().map(|slot| slot.app).unwrap_or(0),
+                session_text
             )
             .into(),
             severity: HudSeverity::Normal,
         });
         let process = self.state.process_path().unwrap_or_else(|| "-".into());
-        lines.push(HudLine {
-            text: format!("{:<15} {process}", "process").into(),
-            severity: HudSeverity::Normal,
-        });
+        lines.push(metadata("process", process));
+        lines.push(metadata(
+            "stream",
+            format!("{stream_width}x{stream_height} @ {target_fps}fps"),
+        ));
+        lines.push(metadata("S→C rate", format_rate(s2c_bps)));
+        lines.push(metadata("latency", latency));
+        lines.push(separator());
+
         for (index, (label, value, _)) in rows.into_iter().enumerate() {
             let severity = if bottleneck == Some(index) {
                 HudSeverity::Bottleneck
@@ -661,18 +714,17 @@ impl WindowView {
                 HudSeverity::Normal
             };
             lines.push(HudLine {
-                text: format!("{label:<15} {value}").into(),
+                text: format!("{:>2}. {:<13} {value}", index + 1, label).into(),
                 severity,
             });
         }
+
+        lines.push(separator());
         let drop = slot
             .as_ref()
             .map(|slot| format!("{:.1}%", slot.drop_rate_percent()))
             .unwrap_or_else(|| "-".to_string());
-        lines.push(HudLine {
-            text: format!("{:<15} {drop}", "drop rate").into(),
-            severity: HudSeverity::Normal,
-        });
+        lines.push(metadata("drop rate", drop));
         lines
     }
 
@@ -924,56 +976,6 @@ impl WindowView {
             0.0
         }
     }
-
-    fn meta_text(&self) -> String {
-        let Some(slot) = self.state.window(self.window) else {
-            return String::new();
-        };
-        let (width, height) = slot.size();
-        let fps = if slot.fps() > 0 {
-            slot.fps()
-        } else {
-            self.state
-                .get(slot.app)
-                .map(|app| app.config.lock().expect("app config poisoned").fps)
-                .unwrap_or(0)
-        };
-        let session_id = self.state.session();
-        let session = if session_id > 0 {
-            session_id.to_string()
-        } else {
-            "-".to_string()
-        };
-        // 优先使用本 session 的 S→C 速率与延迟；没有 session 指标时退回
-        // 连接级快照/RTT。
-        let traffic = self.state.traffic();
-        let metrics = self.state.metrics();
-        let session_metrics = metrics
-            .sessions
-            .iter()
-            .find(|metrics| metrics.session == session_id);
-        let server_to_client_bps = session_metrics
-            .map(|metrics| metrics.server_to_client_bps)
-            .unwrap_or(traffic.server_to_client_bps);
-        let rtt = session_metrics
-            .map(|metrics| metrics.latency_us)
-            .filter(|us| *us > 0)
-            .unwrap_or_else(|| self.state.rtt_us());
-        let latency = if rtt > 0 {
-            format_latency(rtt)
-        } else {
-            "-".to_string()
-        };
-        format!(
-            "session {} · S→C {} · 延迟 {}  |  {}x{} @ {}fps",
-            session,
-            format_rate(server_to_client_bps),
-            latency,
-            width,
-            height,
-            fps
-        )
-    }
 }
 
 impl Render for WindowView {
@@ -1053,8 +1055,7 @@ impl Render for WindowView {
                                         .text_size(px(HEADER_FONT_SIZE))
                                         .truncate()
                                         .child(self.title.clone()),
-                                )
-                                .child(div().flex_1().text_xs().truncate().child(self.meta_text())),
+                                ),
                         )
                         .child(title_button("minimize", WindowIcon::Minimize, {
                             let state = action_state.clone();

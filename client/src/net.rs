@@ -352,12 +352,13 @@ where
                             {
                                 slot.record_network((duration_ns / 1000) as u64);
                                 // HUD network S→C 阶段：server 写帧 → client 收到。
-                                tracing::trace!(
+                                tracing::event!(
+                                    name: "network_s2c",
                                     target: "litway.trace",
+                                    tracing::Level::TRACE,
                                     window,
                                     serial,
                                     us = (duration_ns / 1000) as u64,
-                                    "network_s2c"
                                 );
                             }
                         }

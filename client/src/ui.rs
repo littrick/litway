@@ -79,7 +79,11 @@ pub fn run(
         if let Some(error) = state.launch_error() {
             anyhow::bail!(error);
         }
-        if exit_when_empty && state.launch_exited() {
+        if exit_when_empty
+            && state.launch_exited()
+            && !state.has_open_windows()
+            && state.launch_exit_grace_elapsed()
+        {
             break;
         }
         if !wait_for_window(&state, exit_when_empty) {
@@ -103,7 +107,14 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                     let _ = cx.update(|cx| cx.quit());
                     return;
                 }
-                if exit_when_empty && state.launch_exited() {
+                // Launch 进程先退出但仍有窗口时继续显示（code/browser 等
+                // launcher 会在 GUI 窗口创建后立刻 exit 0）；等最后一个窗口
+                // 关闭后再退出。
+                if exit_when_empty
+                    && state.launch_exited()
+                    && !state.has_open_windows()
+                    && state.launch_exit_grace_elapsed()
+                {
                     tracing::info!(
                         code = state.launch_code(),
                         "launch process exited; exiting client"
@@ -339,21 +350,23 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
     });
 }
 
-/// 等一个未被用户关闭的远端窗口；Launch 退出时返回 false。
+/// 等一个未被用户关闭的远端窗口。
+///
+/// Launch 进程退出不代表会话结束：launcher（code/browser）可能已经退出，
+/// 但 GUI 窗口仍在。只有无窗口且超过缓冲期后才返回 false。
 fn wait_for_window(state: &ClientState, exit_when_empty: bool) -> bool {
     loop {
         if state.connection_error().is_some() {
             return false;
         }
-        if exit_when_empty && (state.launch_exited() || state.launch_error().is_some()) {
+        if state.has_open_windows() {
+            return true;
+        }
+        if exit_when_empty && state.launch_error().is_some() {
             return false;
         }
-        if state
-            .windows()
-            .iter()
-            .any(|(id, _)| !state.is_window_closed(*id))
-        {
-            return true;
+        if exit_when_empty && state.launch_exited() && state.launch_exit_grace_elapsed() {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(50));
     }

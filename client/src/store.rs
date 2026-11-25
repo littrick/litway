@@ -420,6 +420,8 @@ pub struct ClientState {
     connection_error: Mutex<Option<String>>,
     launch_exited: AtomicBool,
     launch_code: AtomicI32,
+    /// Launch 进程退出时刻；用于给“launcher 退出后 GUI 才建窗口”留缓冲。
+    launch_exited_at: Mutex<Option<Instant>>,
     launch_notify: tokio::sync::Notify,
     launch_error: Mutex<Option<String>>,
     /// LaunchAccepted 返回的 session id；未 Launch 时为 0。
@@ -457,6 +459,7 @@ impl Default for ClientState {
             connection_error: Mutex::new(None),
             launch_exited: AtomicBool::new(false),
             launch_code: AtomicI32::new(0),
+            launch_exited_at: Mutex::new(None),
             launch_notify: tokio::sync::Notify::new(),
             launch_error: Mutex::new(None),
             session: AtomicU64::new(0),
@@ -548,6 +551,19 @@ impl ClientState {
             .contains(&window)
     }
 
+    /// 是否还有未关闭的窗口。Launch 进程退出后，只要还有窗口就继续会话。
+    pub fn has_open_windows(&self) -> bool {
+        let ids: Vec<WindowId> = self
+            .windows
+            .read()
+            .expect("client state poisoned")
+            .keys()
+            .copied()
+            .collect();
+        let closed = self.closed_windows.lock().expect("closed windows poisoned");
+        ids.iter().any(|id| !closed.contains(id))
+    }
+
     pub fn remove_app_windows(&self, app: AppId) {
         let removed: Vec<WindowId> = self
             .windows
@@ -617,8 +633,23 @@ impl ClientState {
     pub fn set_launch_exited(&self, code: Option<i32>) {
         self.launch_code
             .store(code.unwrap_or(-1), Ordering::Release);
+        *self
+            .launch_exited_at
+            .lock()
+            .expect("launch exited_at poisoned") = Some(Instant::now());
         self.launch_exited.store(true, Ordering::Release);
         self.launch_notify.notify_one();
+    }
+
+    /// Launch 退出后是否已过缓冲期。
+    ///
+    /// `code`、浏览器等 launcher 可能在 GUI 创建窗口前就 exit 0；给窗口
+    /// 一点出现时间，避免刚收到 LaunchExited 就退出。
+    pub fn launch_exit_grace_elapsed(&self) -> bool {
+        self.launch_exited_at
+            .lock()
+            .expect("launch exited_at poisoned")
+            .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(2))
     }
 
     pub fn set_launch_error(&self, error: String) {
@@ -925,6 +956,23 @@ mod tests {
         slot.record_ui_work(1_000);
         slot.record_ui_work(3_000);
         assert_eq!(slot.ui_work_avg_us(), 2_000);
+    }
+
+    #[test]
+    fn open_windows_track_closed_state() {
+        let state = ClientState::new();
+        assert!(!state.has_open_windows());
+        state.open_window(7, 1, None, 640, 480);
+        assert!(state.has_open_windows());
+        state.mark_window_closed(7);
+        assert!(!state.has_open_windows());
+        state.remove_window(7);
+        assert!(!state.has_open_windows());
+
+        // server 关闭的窗口也会被标记为 closed。
+        state.open_window(8, 1, None, 640, 480);
+        state.remove_window(8);
+        assert!(!state.has_open_windows());
     }
 
     #[test]

@@ -78,21 +78,13 @@ fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<
             let started = std::time::Instant::now();
             let span = tracing::trace_span!(
                 target: "litway.trace",
-                "h264_decode",
+                "client_decode",
                 window = meta.window,
                 serial = meta.serial,
                 bytes = data.len()
             );
             let decoded = span.in_scope(|| decoder.decode(&meta, &data));
             let elapsed = started.elapsed();
-            tracing::trace!(
-                target: "litway.trace",
-                window = meta.window,
-                serial = meta.serial,
-                ms = elapsed.as_secs_f64() * 1000.0,
-                ok = decoded.is_some(),
-                "h264_decoded"
-            );
             if let Some(window) = state.window(meta.window) {
                 window.record_decode(elapsed.as_micros() as u64);
             }
@@ -359,6 +351,14 @@ where
                                 && let Some(slot) = state.window(window)
                             {
                                 slot.record_network((duration_ns / 1000) as u64);
+                                // HUD network S→C 阶段：server 写帧 → client 收到。
+                                tracing::trace!(
+                                    target: "litway.trace",
+                                    window,
+                                    serial,
+                                    us = (duration_ns / 1000) as u64,
+                                    "network_s2c"
+                                );
                             }
                         }
                     }
@@ -393,12 +393,13 @@ where
                                 entry.insert(spawn_decode_worker(state.clone()))
                             }
                         };
+                        let serial = meta.serial;
                         if tx.try_send((meta, pixels.to_vec())).is_err() {
                             // 解码器跟不上时丢视频，但音频/控制流继续处理。
                             if let Some(slot) = state.window(window) {
                                 slot.record_decode_queue_drop();
                             }
-                            tracing::warn!(window, "h264 decode queue full");
+                            tracing::warn!(window, serial, "h264 decode queue full");
                         }
                     }
                     #[cfg(target_env = "musl")]

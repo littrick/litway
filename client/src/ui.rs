@@ -98,11 +98,6 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
             loop {
                 let current = state.windows();
                 state.record_ui_tick();
-                tracing::trace!(
-                    target: "litway.trace",
-                    windows = windows.len(),
-                    "ui_tick"
-                );
                 if exit_when_empty && let Some(error) = state.launch_error() {
                     tracing::error!(%error, "launch failed; exiting client");
                     let _ = cx.update(|cx| cx.quit());
@@ -641,33 +636,37 @@ impl WindowView {
         let width = prepared.width;
         let height = prepared.height;
         self.last_upload = now;
-        let span = tracing::trace_span!(
+        let display_span = tracing::trace_span!(
             target: "litway.trace",
-            "frame_image",
+            "ui_display",
             window = self.window,
             serial,
             width,
             height
         );
-        let image = span.in_scope(|| frame_image(prepared));
-        let Some(image) = image else {
-            return title_changed;
-        };
-        if let Some(window) = window {
-            // 当前图降级为 retired，延后若干代再释放，给 GPU 留出完成时间。
-            if let Some(old) = self.image.take() {
-                self.retired_images.push(old);
-            }
-            let retire_depth = if min_interval <= MIN_UPLOAD_INTERVAL {
-                3
-            } else {
-                1
+        let image = {
+            let _guard = display_span.enter();
+            let image = frame_image(prepared);
+            let Some(image) = image else {
+                return title_changed;
             };
-            while self.retired_images.len() > retire_depth {
-                let old = self.retired_images.remove(0);
-                let _ = window.drop_image(old);
+            if let Some(window) = window {
+                // 当前图降级为 retired，延后若干代再释放，给 GPU 留出完成时间。
+                if let Some(old) = self.image.take() {
+                    self.retired_images.push(old);
+                }
+                let retire_depth = if min_interval <= MIN_UPLOAD_INTERVAL {
+                    3
+                } else {
+                    1
+                };
+                while self.retired_images.len() > retire_depth {
+                    let old = self.retired_images.remove(0);
+                    let _ = window.drop_image(old);
+                }
             }
-        }
+            image
+        };
         tracing::debug!(
             window = self.window,
             serial,

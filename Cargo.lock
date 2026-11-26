@@ -3406,6 +3406,7 @@ dependencies = [
  "openh264",
  "pixelforge",
  "pollster 0.4.0",
+ "rayon",
  "tracing",
  "vacc-core",
  "vacc-vaapi-encode",

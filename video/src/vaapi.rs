@@ -776,6 +776,92 @@ mod tests {
         }
     }
 
+    /// P3：vendored vacc 的 VPP 路径把 RGB surface 转成 NV12 后编码。
+    #[test]
+    #[ignore = "需要 VA-API VideoProc 与 H.264 编码设备"]
+    fn vpp_encodes_from_rgb_surface() {
+        use std::ffi::c_void;
+        use std::ptr;
+
+        unsafe fn check(status: libva::VAStatus, what: &str) {
+            assert_eq!(
+                status as u32,
+                libva::VA_STATUS_SUCCESS,
+                "{what} failed: status {status}"
+            );
+        }
+
+        const WIDTH: u32 = 320;
+        const HEIGHT: u32 = 240;
+        let device = VaapiEncoderDevice::new().expect("VA device");
+        let display = device.display().clone();
+        let config = VaccConfig {
+            width: WIDTH,
+            height: HEIGHT,
+            fps_num: 30,
+            fps_den: 1,
+            qp: 26,
+            intra_period: 120,
+            max_ref_frames: 1,
+            ..Default::default()
+        };
+        let mut encoder = VaccVaapiEncoder::open_on(&display, &config).expect("encoder");
+        assert!(encoder.supports_vpp(), "driver lacks VideoProc");
+
+        let mut surfaces = display
+            .create_surfaces(
+                libva::VA_RT_FORMAT_RGB32,
+                Some(libva::VA_FOURCC_BGRA),
+                WIDTH,
+                HEIGHT,
+                None,
+                vec![(); 1],
+            )
+            .expect("RGB surface");
+        unsafe {
+            let dpy = display.handle();
+            let mut image: libva::VAImage = Default::default();
+            check(
+                libva::vaDeriveImage(dpy, surfaces[0].id(), &mut image),
+                "vaDeriveImage(rgb)",
+            );
+            let mut mapped: *mut c_void = ptr::null_mut();
+            check(
+                libva::vaMapBuffer(dpy, image.buf, &mut mapped),
+                "vaMapBuffer(rgb)",
+            );
+            let data = std::slice::from_raw_parts_mut(mapped as *mut u8, image.data_size as usize);
+            let off = image.offsets[0] as usize;
+            let pitch = image.pitches[0] as usize;
+            for y in 0..HEIGHT as usize {
+                for x in 0..WIDTH as usize {
+                    let i = off + y * pitch + x * 4;
+                    data[i] = 0;
+                    data[i + 1] = 0;
+                    data[i + 2] = 255;
+                    data[i + 3] = 255;
+                }
+            }
+            check(
+                libva::vaUnmapBuffer(dpy, image.buf),
+                "vaUnmapBuffer(rgb)",
+            );
+            check(
+                libva::vaDestroyImage(dpy, image.image_id),
+                "vaDestroyImage(rgb)",
+            );
+        }
+
+        let source = surfaces.remove(0);
+        // 延迟 sync 流水线：第一帧先排队，flush 时产出。
+        let mut aus = encoder.encode_va_surface(source, 11).expect("VPP encode");
+        aus.extend(encoder.flush().expect("flush"));
+        assert_eq!(aus.len(), 1, "第一帧应输出一个 AU");
+        assert!(aus[0].is_idr, "第一帧必须是 IDR");
+        assert_eq!(aus[0].timestamp, 11);
+        assert!(!aus[0].data.is_empty(), "VPP 编码输出为空");
+    }
+
     fn test_pixels(width: u32, height: u32, n: u32) -> Vec<u8> {
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         for y in 0..height as usize {

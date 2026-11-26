@@ -10,8 +10,8 @@ use libva::buffer::{
     EncSliceParameterBufferH264, H264EncPicFields, H264EncSeqFields, MappedCodedBuffer, PictureH264,
 };
 use libva::{
-    Buffer, Config, Context, Display, EncCodedBuffer, Image, Picture, VAEntrypoint, VAProfile,
-    VAConfigAttrib, VAConfigAttribType,
+    Buffer, Config, Context, Display, EncCodedBuffer, Image, Picture, SurfaceMemoryDescriptor,
+    VAEntrypoint, VAProfile, VAConfigAttrib, VAConfigAttribType, VARectangle,
 };
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -73,10 +73,42 @@ pub struct VaapiEncoder {
     coded_pool: Vec<EncCodedBuffer>,
     /// 已提交、尚未 sync/读取的帧；延迟 sync 让 GPU 编码和下一帧准备重叠。
     pending: VecDeque<PendingFrame>,
+    /// 创建 VPP 上下文用的 display；与 `context` 同源。
+    #[allow(dead_code)]
+    display: Rc<Display>,
+    /// RGB→NV12 的 VideoProc 上下文；驱动不支持时为 None。
+    #[allow(dead_code)]
+    vpp: Option<Vpp>,
+}
+
+/// VideoProc（VPP）转换上下文；只做格式转换，不缩放。
+///
+/// 直接持有原始 VAConfigID/VAContextID：vacc-libva 的 `Buffer` 在创建后
+/// 会立即销毁 `ProcPipelineParameterBuffer` 包装体，而 iHD 在
+/// `vaEndPicture` 才解析 pipeline 参数里的 region 指针，因此这里必须
+/// 自己保证参数与 region 存活到 end。
+struct Vpp {
+    display: Rc<Display>,
+    config: libva::VAConfigID,
+    context: libva::VAContextID,
+}
+
+impl Drop for Vpp {
+    fn drop(&mut self) {
+        let dpy = self.display.handle();
+        // SAFETY：id 由本结构创建，销毁一次。
+        unsafe {
+            libva::vaDestroyContext(dpy, self.context);
+            libva::vaDestroyConfig(dpy, self.config);
+        }
+    }
 }
 
 /// 流水线深度：提交当前帧后最多保留 1 帧未 sync。
 const MAX_PENDING: usize = 1;
+
+/// VPP 输出颜色标准；与 CPU convert 的 BT.709 系数保持一致。
+const VPP_COLOR_STANDARD_BT709: u32 = 2;
 
 struct PendingFrame {
     surface_idx: usize,
@@ -156,6 +188,16 @@ impl VaapiEncoder {
             .create_context(&cfg, width, height, Some(&surfaces), true)
             .map_err(|e| Error::EncoderInit(format!("vaCreateContext: {}", e)))?;
 
+        let vpp = create_vpp(display, width, height);
+        if vpp.is_some() {
+            // VPP 只覆盖图像区域；padding 需要保持黑色。
+            for surface in &surfaces {
+                if let Ok(mut image) = Image::derive_from(surface, (width, height)) {
+                    image.as_mut().fill(0);
+                }
+            }
+        }
+
         Ok(Self {
             config: cfg,
             context,
@@ -170,7 +212,14 @@ impl VaapiEncoder {
             level_idc: h264_level_idc(width, height, config.fps_num, config.fps_den),
             coded_pool: Vec::new(),
             pending: VecDeque::new(),
+            display: Rc::clone(display),
+            vpp,
         })
+    }
+
+    /// 驱动是否接受 dmabuf 零拷贝路径（VideoProc 可用）。
+    pub fn supports_vpp(&self) -> bool {
+        self.vpp.is_some()
     }
 
     /// Upload one NV12 frame into a driver surface.
@@ -356,13 +405,106 @@ impl Encoder for VaapiEncoder {
 
     fn encode(&mut self, frame: &InputFrame, timestamp: i64) -> Result<Vec<EncodedFrame>, Self::Error> {
         let idx = (self.frame_index as usize) % self.surfaces.len();
+        // 1. 上传 CPU 像素，再走统一提交逻辑。
+        self.upload_frame(&self.surfaces[idx], frame)?;
+        self.submit_picture(idx, timestamp)
+    }
+
+    fn flush(&mut self) -> Result<Vec<EncodedFrame>, Self::Error> {
+        let mut out = Vec::with_capacity(self.pending.len());
+        while !self.pending.is_empty() {
+            out.push(self.drain_one()?);
+        }
+        Ok(out)
+    }
+}
+
+impl VaapiEncoder {
+    /// 用 VPP 把已经是 VA surface 的 RGB 帧转成 NV12 并提交编码。
+    ///
+    /// 驱动不支持 VideoProc 时返回 `CodecNotSupported`，调用方回退 CPU 路径。
+    /// VPP 输出 sync 完成后源 surface 即可销毁。
+    pub fn encode_va_surface<D>(
+        &mut self,
+        source: libva::Surface<D>,
+        timestamp: i64,
+    ) -> Result<Vec<EncodedFrame>, Error>
+    where
+        D: SurfaceMemoryDescriptor,
+    {
+        let vpp = self
+            .vpp
+            .as_ref()
+            .ok_or_else(|| Error::CodecNotSupported("VA-API VPP unavailable".into()))?;
+        let idx = (self.frame_index as usize) % self.surfaces.len();
+        Self::vpp_blit(vpp, &source, &self.surfaces[idx])?;
+        // 源 surface 在 VPP 结束后即可释放；编码只读 NV12 目标。
+        self.surfaces[idx]
+            .sync()
+            .map_err(|e| Error::VaApi(format!("VPP sync: {}", e)))?;
+        self.submit_picture(idx, timestamp)
+    }
+
+    /// 把 source surface 用 VideoProc 转成 NV12，写入 `dst`。
+    ///
+    /// 只做格式转换：输入/输出区域都取源尺寸；padding 区域保持
+    /// 编码器 surface 创建时的零值。直接用原始 libva 调用，保证
+    /// pipeline 参数和 region 在 `vaEndPicture` 之前一直有效。
+    fn vpp_blit<D: SurfaceMemoryDescriptor>(
+        vpp: &Vpp,
+        source: &libva::Surface<D>,
+        dst: &libva::Surface<()>,
+    ) -> Result<(), Error> {
+        let dpy = vpp.display.handle();
+        let (width, height) = source.size();
+        let rect = VARectangle {
+            x: 0,
+            y: 0,
+            width: width as u16,
+            height: height as u16,
+        };
+        let mut params = libva::VAProcPipelineParameterBuffer {
+            surface: source.id(),
+            surface_region: &rect,
+            surface_color_standard: VPP_COLOR_STANDARD_BT709,
+            output_region: &rect,
+            output_color_standard: VPP_COLOR_STANDARD_BT709,
+            ..Default::default()
+        };
+        let mut buffer: libva::VABufferID = 0;
+        // SAFETY：所有指针在 vaEndPicture 之前都保持有效；id 在结束时销毁。
+        unsafe {
+            vpp_check(
+                libva::vaCreateBuffer(
+                    dpy,
+                    vpp.context,
+                    libva::VABufferType::VAProcPipelineParameterBufferType,
+                    std::mem::size_of::<libva::VAProcPipelineParameterBuffer>() as u32,
+                    1,
+                    &mut params as *mut _ as *mut std::ffi::c_void,
+                    &mut buffer,
+                ),
+                "VPP pipeline buffer",
+            )?;
+            let result = vpp_check(libva::vaBeginPicture(dpy, vpp.context, dst.id()), "VPP begin")
+                .and_then(|()| vpp_check(libva::vaRenderPicture(dpy, vpp.context, &mut buffer, 1), "VPP render"))
+                .and_then(|()| vpp_check(libva::vaEndPicture(dpy, vpp.context), "VPP end"));
+            libva::vaDestroyBuffer(dpy, buffer);
+            result?;
+        }
+        Ok(())
+    }
+
+    /// 提交一帧已经写入 `self.surfaces[idx]` 的 NV12 数据。
+    fn submit_picture(
+        &mut self,
+        idx: usize,
+        timestamp: i64,
+    ) -> Result<Vec<EncodedFrame>, Error> {
         let is_idr = self.frame_index == 0 || self.frame_index.is_multiple_of(self.intra_period);
         let nmb = (self.width / 16) * (self.height / 16);
         let frame_num = (self.frame_index & 0xF) as u16;
         let poc_lsb = (self.frame_index & 0xFF) as u16;
-
-        // 1. Upload input pixels.
-        self.upload_frame(&self.surfaces[idx], frame)?;
 
         // 2. Per-frame buffers. coded buffer 很大（4K ~16.7MB），复用池。
         let coded = match self.coded_pool.pop() {
@@ -532,13 +674,6 @@ impl Encoder for VaapiEncoder {
         Ok(out)
     }
 
-    fn flush(&mut self) -> Result<Vec<EncodedFrame>, Self::Error> {
-        let mut out = Vec::with_capacity(self.pending.len());
-        while !self.pending.is_empty() {
-            out.push(self.drain_one()?);
-        }
-        Ok(out)
-    }
 }
 
 impl VaapiEncoder {
@@ -571,5 +706,81 @@ impl VaapiEncoder {
     /// 当前流水线里尚未取出的帧数。
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+}
+
+/// 创建 VideoProc（VPP）转换上下文；驱动不支持时为 None。
+fn create_vpp(display: &Rc<Display>, width: u32, height: u32) -> Option<Vpp> {
+    let profile = VAProfile::VAProfileNone;
+    let entrypoints = display.query_config_entrypoints(profile).ok()?;
+    if !entrypoints.contains(&VAEntrypoint::VAEntrypointVideoProc) {
+        return None;
+    }
+    let dpy = display.handle();
+    let mut attrs = [VAConfigAttrib {
+        type_: VAConfigAttribType::VAConfigAttribRTFormat,
+        value: 1, // VA_RT_FORMAT_YUV420（NV12 输出）
+    }];
+    let mut config: libva::VAConfigID = 0;
+    let mut context: libva::VAContextID = 0;
+    // SAFETY：attrs/config/context 都是有效的栈对象。
+    unsafe {
+        if va_check_log(
+            libva::vaCreateConfig(
+                dpy,
+                profile,
+                VAEntrypoint::VAEntrypointVideoProc,
+                attrs.as_mut_ptr(),
+                attrs.len() as i32,
+                &mut config,
+            ),
+            "vaCreateConfig(VideoProc)",
+        )
+        .is_err()
+        {
+            return None;
+        }
+        if va_check_log(
+            libva::vaCreateContext(
+                dpy,
+                config,
+                width as i32,
+                height as i32,
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut context,
+            ),
+            "vaCreateContext(VideoProc)",
+        )
+        .is_err()
+        {
+            libva::vaDestroyConfig(dpy, config);
+            return None;
+        }
+    }
+    log::info!("VA-API VPP ready ({width}x{height})");
+    Some(Vpp {
+        display: Rc::clone(display),
+        config,
+        context,
+    })
+}
+
+/// 把 VAStatus 转成 Result；失败时记录一条 debug 日志。
+fn va_check_log(status: libva::VAStatus, what: &str) -> Result<(), ()> {
+    if status as u32 == libva::VA_STATUS_SUCCESS {
+        Ok(())
+    } else {
+        log::debug!("{what} failed: VA status {status}");
+        Err(())
+    }
+}
+
+fn vpp_check(status: libva::VAStatus, what: &str) -> Result<(), Error> {
+    if status as u32 == libva::VA_STATUS_SUCCESS {
+        Ok(())
+    } else {
+        Err(Error::VaApi(format!("{what}: VA status {status}")))
     }
 }

@@ -13,6 +13,8 @@ pub mod h264;
 
 pub use device::VaapiEncoderDevice;
 pub use encoder::VaapiEncoder;
+/// LITWAY_FORK：重新导出 libva，供集成测试构造/读取 surface。
+pub use libva;
 
 /// Result type for VAAPI encode operations.
 pub type Result<T> = std::result::Result<T, Error>;

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Instant;
 
@@ -171,8 +171,7 @@ impl VaapiEncoder {
                             match encoder.flush() {
                                 Ok(frames) => {
                                     let count = frames.len().max(1) as u64;
-                                    let submit_us =
-                                        started.elapsed().as_micros() as u64 / count;
+                                    let submit_us = started.elapsed().as_micros() as u64 / count;
                                     let packets = frames
                                         .into_iter()
                                         .map(|au| {
@@ -183,9 +182,7 @@ impl VaapiEncoder {
                                                 data: au.data,
                                                 keyframe: au.is_idr,
                                                 serial,
-                                                prepare_us: inflight
-                                                    .remove(&serial)
-                                                    .unwrap_or(0),
+                                                prepare_us: inflight.remove(&serial).unwrap_or(0),
                                                 submit_us,
                                             }
                                         })
@@ -249,13 +246,10 @@ impl VideoEncoder for VaapiEncoder {
             return EncodeOutput::Skipped;
         }
         let (padded_width, padded_height) = self.padded;
-        let (mut y, mut uv) = self
-            .buffers
-            .pop()
-            .unwrap_or_else(|| {
-                let y_len = (padded_width * padded_height) as usize;
-                (vec![0u8; y_len], vec![0u8; y_len / 2])
-            });
+        let (mut y, mut uv) = self.buffers.pop().unwrap_or_else(|| {
+            let y_len = (padded_width * padded_height) as usize;
+            (vec![0u8; y_len], vec![0u8; y_len / 2])
+        });
         {
             let span = tracing::trace_span!(
                 target: "litway.trace",
@@ -370,7 +364,7 @@ fn padded_dimensions(width: u32, height: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BackendChoice, encode_one, new_encoder};
+    use crate::{encode_one, new_encoder, BackendChoice};
 
     #[test]
     #[ignore = "需要 VA-API H.264 编码设备"]
@@ -586,6 +580,200 @@ mod tests {
             .expect("decode")
             .expect("decoded frame");
         assert_eq!(frame.dimensions(), (320, 240));
+    }
+
+    /// P3 可行性探针：VA-API VPP 把 BGRA surface 转成 NV12。
+    ///
+    /// 不接 compositor dmabuf，只验证 iHD 的 VideoProc 能完成
+    /// RGB32 → NV12 格式转换；这是 P3 VPP 方案的前提。
+    #[test]
+    #[ignore = "需要 VA-API VideoProc 设备"]
+    fn vpp_converts_bgra_to_nv12() {
+        use std::ffi::c_void;
+        use std::ptr;
+
+        // vacc-libva 0.1.0 未导出 VAProcColorStandardType，BT.709 的值是 2。
+        const VA_PROC_COLOR_STANDARD_BT709: u32 = 2;
+
+        unsafe fn check(status: libva::VAStatus, what: &str) {
+            assert_eq!(
+                status as u32,
+                libva::VA_STATUS_SUCCESS,
+                "{what} failed: status {status}"
+            );
+        }
+
+        // 探针直接调用 libva 的 unsafe API，整体包在一个 unsafe 块里。
+        unsafe {
+            let (width, height) = (64u32, 64u32);
+            let device = VaapiEncoderDevice::new().expect("VA device");
+            let display = device.display().clone();
+            let dpy = display.handle();
+            let rgb = display
+                .create_surfaces(
+                    libva::VA_RT_FORMAT_RGB32,
+                    Some(libva::VA_FOURCC_BGRA),
+                    width,
+                    height,
+                    None,
+                    vec![(); 1],
+                )
+                .expect("BGRA surface");
+            let nv12 = display
+                .create_surfaces(
+                    libva::VA_RT_FORMAT_YUV420,
+                    Some(libva::VA_FOURCC_NV12),
+                    width,
+                    height,
+                    None,
+                    vec![(); 1],
+                )
+                .expect("NV12 surface");
+
+            // 上传红色 BGRA 到输入 surface。
+            let mut rgb_image: libva::VAImage = Default::default();
+            check(
+                libva::vaDeriveImage(dpy, rgb[0].id(), &mut rgb_image),
+                "vaDeriveImage(rgb)",
+            );
+            let mut mapped: *mut c_void = ptr::null_mut();
+            check(
+                libva::vaMapBuffer(dpy, rgb_image.buf, &mut mapped),
+                "vaMapBuffer(rgb)",
+            );
+            let rgb_data =
+                std::slice::from_raw_parts_mut(mapped as *mut u8, rgb_image.data_size as usize);
+            let off = rgb_image.offsets[0] as usize;
+            let pitch = rgb_image.pitches[0] as usize;
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let i = off + y * pitch + x * 4;
+                    rgb_data[i] = 0;
+                    rgb_data[i + 1] = 0;
+                    rgb_data[i + 2] = 255;
+                    rgb_data[i + 3] = 255;
+                }
+            }
+            check(
+                libva::vaUnmapBuffer(dpy, rgb_image.buf),
+                "vaUnmapBuffer(rgb)",
+            );
+
+            let mut config: libva::VAConfigID = 0;
+            let mut attrs = [libva::VAConfigAttrib {
+                type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
+                value: libva::VA_RT_FORMAT_YUV420,
+            }];
+            check(
+                libva::vaCreateConfig(
+                    dpy,
+                    libva::VAProfile::VAProfileNone,
+                    libva::VAEntrypoint::VAEntrypointVideoProc,
+                    attrs.as_mut_ptr(),
+                    attrs.len() as i32,
+                    &mut config,
+                ),
+                "vaCreateConfig(VideoProc)",
+            );
+            let mut context: libva::VAContextID = 0;
+            check(
+                libva::vaCreateContext(
+                    dpy,
+                    config,
+                    width as i32,
+                    height as i32,
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    &mut context,
+                ),
+                "vaCreateContext(VideoProc)",
+            );
+
+            let rect = libva::VARectangle {
+                x: 0,
+                y: 0,
+                width: width as u16,
+                height: height as u16,
+            };
+            let mut pipeline = libva::VAProcPipelineParameterBuffer {
+                surface: rgb[0].id(),
+                surface_region: &rect,
+                surface_color_standard: VA_PROC_COLOR_STANDARD_BT709,
+                output_region: &rect,
+                output_color_standard: VA_PROC_COLOR_STANDARD_BT709,
+                ..Default::default()
+            };
+            let mut pipeline_buf: libva::VABufferID = 0;
+            check(
+                libva::vaCreateBuffer(
+                    dpy,
+                    context,
+                    libva::VABufferType::VAProcPipelineParameterBufferType,
+                    std::mem::size_of::<libva::VAProcPipelineParameterBuffer>() as u32,
+                    1,
+                    &mut pipeline as *mut _ as *mut c_void,
+                    &mut pipeline_buf,
+                ),
+                "vaCreateBuffer(VPP)",
+            );
+            check(
+                libva::vaBeginPicture(dpy, context, nv12[0].id()),
+                "vaBeginPicture(VPP)",
+            );
+            check(
+                libva::vaRenderPicture(dpy, context, &mut pipeline_buf, 1),
+                "vaRenderPicture(VPP)",
+            );
+            check(libva::vaEndPicture(dpy, context), "vaEndPicture(VPP)");
+            check(
+                libva::vaSyncSurface(dpy, nv12[0].id()),
+                "vaSyncSurface(VPP)",
+            );
+
+            // 读回 NV12：红色应得到 Y≈63、Cb<128、Cr>128。
+            let mut out_image: libva::VAImage = Default::default();
+            check(
+                libva::vaDeriveImage(dpy, nv12[0].id(), &mut out_image),
+                "vaDeriveImage(nv12)",
+            );
+            let mut out_mapped: *mut c_void = ptr::null_mut();
+            check(
+                libva::vaMapBuffer(dpy, out_image.buf, &mut out_mapped),
+                "vaMapBuffer(nv12)",
+            );
+            let out =
+                std::slice::from_raw_parts_mut(out_mapped as *mut u8, out_image.data_size as usize);
+            let y = out[out_image.offsets[0] as usize] as i32;
+            let uv_off = out_image.offsets[1] as usize;
+            let cb = out[uv_off] as i32;
+            let cr = out[uv_off + 1] as i32;
+            assert!((40..=120).contains(&y), "red Y={y}");
+            assert!(cb < 128, "red Cb={cb}");
+            assert!(cr > 128, "red Cr={cr}");
+            check(
+                libva::vaUnmapBuffer(dpy, out_image.buf),
+                "vaUnmapBuffer(nv12)",
+            );
+
+            check(
+                libva::vaDestroyImage(dpy, out_image.image_id),
+                "vaDestroyImage(nv12)",
+            );
+            check(
+                libva::vaDestroyImage(dpy, rgb_image.image_id),
+                "vaDestroyImage(rgb)",
+            );
+            check(
+                libva::vaDestroyBuffer(dpy, pipeline_buf),
+                "vaDestroyBuffer(VPP)",
+            );
+            check(
+                libva::vaDestroyContext(dpy, context),
+                "vaDestroyContext(VPP)",
+            );
+            check(libva::vaDestroyConfig(dpy, config), "vaDestroyConfig(VPP)");
+        }
     }
 
     fn test_pixels(width: u32, height: u32, n: u32) -> Vec<u8> {

@@ -1201,6 +1201,34 @@ fn queue_video_frame(
             }
         }
         if let Some(taken) = slot.take() {
+            // P3：dmabuf 帧直接交给 VA-API VPP；不支持时关闭零拷贝并跳过
+            // 这一帧（compositor 之后会重新发布 CPU 像素）。
+            if let Some(dmabuf) = frame.dmabuf.clone() {
+                if !taken.supports_dmabuf() {
+                    registry.disable_zero_copy();
+                    return;
+                }
+                let meta = frame.meta.clone();
+                pending_metas.insert((meta.window, meta.serial), meta.clone());
+                let release = frame.take_release();
+                let handle = tokio::task::spawn_blocking(move || {
+                    let mut encoder = taken;
+                    let encoded = encoder.encode(EncodeFrame::from_dmabuf(
+                        dmabuf,
+                        meta.window,
+                        meta.serial,
+                    ));
+                    // 编码线程已经导入 dma-buf，可以归还 wl_buffer。
+                    drop(release);
+                    (encoder, encoded)
+                });
+                jobs.push(PendingVideo::Encoded {
+                    meta: frame.meta.clone(),
+                    window,
+                    handle,
+                });
+                return;
+            }
             let meta = frame.meta.clone();
             pending_metas.insert((meta.window, meta.serial), meta.clone());
             let pixels = frame.pixels.clone();
@@ -1223,9 +1251,18 @@ fn queue_video_frame(
             });
             return;
         }
+        // 编码器不可用：dmabuf 帧没有 CPU 像素，只能跳过并关闭零拷贝。
+        if frame.dmabuf.is_some() {
+            registry.disable_zero_copy();
+            return;
+        }
     }
     #[cfg(target_env = "musl")]
     let _ = (registry, encoders);
+    if frame.pixels.is_empty() {
+        // dmabuf 帧在 raw 模式下无法发送。
+        return;
+    }
     jobs.push(PendingVideo::Raw {
         meta: frame.meta.clone(),
         pixels: frame.pixels.clone(),
@@ -2052,10 +2089,7 @@ mod tests {
             codec: FrameCodec::Raw,
         };
         // 像素长度与 meta 不符，编码器只能返回 None。
-        let frame = Frame {
-            meta,
-            pixels: Arc::from(vec![0u8; 16]),
-        };
+        let frame = Frame::cpu(meta, Arc::from(vec![0u8; 16]));
         let Some(encoder) = test_encoder(width, height) else {
             return;
         };
@@ -2070,6 +2104,71 @@ mod tests {
         assert!(
             wire.lock().await.is_empty(),
             "must not fall back to a raw pixel frame"
+        );
+    }
+
+    /// 软件编码器不能导入 dmabuf：该帧丢弃，并关闭零拷贝让 compositor
+    /// 重新发布 CPU 像素。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dmabuf_frame_on_software_encoder_is_dropped() {
+        use litway_video::{DmaBufFrame, DmaBufPlane};
+
+        let registry = AppRegistry::new();
+        registry.set_video_codec(FrameCodec::H264);
+        let (width, height) = (64u32, 64u32);
+        let meta = FrameMeta {
+            app: 1,
+            window: 1,
+            serial: 1,
+            width,
+            height,
+            format: PixelFormat::Argb8888,
+            transform: 0,
+            scale: 1,
+            pixel_len: 0,
+            codec: FrameCodec::Raw,
+        };
+        let path = std::env::temp_dir().join(format!("litway-dmabuf-net-{}", std::process::id()));
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("temp file");
+        let _ = std::fs::remove_file(&path);
+        let dmabuf = Arc::new(DmaBufFrame {
+            width,
+            height,
+            format: PixelFormat::Argb8888,
+            fourcc: 0x3432_5241,
+            planes: vec![DmaBufPlane {
+                fd: file.into(),
+                offset: 0,
+                stride: width * 4,
+                modifier: 0,
+            }],
+        });
+        let frame = Frame::dmabuf(meta, dmabuf, None);
+        let Some(encoder) = test_encoder(width, height) else {
+            return;
+        };
+        let mut encoders: EncoderMap = Default::default();
+        encoders.insert(1, Some(encoder));
+
+        let wire = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sent = send_video_frame(&wire, &registry, &mut encoders, &frame)
+            .await
+            .expect("send");
+        let _ = sent;
+        assert!(
+            wire.lock().await.is_empty(),
+            "dmabuf frame on software encoder must not be written"
+        );
+        assert!(
+            !registry.zero_copy(),
+            "zero-copy must be disabled after the drop"
         );
     }
 
@@ -2091,10 +2190,10 @@ mod tests {
             pixel_len: width * height * 4,
             codec: FrameCodec::Raw,
         };
-        let frame = Frame {
+        let frame = Frame::cpu(
             meta,
-            pixels: Arc::from(vec![0u8; (width * height * 4) as usize]),
-        };
+            Arc::from(vec![0u8; (width * height * 4) as usize]),
+        );
         let Some(encoder) = test_encoder(width, height) else {
             return;
         };

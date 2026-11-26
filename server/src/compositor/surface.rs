@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use wayland_server::protocol::{wl_buffer, wl_callback, wl_compositor, wl_region, wl_surface};
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
-use crate::registry::{AppRegistry, AppState, Frame};
+use crate::registry::{AppRegistry, AppState, Frame, FrameRelease};
 use litway_protocol::{AppId, FrameMeta, PixelFormat, WindowId};
 
 use super::dmabuf::DmabufData;
@@ -39,7 +39,7 @@ pub(super) struct SurfaceState {
     pub last_publish: Option<Instant>,
 }
 
-/// 已拷贝但尚未到发布时间的帧；新帧会覆盖旧帧。
+/// 已拷贝（或 dmabuf 直连）但尚未到发布时间的帧；新帧会覆盖旧帧。
 pub(super) struct PendingFrame {
     pub width: usize,
     pub height: usize,
@@ -47,6 +47,10 @@ pub(super) struct PendingFrame {
     pub transform: u8,
     pub scale: u8,
     pub pixels: Vec<u8>,
+    /// P3：dmabuf 直连；非空时 pixels 为空。
+    pub dmabuf: Option<Arc<litway_video::DmaBufFrame>>,
+    /// 编码完成后释放的 wl_buffer；CPU 路径为 None（已提前释放）。
+    pub release: Option<Arc<FrameRelease>>,
 }
 
 impl SurfaceState {
@@ -225,6 +229,32 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         return;
     };
 
+    // P3：dmabuf 直连。开启零拷贝时跳过 CPU 读回，帧里只带 plane fd，
+    // wl_buffer 等编码完成后再释放（FrameRelease drop）。
+    let zero_copy = state
+        .registry
+        .as_ref()
+        .is_some_and(|registry| registry.zero_copy());
+    if zero_copy
+        && let Some(descriptor) = buffer
+            .data::<Arc<DmabufData>>()
+            .and_then(|data| data.descriptor())
+    {
+        let scale = state.scale.max(1);
+        let pending = PendingFrame {
+            width: descriptor.width as usize,
+            height: descriptor.height as usize,
+            format: descriptor.format,
+            transform: 0,
+            scale,
+            pixels: Vec::new(),
+            dmabuf: Some(Arc::new(descriptor)),
+            release: Some(Arc::new(FrameRelease::new(buffer.clone()))),
+        };
+        publish_or_coalesce(&mut state, &app, pending);
+        return;
+    }
+
     // wl_shm 与 linux-dmabuf 的 buffer 都走同一条发布路径；两者输出都是
     // 去 padding 的 32 位像素。
     let copied = buffer
@@ -269,8 +299,16 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         transform: 0,
         scale: state.scale.max(1),
         pixels,
+        dmabuf: None,
+        release: None,
     };
+    publish_or_coalesce(&mut state, &app, pending);
+    release_buffer(&buffer);
+}
 
+/// 按窗口 fps 决定立即发布还是 latest-wins 暂存；暂存帧被覆盖时
+/// 其 `FrameRelease` 会立即释放 dmabuf 的 wl_buffer。
+fn publish_or_coalesce(state: &mut SurfaceState, app: &AppState, pending: PendingFrame) {
     let fps = state
         .window
         .and_then(|window| app.window(window))
@@ -286,7 +324,7 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
 
     if due {
         let window = state.window;
-        publish_pending(&mut state, &app, window, pending);
+        publish_pending(state, app, window, pending);
         if let Some(registry) = &state.registry {
             registry.bump();
         }
@@ -300,8 +338,6 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         }
         state.pending_frame = Some(pending);
     }
-
-    release_buffer(&buffer);
 }
 
 /// 把 pending 帧写入 app 的最新帧，并推进 serial。
@@ -351,9 +387,9 @@ pub(super) fn publish_pending(
         bytes = meta.pixel_len,
     );
     window.metrics.record_publish(meta.pixel_len as u64);
-    let frame = Arc::new(Frame {
-        meta,
-        pixels: pending.pixels.into(),
+    let frame = Arc::new(match pending.dmabuf {
+        Some(dmabuf) => Frame::dmabuf(meta, dmabuf, pending.release),
+        None => Frame::cpu(meta, pending.pixels.into()),
     });
     window.latest.store(Some(frame.clone()));
     // app.latest 保留给 list/screenshot 兼容：取最近发布的窗口帧。

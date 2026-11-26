@@ -76,6 +76,41 @@ pub(crate) fn available() -> bool {
     }
 }
 
+/// P3 能力探测：驱动是否支持 VPP，可走 dmabuf 零拷贝。
+///
+/// 打开一次 VA display 并创建一个最小编码器（`open_on` 会同时探测
+/// VideoProc），结果缓存，后续调用不再打开设备。
+pub(crate) fn dmabuf_available() -> bool {
+    use std::sync::OnceLock;
+
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let device = match VaapiEncoderDevice::new() {
+            Ok(device) => device,
+            Err(error) => {
+                tracing::debug!(%error, "dmabuf probe: no VA-API device");
+                return false;
+            }
+        };
+        let display = device.display().clone();
+        let config = VaccConfig {
+            width: 64,
+            height: 64,
+            fps_num: 30,
+            fps_den: 1,
+            qp: QP,
+            intra_period: INTRA_PERIOD,
+            max_ref_frames: 1,
+            ..Default::default()
+        };
+        let available = VaccVaapiEncoder::open_on(&display, &config)
+            .map(|encoder| encoder.supports_vpp())
+            .unwrap_or(false);
+        tracing::info!(available, "dmabuf zero-copy probe");
+        available
+    })
+}
+
 impl VaapiEncoder {
     pub(crate) fn new(config: EncoderConfig) -> Option<Self> {
         let width = config.width;

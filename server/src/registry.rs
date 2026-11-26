@@ -3,17 +3,18 @@
 //! Wayland 线程写、TCP task 读；这里只放可廉价克隆的句柄，像素数据在 `Arc` 后面。
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use arc_swap::ArcSwapOption;
 use tokio::sync::watch;
+use wayland_server::Resource as _;
 
 use crate::compositor::CompositorCmd;
 use crate::traffic::TrafficCounters;
 use litway_protocol::{
-    AppId, AppMetrics, FrameCodec, Metrics, SessionMetrics, WindowId, WindowMetrics,
+    AppId, AppMetrics, FrameCodec, FrameMeta, Metrics, SessionMetrics, WindowId, WindowMetrics,
 };
 use litway_trace::TraceStreamHandle;
 use litway_video::{BackendChoice, EncoderConfig, VideoEncoder, bitrate_for, new_encoder};
@@ -23,7 +24,76 @@ pub type SessionId = u64;
 
 // 兼容旧调用点：共享类型已经下沉到 protocol，但 server 内部与测试仍可从
 // registry 引用。
-pub use litway_protocol::{AppConfig, AppMeta, Frame};
+pub use litway_protocol::{AppConfig, AppMeta};
+
+/// 编码完成后才释放 `wl_buffer` 的守卫；client 可以继续复用输入 buffer
+/// 之前必须看到 release 事件。
+pub struct FrameRelease(wayland_server::protocol::wl_buffer::WlBuffer);
+
+impl FrameRelease {
+    pub fn new(buffer: wayland_server::protocol::wl_buffer::WlBuffer) -> Self {
+        Self(buffer)
+    }
+}
+
+impl Drop for FrameRelease {
+    fn drop(&mut self) {
+        if self.0.is_alive() {
+            self.0.release();
+        }
+    }
+}
+
+/// server 侧帧：CPU 像素或 dmabuf，dmabuf 帧额外持有 buffer 释放句柄。
+pub struct Frame {
+    pub meta: FrameMeta,
+    pub pixels: Arc<[u8]>,
+    /// P3：dmabuf 直连；非空时 pixels 为空。
+    pub dmabuf: Option<Arc<litway_video::DmaBufFrame>>,
+    /// 编码完成后由 net 取走并 drop，触发 `wl_buffer.release`。
+    release: Mutex<Option<Arc<FrameRelease>>>,
+}
+
+impl Frame {
+    /// CPU 像素帧（wl_shm 或 dmabuf 读回）。
+    pub fn cpu(meta: FrameMeta, pixels: Arc<[u8]>) -> Self {
+        Self {
+            meta,
+            pixels,
+            dmabuf: None,
+            release: Mutex::new(None),
+        }
+    }
+
+    /// dmabuf 帧；`release` 在编码完成后释放。
+    pub fn dmabuf(
+        meta: FrameMeta,
+        dmabuf: Arc<litway_video::DmaBufFrame>,
+        release: Option<Arc<FrameRelease>>,
+    ) -> Self {
+        Self {
+            meta,
+            pixels: Arc::from([]),
+            dmabuf: Some(dmabuf),
+            release: Mutex::new(release),
+        }
+    }
+
+    /// 取走释放句柄；只有真正送去编码的路径需要调用。
+    pub fn take_release(&self) -> Option<Arc<FrameRelease>> {
+        self.release.lock().expect("frame release poisoned").take()
+    }
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("meta", &self.meta)
+            .field("pixels", &self.pixels.len())
+            .field("dmabuf", &self.dmabuf.is_some())
+            .finish()
+    }
+}
 
 /// 每窗口累计指标。
 #[derive(Debug, Default)]
@@ -302,6 +372,8 @@ pub struct AppRegistry {
     sessions: Mutex<BTreeMap<SessionId, Arc<SessionTrafficCounters>>>,
     video_codec: Mutex<FrameCodec>,
     video_encoder: Mutex<BackendChoice>,
+    /// P3 零拷贝状态：0 未探测，1 启用，2 禁用。
+    zero_copy: AtomicU8,
     trace_stream: Mutex<Option<TraceStreamHandle>>,
 }
 
@@ -317,7 +389,40 @@ impl AppRegistry {
             sessions: Mutex::new(BTreeMap::new()),
             video_codec: Mutex::new(FrameCodec::Raw),
             video_encoder: Mutex::new(BackendChoice::OpenH264),
+            zero_copy: AtomicU8::new(0),
             trace_stream: Mutex::new(None),
+        }
+    }
+
+    /// 是否把 dmabuf 直接交给 VA-API VPP 编码（首次调用探测并缓存）。
+    ///
+    /// 条件：H.264 传输、解析后的后端是 VA-API、驱动支持 VideoProc。
+    pub fn zero_copy(&self) -> bool {
+        match self.zero_copy.load(Ordering::Acquire) {
+            1 => true,
+            2 => false,
+            _ => {
+                let choice = self.video_encoder();
+                let resolved = if choice == BackendChoice::Auto {
+                    litway_video::auto_backend()
+                } else {
+                    choice
+                };
+                let enabled = self.video_codec() == FrameCodec::H264
+                    && resolved == BackendChoice::Vaapi
+                    && litway_video::dmabuf_available();
+                tracing::info!(enabled, "dmabuf zero-copy");
+                self.zero_copy
+                    .store(if enabled { 1 } else { 2 }, Ordering::Release);
+                enabled
+            }
+        }
+    }
+
+    /// 运行时关闭零拷贝：编码器不支持 dmabuf 或回退到软编时调用。
+    pub fn disable_zero_copy(&self) {
+        if self.zero_copy.swap(2, Ordering::AcqRel) != 2 {
+            tracing::warn!("dmabuf zero-copy disabled at runtime");
         }
     }
 

@@ -242,6 +242,17 @@ pub fn auto_backend() -> BackendChoice {
     BackendChoice::OpenH264
 }
 
+/// P3：当前构建与设备是否支持 dmabuf 零拷贝（VA-API + VPP）。
+#[cfg(all(unix, feature = "vaapi", target_os = "linux", not(target_env = "musl")))]
+pub fn dmabuf_available() -> bool {
+    vaapi::dmabuf_available()
+}
+
+#[cfg(not(all(unix, feature = "vaapi", target_os = "linux", not(target_env = "musl"))))]
+pub fn dmabuf_available() -> bool {
+    false
+}
+
 /// 按策略创建编码器；所有后端都不可用时返回 `None`（调用方回退 raw）。
 pub fn new_encoder(config: EncoderConfig) -> Option<Box<dyn VideoEncoder>> {
     #[cfg(not(target_env = "musl"))]

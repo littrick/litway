@@ -26,6 +26,7 @@ use wayland_server::{
 
 use litway_protocol::PixelFormat;
 use litway_protocol::codec::MAX_DIMENSION;
+use litway_video::{DmaBufFrame, DmaBufPlane};
 
 use super::shm::Layout;
 use super::state::CompositorState;
@@ -476,6 +477,48 @@ impl DmabufData {
         self.planes.len()
     }
 
+    /// 复制出硬件编码器可直接导入的 plane 描述。
+    ///
+    /// fd 用 `try_clone` 复制，描述的生命周期与 `DmabufData` 独立：后者
+    /// 随 wl_buffer 销毁，描述随编码完成释放。导入失败（无 mmap 也无
+    /// plane）返回 None。
+    // P3 编码路径（SF-36.16.4）接入前只被单测使用。
+    #[allow(dead_code)]
+    pub(super) fn descriptor(&self) -> Option<DmaBufFrame> {
+        let format = self.format?;
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let mut planes = Vec::new();
+        if self.planes.is_empty() {
+            // LINEAR mmap 路径：单 plane，modifier 固定 LINEAR。
+            let file = self.file.as_ref()?;
+            planes.push(DmaBufPlane {
+                fd: file.try_clone().ok()?.into(),
+                offset: u32::try_from(self.offset).ok()?,
+                stride: u32::try_from(self.stride).ok()?,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+            });
+        } else {
+            // EGL/tiled 路径：保留每个 plane 的 fd 与真实 modifier。
+            for plane in &self.planes {
+                planes.push(DmaBufPlane {
+                    fd: plane.file.try_clone().ok()?.into(),
+                    offset: plane.offset,
+                    stride: plane.stride,
+                    modifier: normalize_modifier(plane.modifier),
+                });
+            }
+        }
+        Some(DmaBufFrame {
+            width: u32::try_from(self.width).ok()?,
+            height: u32::try_from(self.height).ok()?,
+            format,
+            fourcc: self.fourcc,
+            planes,
+        })
+    }
+
     /// EGL 导入 tiled/非可映射 buffer 并读回 top-down 像素。
     #[cfg(not(target_env = "musl"))]
     pub(super) fn egl_pixels(&self, importer: &crate::egl::Importer) -> Option<(Layout, Vec<u8>)> {
@@ -705,6 +748,16 @@ fn wait_and_sync_read(fd: i32, begin: bool) {
     }
 }
 
+/// legacy INVALID modifier 等价于线性布局，VA-API 只认识 LINEAR(0)。
+#[allow(dead_code)]
+fn normalize_modifier(modifier: u64) -> u64 {
+    if modifier == DRM_FORMAT_MOD_INVALID {
+        DRM_FORMAT_MOD_LINEAR
+    } else {
+        modifier
+    }
+}
+
 fn map_fourcc(fourcc: u32) -> Option<PixelFormat> {
     SUPPORTED_FORMATS
         .iter()
@@ -715,7 +768,7 @@ fn map_fourcc(fourcc: u32) -> Option<PixelFormat> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -833,5 +886,84 @@ mod tests {
         assert_eq!(map_fourcc(FOURCC_ABGR8888), Some(PixelFormat::Abgr8888));
         assert_eq!(map_fourcc(FOURCC_XBGR8888), Some(PixelFormat::Xbgr8888));
         assert_eq!(map_fourcc(0x3231_564e), None);
+    }
+
+    #[test]
+    fn linear_descriptor_outlives_dmabuf_data() {
+        let (file, path) = temp_file(32 * 3);
+        let mut params = params_with_plane(file, 0, 32, DRM_FORMAT_MOD_LINEAR);
+        let data = build_buffer(&mut params, 4, 3, FOURCC_ARGB8888, 0, &[]).expect("import");
+        let descriptor = data.descriptor().expect("descriptor");
+        assert_eq!(
+            (descriptor.width, descriptor.height),
+            (4, 3),
+            "尺寸来自 buffer"
+        );
+        assert_eq!(descriptor.format, PixelFormat::Argb8888);
+        assert_eq!(descriptor.fourcc, FOURCC_ARGB8888);
+        assert_eq!(descriptor.planes.len(), 1);
+        let plane = &descriptor.planes[0];
+        assert_eq!((plane.offset, plane.stride, plane.modifier), (0, 32, 0));
+
+        // DmabufData 先销毁，描述里的 fd 仍然可用且指向同一份内容。
+        drop(data);
+        let _ = std::fs::remove_file(path);
+        let mut file = File::from(plane.fd.try_clone().expect("dup plane fd"));
+        file.seek(SeekFrom::Start(0)).expect("rewind dup fd");
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).expect("read dup fd");
+        assert_eq!(bytes.len(), 32 * 3);
+        assert_eq!(bytes[31], 31);
+        assert_eq!(bytes[32], 32);
+    }
+
+    #[test]
+    fn tiled_descriptor_keeps_plane_layout() {
+        const TILED: u64 = 0x0100_0000_0000_0000;
+        let (file0, path0) = temp_file(64);
+        let (file1, path1) = temp_file(64);
+        let mut params = DmabufParams {
+            planes: vec![
+                Plane {
+                    fd: std::os::fd::IntoRawFd::into_raw_fd(file0),
+                    plane_idx: 0,
+                    offset: 0,
+                    stride: 16,
+                    modifier: TILED,
+                },
+                Plane {
+                    fd: std::os::fd::IntoRawFd::into_raw_fd(file1),
+                    plane_idx: 1,
+                    offset: 8,
+                    stride: 16,
+                    modifier: TILED,
+                },
+            ],
+            used: false,
+        };
+        let advertised = [(FOURCC_XRGB8888, TILED)];
+        let data =
+            build_buffer(&mut params, 4, 4, FOURCC_XRGB8888, 0, &advertised).expect("import");
+        let _ = std::fs::remove_file(path0);
+        let _ = std::fs::remove_file(path1);
+        let descriptor = data.descriptor().expect("descriptor");
+        assert_eq!(descriptor.planes.len(), 2);
+        assert_eq!(descriptor.planes[0].modifier, TILED);
+        assert_eq!(descriptor.planes[1].offset, 8);
+        assert_eq!(descriptor.planes[1].stride, 16);
+
+        // legacy INVALID modifier 归一化成 LINEAR。
+        let (file, path) = temp_file(64);
+        let mut params = params_with_plane(file, 0, 16, DRM_FORMAT_MOD_INVALID);
+        let data = build_buffer(&mut params, 4, 2, FOURCC_XRGB8888, 0, &[]).expect("import");
+        let _ = std::fs::remove_file(path);
+        let descriptor = data.descriptor().expect("descriptor");
+        assert_eq!(descriptor.planes[0].modifier, DRM_FORMAT_MOD_LINEAR);
+    }
+
+    #[test]
+    fn failed_buffer_has_no_descriptor() {
+        let data = DmabufData::failed();
+        assert!(data.descriptor().is_none());
     }
 }

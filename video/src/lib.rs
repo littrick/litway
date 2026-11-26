@@ -13,6 +13,8 @@ use std::fmt;
 use litway_protocol::PixelFormat;
 
 mod convert;
+#[cfg(unix)]
+mod dmabuf;
 #[cfg(not(target_env = "musl"))]
 mod openh264;
 #[cfg(all(feature = "vaapi", target_os = "linux", not(target_env = "musl")))]
@@ -21,6 +23,8 @@ mod vaapi;
 mod vulkan;
 
 pub use convert::bitrate_for;
+#[cfg(unix)]
+pub use dmabuf::{DmaBufFrame, DmaBufPlane};
 
 /// 实际使用的编码后端。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

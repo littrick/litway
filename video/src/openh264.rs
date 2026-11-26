@@ -8,7 +8,9 @@ use openh264::encoder::{
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
 
 use crate::convert::{crop_to_even, even_dimensions, frame_to_rgba};
-use crate::{Backend, EncodeFrame, EncodedPacket, EncoderConfig, VideoEncoder};
+use crate::{
+    Backend, EncodeFrame, EncodeOutput, EncodedPacket, EncoderConfig, VideoEncoder,
+};
 
 pub(crate) struct OpenH264Encoder {
     encoder: Encoder,
@@ -49,7 +51,7 @@ impl VideoEncoder for OpenH264Encoder {
         (self.width, self.height)
     }
 
-    fn encode(&mut self, frame: EncodeFrame<'_>) -> Option<EncodedPacket> {
+    fn encode(&mut self, frame: EncodeFrame<'_>) -> EncodeOutput {
         self.width = frame.width;
         self.height = frame.height;
         let prepare_started = std::time::Instant::now();
@@ -73,12 +75,12 @@ impl VideoEncoder for OpenH264Encoder {
                     pixels = frame.pixels.len(),
                     "invalid h264 input"
                 );
-                return None;
+                return EncodeOutput::Skipped;
             };
             let (source_width, source_height) = (frame.width, frame.height);
             let (width, height) = even_dimensions(frame.width, frame.height);
             if width == 0 || height == 0 {
-                return None;
+                return EncodeOutput::Skipped;
             }
             // source_* 是输入缓冲区的真实尺寸，必须保留奇数宽度；否则
             // crop_to_even 会误以为无需裁剪，OpenH264 收到长度不符的 RGBA
@@ -116,22 +118,23 @@ impl VideoEncoder for OpenH264Encoder {
                 Err(error) => {
                     tracing::warn!(?error, "openh264 encode failed; requesting keyframe");
                     self.force_keyframe = true;
-                    return None;
+                    return EncodeOutput::Skipped;
                 }
             };
             let keyframe = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
             let data = stream.to_vec();
             if data.is_empty() {
                 // 码率控制跳过了这一帧；调用方应丢弃，而不是发 raw 全帧。
-                return None;
+                return EncodeOutput::Skipped;
             }
             (data, keyframe)
         };
-        Some(EncodedPacket {
+        EncodeOutput::Frame(EncodedPacket {
             width,
             height,
             data,
             keyframe,
+            serial: frame.serial,
             prepare_us,
             submit_us: submit_started.elapsed().as_micros() as u64,
         })

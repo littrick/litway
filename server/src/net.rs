@@ -26,14 +26,14 @@ use tracing::Instrument;
 
 use crate::compositor::CompositorCmd;
 #[cfg(not(target_env = "musl"))]
-use litway_video::{EncodeFrame, EncodedPacket, VideoEncoder};
+use litway_video::{EncodeFrame, EncodeOutput, EncodedPacket, VideoEncoder};
 
 #[cfg(not(target_env = "musl"))]
 type EncoderMap = HashMap<WindowId, Option<Box<dyn VideoEncoder>>>;
 #[cfg(target_env = "musl")]
 type EncoderMap = ();
 #[cfg(not(target_env = "musl"))]
-type VideoJob = tokio::task::JoinHandle<(Box<dyn VideoEncoder>, Option<EncodedPacket>)>;
+type VideoJob = tokio::task::JoinHandle<(Box<dyn VideoEncoder>, EncodeOutput)>;
 
 /// 一次 scan 中待发送的视频帧。H.264 编码以 spawn_blocking 并发执行，
 /// 全部启动后再统一等待并写 TCP，避免 8 窗口时串行编码拖慢帧率。
@@ -1170,6 +1170,7 @@ fn queue_video_frame(
     encoders: &mut EncoderMap,
     frame: &Frame,
     window: Option<Arc<WindowState>>,
+    pending_metas: &mut HashMap<(WindowId, u64), FrameMeta>,
     jobs: &mut Vec<PendingVideo>,
 ) {
     #[cfg(not(target_env = "musl"))]
@@ -1182,7 +1183,9 @@ fn queue_video_frame(
             .is_some_and(|encoder| encoder.dimensions() != (width, height))
         {
             // 尺寸变化必须重建编码器；Vulkan VideoSession 的输入尺寸固定。
+            // 旧编码器里的 pending 帧随对象丢弃，对应 meta 一起清掉。
             *slot = None;
+            pending_metas.retain(|(window, _), _| *window != frame.meta.window);
         }
         if slot.is_none() {
             let fps = window
@@ -1199,6 +1202,7 @@ fn queue_video_frame(
         }
         if let Some(taken) = slot.take() {
             let meta = frame.meta.clone();
+            pending_metas.insert((meta.window, meta.serial), meta.clone());
             let pixels = frame.pixels.clone();
             let handle = tokio::task::spawn_blocking(move || {
                 let mut encoder = taken;
@@ -1229,11 +1233,72 @@ fn queue_video_frame(
     });
 }
 
+/// 写出一帧已编码数据；流水线后端返回的 packet 可能对应更早的输入，
+/// 用 serial 找回当时的 FrameMeta。
+#[cfg(not(target_env = "musl"))]
+async fn write_encoded_packet<W>(
+    writer: &Arc<Mutex<W>>,
+    window_id: WindowId,
+    window: Option<&Arc<WindowState>>,
+    pending_metas: &mut HashMap<(WindowId, u64), FrameMeta>,
+    packet: EncodedPacket,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let Some(raw) = pending_metas.remove(&(window_id, packet.serial)) else {
+        tracing::debug!(
+            window = window_id,
+            serial = packet.serial,
+            "encoded packet serial has no pending meta; dropped"
+        );
+        return Ok(());
+    };
+    if let Some(window) = window {
+        window
+            .metrics
+            .record_encode_timing(packet.prepare_us, packet.submit_us);
+    }
+    let encoded = encoded_meta(&raw, packet.width, packet.height, packet.data.len());
+    let mut writer = writer.lock().await;
+    let span = tracing::trace_span!(
+        target: "litway.trace",
+        "tcp_write_frame",
+        window = encoded.window,
+        serial = encoded.serial,
+        bytes = encoded.pixel_len,
+        keyframe = packet.keyframe
+    );
+    write_frame(&mut *writer, &encoded, &packet.data)
+        .instrument(span)
+        .await
+        .map_err(io_err)?;
+    write_control(
+        &mut *writer,
+        &ServerMsg::FrameSent {
+            window: encoded.window,
+            serial: encoded.serial,
+            server_ns: litway_trace::now_ns(),
+        },
+    )
+    .await
+    .map_err(io_err)?;
+    drop(writer);
+    if let Some(window) = window {
+        window.metrics.record_write();
+        window
+            .metrics
+            .record_output(packet.prepare_us, packet.submit_us);
+    }
+    Ok(())
+}
+
 /// 等待本次 scan 的并发编码结果并写 TCP；返回 false 表示有帧被编码器跳过。
 async fn flush_video_jobs<W>(
     writer: &Arc<Mutex<W>>,
     registry: &AppRegistry,
     encoders: &mut EncoderMap,
+    pending_metas: &mut HashMap<(WindowId, u64), FrameMeta>,
     jobs: Vec<PendingVideo>,
 ) -> io::Result<bool>
 where
@@ -1287,58 +1352,36 @@ where
                 window,
                 handle,
             } => {
-                let (taken, encoded) = handle.await.map_err(io::Error::other)?;
+                let (taken, output) = handle.await.map_err(io::Error::other)?;
                 let healthy = taken.healthy();
                 encoders.insert(meta.window, Some(taken));
                 if !healthy {
                     registry.fallback_video_encoder();
                 }
-                if let Some(packet) = encoded {
-                    if let Some(window) = &window {
-                        window
-                            .metrics
-                            .record_encode_timing(packet.prepare_us, packet.submit_us);
+                match output {
+                    EncodeOutput::Frame(packet) => {
+                        write_encoded_packet(
+                            writer,
+                            meta.window,
+                            window.as_ref(),
+                            pending_metas,
+                            packet,
+                        )
+                        .await?;
                     }
-                    let encoded =
-                        encoded_meta(&meta, packet.width, packet.height, packet.data.len());
-                    let mut writer = writer.lock().await;
-                    let span = tracing::trace_span!(
-                        target: "litway.trace",
-                        "tcp_write_frame",
-                        window = encoded.window,
-                        serial = encoded.serial,
-                        bytes = encoded.pixel_len,
-                        keyframe = packet.keyframe
-                    );
-                    write_frame(&mut *writer, &encoded, &packet.data)
-                        .instrument(span)
-                        .await
-                        .map_err(io_err)?;
-                    write_control(
-                        &mut *writer,
-                        &ServerMsg::FrameSent {
-                            window: encoded.window,
-                            serial: encoded.serial,
-                            server_ns: litway_trace::now_ns(),
-                        },
-                    )
-                    .await
-                    .map_err(io_err)?;
-                    drop(writer);
-                    if let Some(window) = window {
-                        window.metrics.record_write();
-                        window
-                            .metrics
-                            .record_output(packet.prepare_us, packet.submit_us);
+                    EncodeOutput::Queued => {
+                        // 流水线已接受该帧，稍后由后续 encode 或 flush 输出。
                     }
-                } else {
-                    // 编码器跳帧或输入无效：直接丢弃，绝不回退 raw。
-                    tracing::debug!(
-                        window = meta.window,
-                        serial = meta.serial,
-                        "h264 frame produced no output; dropped"
-                    );
-                    all_sent = false;
+                    EncodeOutput::Skipped => {
+                        // 编码器跳帧或输入无效：直接丢弃，绝不回退 raw。
+                        pending_metas.remove(&(meta.window, meta.serial));
+                        tracing::debug!(
+                            window = meta.window,
+                            serial = meta.serial,
+                            "h264 frame produced no output; dropped"
+                        );
+                        all_sent = false;
+                    }
                 }
             }
         }
@@ -1357,9 +1400,21 @@ async fn send_video_frame<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    let mut pending_metas = HashMap::new();
     let mut jobs = Vec::new();
-    queue_video_frame(registry, encoders, frame, None, &mut jobs);
-    flush_video_jobs(writer, registry, encoders, jobs).await
+    queue_video_frame(
+        registry,
+        encoders,
+        frame,
+        None,
+        &mut pending_metas,
+        &mut jobs,
+    );
+    let all_sent =
+        flush_video_jobs(writer, registry, encoders, &mut pending_metas, jobs).await?;
+    #[cfg(not(target_env = "musl"))]
+    flush_pending_encoders(writer, registry, encoders, &mut pending_metas).await?;
+    Ok(all_sent)
 }
 
 /// trace 专用 writer：和视频/控制共用同一把写锁，但走独立队列，
@@ -1395,6 +1450,8 @@ where
     let mut known: HashMap<AppId, SentState> = HashMap::new();
     // 每个窗口一个 H.264 编码器；按 client 连接独立保存。
     let mut encoders: EncoderMap = Default::default();
+    // 流水线延迟输出的帧：serial -> 原始 FrameMeta。
+    let mut pending_metas: HashMap<(WindowId, u64), FrameMeta> = HashMap::new();
     let mut stdio_closed = false;
     let mut previous_traffic = registry.traffic_snapshot();
     let mut previous_at = Instant::now();
@@ -1402,7 +1459,18 @@ where
     let mut previous_metrics_at = Instant::now();
     let mut traffic_tick = interval(Duration::from_secs(2));
     traffic_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    scan_and_send(&writer, &registry, client_id, &mut known, &mut encoders).await?;
+    // 视频流水线有空闲时尽快排空，避免最后一帧一直等下一次 scan。
+    let mut flush_tick = interval(Duration::from_millis(100));
+    flush_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    scan_and_send(
+        &writer,
+        &registry,
+        client_id,
+        &mut known,
+        &mut encoders,
+        &mut pending_metas,
+    )
+    .await?;
 
     loop {
         tokio::select! {
@@ -1422,6 +1490,21 @@ where
                 match msg {
                     Some(msg) => write_control_locked(&writer, &msg).await?,
                     None => break,
+                }
+            }
+            _ = flush_tick.tick() => {
+                #[cfg(not(target_env = "musl"))]
+                if encoders
+                    .iter()
+                    .any(|(_, slot)| slot.as_ref().is_some_and(|encoder| encoder.has_pending()))
+                {
+                    flush_pending_encoders(
+                        &writer,
+                        &registry,
+                        &mut encoders,
+                        &mut pending_metas,
+                    )
+                    .await?;
                 }
             }
             _ = traffic_tick.tick() => {
@@ -1455,11 +1538,61 @@ where
                 if changed.is_err() {
                     break;
                 }
-                scan_and_send(&writer, &registry, client_id, &mut known, &mut encoders).await?;
+                scan_and_send(
+        &writer,
+        &registry,
+        client_id,
+        &mut known,
+        &mut encoders,
+        &mut pending_metas,
+    )
+    .await?;
             }
         }
     }
 
+    Ok(())
+}
+
+/// 把流水线里剩余帧排空并写 TCP；没有 pending 的窗口不处理。
+#[cfg(not(target_env = "musl"))]
+async fn flush_pending_encoders<W>(
+    writer: &Arc<Mutex<W>>,
+    registry: &AppRegistry,
+    encoders: &mut EncoderMap,
+    pending_metas: &mut HashMap<(WindowId, u64), FrameMeta>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let windows: Vec<WindowId> = encoders
+        .iter()
+        .filter(|(_, slot)| slot.as_ref().is_some_and(|encoder| encoder.has_pending()))
+        .map(|(window, _)| *window)
+        .collect();
+    for window_id in windows {
+        let Some(encoder) = encoders.get_mut(&window_id).and_then(Option::take) else {
+            continue;
+        };
+        let handle = tokio::task::spawn_blocking(move || {
+            let mut encoder = encoder;
+            let packets = encoder.flush();
+            (encoder, packets)
+        });
+        let (encoder, packets) = handle.await.map_err(io::Error::other)?;
+        encoders.insert(window_id, Some(encoder));
+        let window_state = registry.find_window(window_id).map(|(_, window)| window);
+        for packet in packets {
+            write_encoded_packet(
+                writer,
+                window_id,
+                window_state.as_ref(),
+                pending_metas,
+                packet,
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -1625,6 +1758,7 @@ async fn scan_and_send<W>(
     client_id: SessionId,
     known: &mut HashMap<AppId, SentState>,
     encoders: &mut EncoderMap,
+    pending_metas: &mut HashMap<(WindowId, u64), FrameMeta>,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -1674,7 +1808,14 @@ where
                 if windows.is_empty()
                     && let Some(frame) = &latest
                 {
-                    queue_video_frame(registry, encoders, frame, None, &mut video_jobs);
+                    queue_video_frame(
+                        registry,
+                        encoders,
+                        frame,
+                        None,
+                        pending_metas,
+                        &mut video_jobs,
+                    );
                 }
             }
             Some(sent) => {
@@ -1704,7 +1845,14 @@ where
                 if windows.is_empty()
                     && let Some(frame) = latest.as_ref().filter(|_| serial > sent.serial)
                 {
-                    queue_video_frame(registry, encoders, frame, None, &mut video_jobs);
+                    queue_video_frame(
+                        registry,
+                        encoders,
+                        frame,
+                        None,
+                        pending_metas,
+                        &mut video_jobs,
+                    );
                 }
                 for window_id in sent.windows.keys() {
                     if !windows.iter().any(|window| window.id == *window_id) {
@@ -1769,6 +1917,7 @@ where
                             encoders,
                             frame,
                             Some(window.clone()),
+                            pending_metas,
                             &mut video_jobs,
                         );
                     }
@@ -1803,6 +1952,7 @@ where
                             encoders,
                             frame,
                             Some(window.clone()),
+                            pending_metas,
                             &mut video_jobs,
                         );
                     }
@@ -1854,7 +2004,7 @@ where
     }
 
     // 控制消息已按窗口顺序发出；这里等待本轮所有并发编码完成并写帧。
-    flush_video_jobs(writer, registry, encoders, video_jobs).await?;
+    flush_video_jobs(writer, registry, encoders, pending_metas, video_jobs).await?;
 
     *known = current;
     Ok(())

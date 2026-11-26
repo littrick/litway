@@ -18,7 +18,7 @@ use pixelforge::{
 };
 
 use crate::convert::{crop_to_even, even_dimensions, frame_to_rgba, rgba_to_i420};
-use crate::{Backend, EncodeFrame, EncodedPacket, EncoderConfig, VideoEncoder};
+use crate::{Backend, EncodeFrame, EncodeOutput, EncodedPacket, EncoderConfig, VideoEncoder};
 
 static CONTEXT: OnceLock<Option<VideoContext>> = OnceLock::new();
 
@@ -87,15 +87,15 @@ impl VideoEncoder for VulkanEncoder {
         !self.failed
     }
 
-    fn encode(&mut self, frame: EncodeFrame<'_>) -> Option<EncodedPacket> {
+    fn encode(&mut self, frame: EncodeFrame<'_>) -> EncodeOutput {
         if (frame.width, frame.height) != (self.width, self.height) {
             // 调用方应在尺寸变化时重建编码器；这里不尝试重配，
             // 避免向固定尺寸的 VideoSession 提交错误帧。
-            return None;
+            return EncodeOutput::Skipped;
         }
         let (width, height) = even_dimensions(frame.width, frame.height);
         if width == 0 || height == 0 {
-            return None;
+            return EncodeOutput::Skipped;
         }
         let prepare_started = std::time::Instant::now();
         let yuv = {
@@ -118,7 +118,7 @@ impl VideoEncoder for VulkanEncoder {
                     pixels = frame.pixels.len(),
                     "invalid Vulkan h264 input"
                 );
-                return None;
+                return EncodeOutput::Skipped;
             };
             let rgba = crop_to_even(
                 &rgba,
@@ -147,20 +147,20 @@ impl VideoEncoder for VulkanEncoder {
             Err(error) => {
                 tracing::warn!(%error, "vulkan input slot unavailable");
                 self.failed = true;
-                return None;
+                return EncodeOutput::Skipped;
             }
         };
         if let Err(error) = self.uploader.upload_to(&slot, YuvLayout::I420, &yuv) {
             tracing::warn!(%error, "vulkan YUV upload failed");
             self.failed = true;
-            return None;
+            return EncodeOutput::Skipped;
         }
         let future = match self.encoder.submit(Frame::input(slot)) {
             Ok(future) => future,
             Err(error) => {
                 tracing::warn!(%error, "vulkan encode submit failed");
                 self.failed = true;
-                return None;
+                return EncodeOutput::Skipped;
             }
         };
         let packet = match pollster::block_on(future) {
@@ -168,18 +168,19 @@ impl VideoEncoder for VulkanEncoder {
             Err(error) => {
                 tracing::warn!(%error, "vulkan encode failed");
                 self.failed = true;
-                return None;
+                return EncodeOutput::Skipped;
             }
         };
         if packet.data.is_empty() {
-            return None;
+            return EncodeOutput::Skipped;
         }
         let keyframe = packet.is_key_frame();
-        Some(EncodedPacket {
+        EncodeOutput::Frame(EncodedPacket {
             width,
             height,
             data: packet.data,
             keyframe,
+            serial: frame.serial,
             prepare_us,
             submit_us: submit_started.elapsed().as_micros() as u64,
         })
@@ -231,7 +232,7 @@ fn shared_context() -> Option<&'static VideoContext> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Backend, BackendChoice, EncoderConfig};
+    use crate::{Backend, BackendChoice, EncoderConfig, encode_one};
 
     /// 只创建编码器、不提交帧：不会触发 Intel ANV 的 GPU hang。
     #[test]
@@ -280,14 +281,17 @@ mod tests {
                     pixels[index + 3] = 255;
                 }
             }
-            let Some(packet) = encoder.encode(crate::EncodeFrame {
-                width,
-                height,
-                pixels: &pixels,
-                format: litway_protocol::PixelFormat::Argb8888,
-                window: 0,
-                serial: 0,
-            }) else {
+            let Some(packet) = encode_one(
+                encoder.as_mut(),
+                crate::EncodeFrame {
+                    width,
+                    height,
+                    pixels: &pixels,
+                    format: litway_protocol::PixelFormat::Argb8888,
+                    window: 0,
+                    serial: 0,
+                },
+            ) else {
                 continue;
             };
             assert_eq!((packet.width, packet.height), (width, height));

@@ -118,10 +118,22 @@ pub struct EncodedPacket {
     pub data: Vec<u8>,
     /// 是否 IDR/keyframe；client 可从此包开始解码。
     pub keyframe: bool,
+    /// 输入帧的 serial；流水线延迟输出时用于找回原始 FrameMeta。
+    pub serial: u64,
     /// CPU 像素转换（RGBA/NV12）耗时，微秒。
     pub prepare_us: u64,
     /// GPU 上传 + 编码耗时，微秒。
     pub submit_us: u64,
+}
+
+/// 一次 encode 调用的结果。
+pub enum EncodeOutput {
+    /// 产生了某一帧的编码结果（可能是更早提交的输入）。
+    Frame(EncodedPacket),
+    /// 输入已接受，但流水线尚未产出（延迟 sync）。
+    Queued,
+    /// 输入无效或被编码器跳过。
+    Skipped,
 }
 
 /// server 每窗口持有一个编码器。
@@ -131,8 +143,18 @@ pub trait VideoEncoder: Send {
     /// 输入尺寸；尺寸变化时调用方重建编码器。
     fn dimensions(&self) -> (u32, u32);
 
-    /// 编码一帧；返回 `None` 表示该帧被编码器跳过或输入无效。
-    fn encode(&mut self, frame: EncodeFrame<'_>) -> Option<EncodedPacket>;
+    /// 提交一帧；流水线后端可能返回 `Queued`。
+    fn encode(&mut self, frame: EncodeFrame<'_>) -> EncodeOutput;
+
+    /// 排空流水线中剩余的帧（没有则返回空）。
+    fn flush(&mut self) -> Vec<EncodedPacket> {
+        Vec::new()
+    }
+
+    /// 是否还有延迟输出的帧。
+    fn has_pending(&self) -> bool {
+        false
+    }
 
     /// 硬件后端出错后返回 false，调用方应切换到软件后端。
     fn healthy(&self) -> bool {
@@ -233,6 +255,19 @@ pub fn new_encoder(config: EncoderConfig) -> Option<Box<dyn VideoEncoder>> {
     }
 }
 
+/// 测试辅助：同步语义地拿到一帧的编码结果（流水线后端会 flush）。
+#[cfg(test)]
+pub(crate) fn encode_one(
+    encoder: &mut dyn VideoEncoder,
+    frame: EncodeFrame<'_>,
+) -> Option<EncodedPacket> {
+    match encoder.encode(frame) {
+        EncodeOutput::Frame(packet) => Some(packet),
+        EncodeOutput::Queued => encoder.flush().into_iter().next(),
+        EncodeOutput::Skipped => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,16 +302,18 @@ mod tests {
         .expect("OpenH264 encoder");
         assert_eq!(encoder.backend(), Backend::OpenH264);
         let pixels = vec![32u8; 64 * 64 * 4];
-        let packet = encoder
-            .encode(EncodeFrame {
+        let packet = encode_one(
+            encoder.as_mut(),
+            EncodeFrame {
                 width: 64,
                 height: 64,
                 pixels: &pixels,
                 format: PixelFormat::Argb8888,
                 window: 0,
                 serial: 0,
-            })
-            .expect("encoded packet");
+            },
+        )
+        .expect("encoded packet");
         assert_eq!((packet.width, packet.height), (64, 64));
         assert!(packet.keyframe);
         assert!(packet.data.starts_with(&[0, 0, 0, 1]));

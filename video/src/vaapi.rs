@@ -6,15 +6,18 @@
 //! H.264 编码要求 16 对齐；不足的部分补黑边，`EncodedPacket` 仍报告
 //! 原始（偶数）尺寸，client 解码后按 FrameMeta 裁掉补边。
 
-use std::sync::mpsc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Instant;
 
 use vacc_core::encoder::Encoder as _;
 use vacc_core::encoder::{EncoderConfig as VaccConfig, InputFrame};
 use vacc_vaapi_encode::{VaapiEncoder as VaccVaapiEncoder, VaapiEncoderDevice};
 
 use crate::convert::{even_dimensions, frame_to_nv12_padded_into};
-use crate::{Backend, EncodeFrame, EncodedPacket, EncoderConfig, VideoEncoder};
+use crate::{Backend, EncodeFrame, EncodeOutput, EncodedPacket, EncoderConfig, VideoEncoder};
 
 /// 每 `INTRA_PERIOD` 帧插入 IDR；与 OpenH264 后端保持一致。
 const INTRA_PERIOD: u32 = 120;
@@ -28,18 +31,27 @@ pub(crate) struct VaapiEncoder {
     padded: (u32, u32),
     /// 复用的 padded NV12 buffer，避免每帧分配/缺页。
     buffers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// 编码线程里尚未取出的帧数。
+    pending: Arc<AtomicUsize>,
     failed: bool,
 }
 
 /// 编码结果 + 归还的 y/uv buffer。
-type EncodeReply = (Result<Option<EncodedPacket>, String>, Vec<u8>, Vec<u8>);
+type EncodeReply = (Result<EncodeOutput, String>, Vec<u8>, Vec<u8>);
 
-struct Job {
-    y: Vec<u8>,
-    uv: Vec<u8>,
-    padded: (u32, u32),
-    /// 编码完成后把 y/uv 一起还回来，供下一帧复用。
-    reply: mpsc::SyncSender<EncodeReply>,
+enum Job {
+    Encode {
+        y: Vec<u8>,
+        uv: Vec<u8>,
+        padded: (u32, u32),
+        serial: u64,
+        prepare_us: u64,
+        reply: mpsc::SyncSender<EncodeReply>,
+    },
+    /// 排空流水线；没有 y/uv buffer 需要归还。
+    Flush {
+        reply: mpsc::SyncSender<Result<Vec<EncodedPacket>, String>>,
+    },
 }
 
 /// auto 探测：打开 VA display 并检查 H.264 Main slice encode。
@@ -68,10 +80,13 @@ impl VaapiEncoder {
         let fps = i64::from(config.fps.max(1));
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel::<Job>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let worker_pending = Arc::clone(&pending);
 
         let spawned = thread::Builder::new()
             .name(format!("litway-vaapi-{width}x{height}"))
             .spawn(move || {
+                let pending = worker_pending;
                 let vacc_config = VaccConfig {
                     width: padded_width,
                     height: padded_height,
@@ -93,46 +108,97 @@ impl VaapiEncoder {
                         return;
                     }
                 };
-                let mut pts = 0i64;
+                // serial -> prepare_us；输出可能对应更早提交的帧。
+                let mut inflight: HashMap<u64, u64> = HashMap::new();
                 while let Ok(job) = rx.recv() {
-                    let Job {
-                        y,
-                        uv,
-                        padded,
-                        reply,
-                    } = job;
-                    let frame = InputFrame::packed(padded.0, padded.1, &y, &uv);
-                    let mut result = encoder.encode(&frame, pts);
-                    if let Err(error) = &result {
-                        // iHD 在连续编码约 110 帧后会偶发 internal encoding
-                        // error；重建 session 后从 IDR 继续，避免整条链路
-                        // 回退到软件编码。
-                        tracing::warn!(%error, "VA-API encode failed; recreating encoder");
-                        match make_encoder(&vacc_config) {
-                            Ok(fresh) => {
-                                encoder = fresh;
-                                result = encoder.encode(&frame, pts);
+                    match job {
+                        Job::Encode {
+                            y,
+                            uv,
+                            padded,
+                            serial,
+                            prepare_us,
+                            reply,
+                        } => {
+                            inflight.insert(serial, prepare_us);
+                            let frame = InputFrame::packed(padded.0, padded.1, &y, &uv);
+                            let started = Instant::now();
+                            let mut result = encoder.encode(&frame, serial as i64);
+                            if let Err(error) = &result {
+                                // iHD 在连续编码约 110 帧后会偶发 internal
+                                // encoding error；重建 session 后从 IDR 继续。
+                                tracing::warn!(%error, "VA-API encode failed; recreating encoder");
+                                match make_encoder(&vacc_config) {
+                                    Ok(fresh) => {
+                                        encoder = fresh;
+                                        inflight.clear();
+                                        result = encoder.encode(&frame, serial as i64);
+                                    }
+                                    Err(error) => {
+                                        pending.store(0, Ordering::Release);
+                                        let _ = reply.send((Err(error), y, uv));
+                                        continue;
+                                    }
+                                }
                             }
-                            Err(error) => {
-                                let _ = reply.send((Err(error), y, uv));
-                                continue;
+                            let output = match result {
+                                Ok(mut aus) => match aus.pop() {
+                                    Some(au) => {
+                                        let serial = au.timestamp as u64;
+                                        EncodeOutput::Frame(EncodedPacket {
+                                            width,
+                                            height,
+                                            data: au.data,
+                                            keyframe: au.is_idr,
+                                            serial,
+                                            prepare_us: inflight.remove(&serial).unwrap_or(0),
+                                            submit_us: started.elapsed().as_micros() as u64,
+                                        })
+                                    }
+                                    None => EncodeOutput::Queued,
+                                },
+                                Err(error) => {
+                                    pending.store(0, Ordering::Release);
+                                    let _ = reply.send((Err(error.to_string()), y, uv));
+                                    continue;
+                                }
+                            };
+                            pending.store(encoder.pending_len(), Ordering::Release);
+                            let _ = reply.send((Ok(output), y, uv));
+                        }
+                        Job::Flush { reply } => {
+                            let started = Instant::now();
+                            match encoder.flush() {
+                                Ok(frames) => {
+                                    let count = frames.len().max(1) as u64;
+                                    let submit_us =
+                                        started.elapsed().as_micros() as u64 / count;
+                                    let packets = frames
+                                        .into_iter()
+                                        .map(|au| {
+                                            let serial = au.timestamp as u64;
+                                            EncodedPacket {
+                                                width,
+                                                height,
+                                                data: au.data,
+                                                keyframe: au.is_idr,
+                                                serial,
+                                                prepare_us: inflight
+                                                    .remove(&serial)
+                                                    .unwrap_or(0),
+                                                submit_us,
+                                            }
+                                        })
+                                        .collect();
+                                    pending.store(encoder.pending_len(), Ordering::Release);
+                                    let _ = reply.send(Ok(packets));
+                                }
+                                Err(error) => {
+                                    let _ = reply.send(Err(error.to_string()));
+                                }
                             }
                         }
                     }
-                    let result = result
-                        .map(|aus| {
-                            aus.into_iter().next().map(|au| EncodedPacket {
-                                width,
-                                height,
-                                data: au.data,
-                                keyframe: au.is_idr,
-                                prepare_us: 0,
-                                submit_us: 0,
-                            })
-                        })
-                        .map_err(|error| error.to_string());
-                    let _ = reply.send((result, y, uv));
-                    pts += 1_000_000_000 / fps;
                 }
             });
 
@@ -151,6 +217,7 @@ impl VaapiEncoder {
                     height,
                     padded: (padded_width, padded_height),
                     buffers: vec![(vec![0u8; y_len], vec![0u8; uv_len])],
+                    pending,
                     failed: false,
                 })
             }
@@ -172,14 +239,14 @@ impl VideoEncoder for VaapiEncoder {
         !self.failed
     }
 
-    fn encode(&mut self, frame: EncodeFrame<'_>) -> Option<EncodedPacket> {
+    fn encode(&mut self, frame: EncodeFrame<'_>) -> EncodeOutput {
         if self.failed || (frame.width, frame.height) != (self.width, self.height) {
-            return None;
+            return EncodeOutput::Skipped;
         }
         let prepare_started = std::time::Instant::now();
         let (width, height) = even_dimensions(frame.width, frame.height);
         if width == 0 || height == 0 {
-            return None;
+            return EncodeOutput::Skipped;
         }
         let (padded_width, padded_height) = self.padded;
         let (mut y, mut uv) = self
@@ -220,11 +287,10 @@ impl VideoEncoder for VaapiEncoder {
                     "invalid VA-API h264 input"
                 );
                 self.buffers.push((y, uv));
-                return None;
+                return EncodeOutput::Skipped;
             }
         }
         let prepare_us = prepare_started.elapsed().as_micros() as u64;
-        let submit_started = std::time::Instant::now();
         let span = tracing::trace_span!(
             target: "litway.trace",
             "server_encode",
@@ -237,42 +303,59 @@ impl VideoEncoder for VaapiEncoder {
         let _guard = span.enter();
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let job = Job {
+        let job = Job::Encode {
             y,
             uv,
             padded: (padded_width, padded_height),
+            serial: frame.serial,
+            prepare_us,
             reply: reply_tx,
         };
         if let Err(error) = self.tx.send(job) {
-            let Job { y, uv, .. } = error.0;
+            let Job::Encode { y, uv, .. } = error.0 else {
+                unreachable!("sent an Encode job");
+            };
             self.buffers.push((y, uv));
             tracing::warn!("VA-API encoder thread stopped");
             self.failed = true;
-            return None;
+            return EncodeOutput::Skipped;
         }
         match reply_rx.recv() {
-            Ok((Ok(Some(mut packet)), y, uv)) => {
+            Ok((Ok(output), y, uv)) => {
                 self.buffers.push((y, uv));
-                packet.prepare_us = prepare_us;
-                packet.submit_us = submit_started.elapsed().as_micros() as u64;
-                Some(packet)
-            }
-            Ok((Ok(None), y, uv)) => {
-                self.buffers.push((y, uv));
-                None
+                output
             }
             Ok((Err(error), y, uv)) => {
                 self.buffers.push((y, uv));
                 tracing::warn!(%error, "VA-API encode failed");
                 self.failed = true;
-                None
+                EncodeOutput::Skipped
             }
             Err(_) => {
                 tracing::warn!("VA-API encoder thread exited");
                 self.failed = true;
-                None
+                EncodeOutput::Skipped
             }
         }
+    }
+
+    fn flush(&mut self) -> Vec<EncodedPacket> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self.tx.send(Job::Flush { reply: reply_tx }).is_err() {
+            return Vec::new();
+        }
+        match reply_rx.recv() {
+            Ok(Ok(packets)) => packets,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "VA-API flush failed");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0
     }
 }
 
@@ -287,7 +370,7 @@ fn padded_dimensions(width: u32, height: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BackendChoice, new_encoder};
+    use crate::{BackendChoice, encode_one, new_encoder};
 
     #[test]
     #[ignore = "需要 VA-API H.264 编码设备"]
@@ -324,16 +407,18 @@ mod tests {
         let mut decoded = 0;
         for n in 0..3u32 {
             let pixels = test_pixels(width, height, n);
-            let packet = encoder
-                .encode(EncodeFrame {
+            let packet = encode_one(
+                encoder.as_mut(),
+                EncodeFrame {
                     width,
                     height,
                     pixels: &pixels,
                     format: litway_protocol::PixelFormat::Argb8888,
                     window: 0,
                     serial: 0,
-                })
-                .expect("packet");
+                },
+            )
+            .expect("packet");
             assert_eq!((packet.width, packet.height), (width, height));
             assert!(packet.data.starts_with(&[0, 0, 1]));
             if let Some(frame) = decoder.decode(&packet.data).expect("decode") {
@@ -362,16 +447,18 @@ mod tests {
         ))
         .expect("encoder");
         let pixels = test_pixels(width, height, 0);
-        let packet = encoder
-            .encode(EncodeFrame {
+        let packet = encode_one(
+            encoder.as_mut(),
+            EncodeFrame {
                 width,
                 height,
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
                 window: 0,
                 serial: 0,
-            })
-            .expect("packet");
+            },
+        )
+        .expect("packet");
         assert_eq!((packet.width, packet.height), (width, height));
         let mut decoder = Decoder::new().expect("openh264 decoder");
         let frame = decoder
@@ -379,6 +466,48 @@ mod tests {
             .expect("decode")
             .expect("decoded frame");
         assert_eq!(frame.dimensions(), (320, 240), "padded decode size");
+    }
+
+    #[test]
+    #[ignore = "需要 VA-API H.264 编码设备"]
+    fn pipelines_frames_with_deferred_sync() {
+        let (width, height) = (320u32, 240u32);
+        let mut encoder = new_encoder(EncoderConfig::new(
+            width,
+            height,
+            30,
+            2_000_000,
+            BackendChoice::Vaapi,
+        ))
+        .expect("encoder");
+        let pixels0 = test_pixels(width, height, 0);
+        let first = encoder.encode(EncodeFrame {
+            width,
+            height,
+            pixels: &pixels0,
+            format: litway_protocol::PixelFormat::Argb8888,
+            window: 1,
+            serial: 11,
+        });
+        assert!(matches!(first, EncodeOutput::Queued), "first frame queued");
+
+        let pixels1 = test_pixels(width, height, 1);
+        let second = encoder.encode(EncodeFrame {
+            width,
+            height,
+            pixels: &pixels1,
+            format: litway_protocol::PixelFormat::Argb8888,
+            window: 1,
+            serial: 12,
+        });
+        let EncodeOutput::Frame(packet) = second else {
+            panic!("second encode should drain frame 11");
+        };
+        assert_eq!(packet.serial, 11);
+
+        let rest = encoder.flush();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].serial, 12);
     }
 
     #[test]
@@ -397,14 +526,17 @@ mod tests {
         let mut keyframes = 0;
         for n in 0..250u32 {
             let pixels = test_pixels(width, height, n);
-            if let Some(packet) = encoder.encode(EncodeFrame {
-                width,
-                height,
-                pixels: &pixels,
-                format: litway_protocol::PixelFormat::Argb8888,
-                window: 0,
-                serial: 0,
-            }) {
+            if let Some(packet) = encode_one(
+                encoder.as_mut(),
+                EncodeFrame {
+                    width,
+                    height,
+                    pixels: &pixels,
+                    format: litway_protocol::PixelFormat::Argb8888,
+                    window: 0,
+                    serial: 0,
+                },
+            ) {
                 packets += 1;
                 keyframes += u32::from(packet.keyframe);
             }
@@ -434,16 +566,18 @@ mod tests {
         .expect("encoder");
         assert_eq!(encoder.backend(), Backend::Vaapi);
         let pixels = test_pixels(width, height, 0);
-        let packet = encoder
-            .encode(EncodeFrame {
+        let packet = encode_one(
+            encoder.as_mut(),
+            EncodeFrame {
                 width,
                 height,
                 pixels: &pixels,
                 format: litway_protocol::PixelFormat::Argb8888,
                 window: 1,
                 serial: 0,
-            })
-            .expect("packet");
+            },
+        )
+        .expect("packet");
         // 对外仍报告原始尺寸；client 解码后裁剪补边。
         assert_eq!((packet.width, packet.height), (319, 239));
         let mut decoder = Decoder::new().expect("openh264 decoder");

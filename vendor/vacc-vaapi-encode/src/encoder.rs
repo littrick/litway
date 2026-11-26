@@ -13,6 +13,7 @@ use libva::{
     Buffer, Config, Context, Display, EncCodedBuffer, Image, Picture, VAEntrypoint, VAProfile,
     VAConfigAttrib, VAConfigAttribType,
 };
+use std::collections::VecDeque;
 use std::rc::Rc;
 use vacc_core::encoder::{EncodedFrame, Encoder, EncoderConfig, EncoderInfo, FrameKind, InputFrame};
 use vacc_core::session::Extent2D;
@@ -70,6 +71,20 @@ pub struct VaapiEncoder {
     level_idc: u8,
     /// 复用的 coded buffer；4K 一个约 16.7MB，避免每帧分配/释放。
     coded_pool: Vec<EncCodedBuffer>,
+    /// 已提交、尚未 sync/读取的帧；延迟 sync 让 GPU 编码和下一帧准备重叠。
+    pending: VecDeque<PendingFrame>,
+}
+
+/// 流水线深度：提交当前帧后最多保留 1 帧未 sync。
+const MAX_PENDING: usize = 1;
+
+struct PendingFrame {
+    surface_idx: usize,
+    coded: EncCodedBuffer,
+    frame_index: u32,
+    timestamp: i64,
+    is_idr: bool,
+    poc_lsb: u16,
 }
 
 impl VaapiEncoder {
@@ -154,6 +169,7 @@ impl VaapiEncoder {
             frame_index: 0,
             level_idc: h264_level_idc(width, height, config.fps_num, config.fps_den),
             coded_pool: Vec::new(),
+            pending: VecDeque::new(),
         })
     }
 
@@ -496,30 +512,64 @@ impl Encoder for VaapiEncoder {
             .begin()
             .and_then(|p| p.render())
             .and_then(|p| p.end())
-            .and_then(|p| match p.sync() {
-                Ok(p) => Ok(p),
-                Err((e, _)) => Err(e),
-            })
             .map_err(|e| Error::VaApi(format!("render: {}", e)))?;
 
-        // 4. Read back the coded bitstream (Annex B)，然后把 buffer 放回复用池。
-        let data = Self::read_coded(&coded)?;
-        self.coded_pool.push(coded);
-        self.frame_index += 1;
-
-        Ok(vec![EncodedFrame {
-            frame_index: self.frame_index - 1,
+        // 4. 不立即 sync：先把 surface/coded buffer 挂起，让下一帧的
+        //    upload/参数准备和本帧 GPU 编码重叠；超过深度再取最老的一帧。
+        self.pending.push_back(PendingFrame {
+            surface_idx: idx,
+            coded,
+            frame_index: self.frame_index,
             timestamp,
-            dts: timestamp,
-            data,
             is_idr,
-            kind: if is_idr { FrameKind::I } else { FrameKind::P },
-            poc: poc_lsb as i32,
-        }])
+            poc_lsb,
+        });
+        self.frame_index += 1;
+        let mut out = Vec::new();
+        if self.pending.len() > MAX_PENDING {
+            out.push(self.drain_one()?);
+        }
+        Ok(out)
     }
 
     fn flush(&mut self) -> Result<Vec<EncodedFrame>, Self::Error> {
-        // Synchronous backend: nothing in flight.
-        Ok(Vec::new())
+        let mut out = Vec::with_capacity(self.pending.len());
+        while !self.pending.is_empty() {
+            out.push(self.drain_one()?);
+        }
+        Ok(out)
+    }
+}
+
+impl VaapiEncoder {
+    /// sync 最老的 pending 帧并读出 Annex B。
+    fn drain_one(&mut self) -> Result<EncodedFrame, Error> {
+        let pending = self
+            .pending
+            .pop_front()
+            .ok_or_else(|| Error::InvalidState("no pending frame".into()))?;
+        self.surfaces[pending.surface_idx]
+            .sync()
+            .map_err(|e| Error::VaApi(format!("sync: {}", e)))?;
+        let data = Self::read_coded(&pending.coded)?;
+        self.coded_pool.push(pending.coded);
+        Ok(EncodedFrame {
+            frame_index: pending.frame_index,
+            timestamp: pending.timestamp,
+            dts: pending.timestamp,
+            data,
+            is_idr: pending.is_idr,
+            kind: if pending.is_idr {
+                FrameKind::I
+            } else {
+                FrameKind::P
+            },
+            poc: i32::from(pending.poc_lsb),
+        })
+    }
+
+    /// 当前流水线里尚未取出的帧数。
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 }

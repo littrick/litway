@@ -13,6 +13,10 @@ vaapi = ["dep:vacc-vaapi-encode", "dep:vacc-core", "dep:vacc-libva"]
 litway-protocol = { path = "../protocol" }
 rayon = "1"
 
+[dev-dependencies]
+# 仅测试：memfd/ioctl 构造 udmabuf 供 dmabuf 导入用例使用。
+libc = "0.2"
+
 [target.'cfg(not(target_env = "musl"))'.dependencies]
 openh264 = "0.9"
 pixelforge = "0.14"

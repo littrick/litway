@@ -9,6 +9,7 @@
 //! `FrameCodec::H264` 发送路径。
 
 use std::fmt;
+use std::sync::Arc;
 
 use litway_protocol::PixelFormat;
 
@@ -103,16 +104,57 @@ impl EncoderConfig {
     }
 }
 
-/// 一帧待编码的 CPU 像素。
+/// 一帧待编码的像素：CPU 内存或 dmabuf。
 pub struct EncodeFrame<'a> {
     pub width: u32,
     pub height: u32,
+    /// CPU 像素；dmabuf 直连时为空切片。
     pub pixels: &'a [u8],
     pub format: PixelFormat,
+    /// P3：dmabuf 直连；硬件后端可直接导入，软件后端只能跳过。
+    #[cfg(unix)]
+    pub dmabuf: Option<Arc<DmaBufFrame>>,
     /// trace 里用于标识来源窗口；0 表示未知。
     pub window: u64,
     /// 帧序号；trace 里与 publish/network/decode 等阶段关联。
     pub serial: u64,
+}
+
+impl<'a> EncodeFrame<'a> {
+    /// CPU 像素帧。
+    pub fn cpu(
+        width: u32,
+        height: u32,
+        pixels: &'a [u8],
+        format: PixelFormat,
+        window: u64,
+        serial: u64,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            pixels,
+            format,
+            #[cfg(unix)]
+            dmabuf: None,
+            window,
+            serial,
+        }
+    }
+
+    /// dmabuf 帧；没有 CPU 像素。
+    #[cfg(unix)]
+    pub fn from_dmabuf(dmabuf: Arc<DmaBufFrame>, window: u64, serial: u64) -> Self {
+        Self {
+            width: dmabuf.width,
+            height: dmabuf.height,
+            pixels: &[],
+            format: dmabuf.format,
+            dmabuf: Some(dmabuf),
+            window,
+            serial,
+        }
+    }
 }
 
 /// 编码后的 Annex B H.264 数据。
@@ -163,6 +205,11 @@ pub trait VideoEncoder: Send {
     /// 硬件后端出错后返回 false，调用方应切换到软件后端。
     fn healthy(&self) -> bool {
         true
+    }
+
+    /// 是否支持把 dmabuf 直接导入编码（P3 零拷贝）。
+    fn supports_dmabuf(&self) -> bool {
+        false
     }
 }
 
@@ -308,14 +355,7 @@ mod tests {
         let pixels = vec![32u8; 64 * 64 * 4];
         let packet = encode_one(
             encoder.as_mut(),
-            EncodeFrame {
-                width: 64,
-                height: 64,
-                pixels: &pixels,
-                format: PixelFormat::Argb8888,
-                window: 0,
-                serial: 0,
-            },
+            EncodeFrame::cpu(64, 64, &pixels, PixelFormat::Argb8888, 0, 0),
         )
         .expect("encoded packet");
         assert_eq!((packet.width, packet.height), (64, 64));
@@ -337,14 +377,7 @@ mod tests {
         .expect("OpenH264 encoder");
         assert_eq!(encoder.dimensions(), (64, 64));
         let pixels = vec![0u8; 32 * 32 * 4];
-        encoder.encode(EncodeFrame {
-            width: 32,
-            height: 32,
-            pixels: &pixels,
-            format: PixelFormat::Argb8888,
-            window: 0,
-            serial: 0,
-        });
+        encoder.encode(EncodeFrame::cpu(32, 32, &pixels, PixelFormat::Argb8888, 0, 0));
         assert_eq!(encoder.dimensions(), (32, 32));
     }
 }

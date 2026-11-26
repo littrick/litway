@@ -18,6 +18,8 @@ use vacc_vaapi_encode::{VaapiEncoder as VaccVaapiEncoder, VaapiEncoderDevice};
 
 use crate::convert::{even_dimensions, frame_to_nv12_padded_into};
 use crate::{Backend, EncodeFrame, EncodeOutput, EncodedPacket, EncoderConfig, VideoEncoder};
+#[cfg(unix)]
+use crate::DmaBufFrame;
 
 /// 每 `INTRA_PERIOD` 帧插入 IDR；与 OpenH264 后端保持一致。
 const INTRA_PERIOD: u32 = 120;
@@ -33,6 +35,8 @@ pub(crate) struct VaapiEncoder {
     buffers: Vec<(Vec<u8>, Vec<u8>)>,
     /// 编码线程里尚未取出的帧数。
     pending: Arc<AtomicUsize>,
+    /// 驱动是否支持 VPP，可走 dmabuf 零拷贝。
+    dmabuf: bool,
     failed: bool,
 }
 
@@ -46,6 +50,13 @@ enum Job {
         padded: (u32, u32),
         serial: u64,
         prepare_us: u64,
+        reply: mpsc::SyncSender<EncodeReply>,
+    },
+    /// P3：导入 dmabuf 后经 VPP 编码。
+    #[cfg(unix)]
+    EncodeDmabuf {
+        dmabuf: Arc<DmaBufFrame>,
+        serial: u64,
         reply: mpsc::SyncSender<EncodeReply>,
     },
     /// 排空流水线；没有 y/uv buffer 需要归还。
@@ -78,7 +89,7 @@ impl VaapiEncoder {
             return None;
         }
         let fps = i64::from(config.fps.max(1));
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<bool>>(1);
         let (tx, rx) = mpsc::channel::<Job>();
         let pending = Arc::new(AtomicUsize::new(0));
         let worker_pending = Arc::clone(&pending);
@@ -97,17 +108,26 @@ impl VaapiEncoder {
                     max_ref_frames: 1,
                     ..Default::default()
                 };
-                let mut encoder = match make_encoder(&vacc_config) {
-                    Ok(encoder) => {
-                        let _ = ready_tx.send(true);
-                        encoder
-                    }
+                let device = match VaapiEncoderDevice::new() {
+                    Ok(device) => device,
                     Err(error) => {
-                        tracing::warn!(%error, width, height, "failed to create VA-API encoder");
-                        let _ = ready_tx.send(false);
+                        tracing::warn!(%error, width, height, "failed to open VA-API device");
+                        let _ = ready_tx.send(None);
                         return;
                     }
                 };
+                let display = device.display().clone();
+                let mut encoder = match open_encoder(&display, &vacc_config) {
+                    Ok(encoder) => encoder,
+                    Err(error) => {
+                        tracing::warn!(%error, width, height, "failed to create VA-API encoder");
+                        let _ = ready_tx.send(None);
+                        return;
+                    }
+                };
+                // VPP 可用才启用 dmabuf 直连。
+                let dmabuf_capable = encoder.supports_vpp();
+                let _ = ready_tx.send(Some(dmabuf_capable));
                 // serial -> prepare_us；输出可能对应更早提交的帧。
                 let mut inflight: HashMap<u64, u64> = HashMap::new();
                 while let Ok(job) = rx.recv() {
@@ -128,7 +148,7 @@ impl VaapiEncoder {
                                 // iHD 在连续编码约 110 帧后会偶发 internal
                                 // encoding error；重建 session 后从 IDR 继续。
                                 tracing::warn!(%error, "VA-API encode failed; recreating encoder");
-                                match make_encoder(&vacc_config) {
+                                match open_encoder(&display, &vacc_config) {
                                     Ok(fresh) => {
                                         encoder = fresh;
                                         inflight.clear();
@@ -165,6 +185,63 @@ impl VaapiEncoder {
                             };
                             pending.store(encoder.pending_len(), Ordering::Release);
                             let _ = reply.send((Ok(output), y, uv));
+                        }
+                        #[cfg(unix)]
+                        Job::EncodeDmabuf {
+                            dmabuf,
+                            serial,
+                            reply,
+                        } => {
+                            inflight.insert(serial, 0);
+                            let started = Instant::now();
+                            let mut result = import_and_encode(&display, &mut encoder, &dmabuf, serial);
+                            if let Err(error) = &result {
+                                // 与 CPU 路径一致：iHD 偶发 internal error 时重建
+                                // 后重试一次。
+                                tracing::warn!(%error, "VA-API dmabuf encode failed; recreating encoder");
+                                match open_encoder(&display, &vacc_config) {
+                                    Ok(fresh) => {
+                                        encoder = fresh;
+                                        inflight.clear();
+                                        inflight.insert(serial, 0);
+                                        result =
+                                            import_and_encode(&display, &mut encoder, &dmabuf, serial);
+                                    }
+                                    Err(error) => {
+                                        pending.store(0, Ordering::Release);
+                                        let _ = reply.send((Err(error), Vec::new(), Vec::new()));
+                                        continue;
+                                    }
+                                }
+                            }
+                            let output = match result {
+                                Ok(mut aus) => match aus.pop() {
+                                    Some(au) => {
+                                        let serial = au.timestamp as u64;
+                                        EncodeOutput::Frame(EncodedPacket {
+                                            width,
+                                            height,
+                                            data: au.data,
+                                            keyframe: au.is_idr,
+                                            serial,
+                                            prepare_us: inflight.remove(&serial).unwrap_or(0),
+                                            submit_us: started.elapsed().as_micros() as u64,
+                                        })
+                                    }
+                                    None => EncodeOutput::Queued,
+                                },
+                                Err(error) => {
+                                    pending.store(0, Ordering::Release);
+                                    let _ = reply.send((
+                                        Err(error.to_string()),
+                                        Vec::new(),
+                                        Vec::new(),
+                                    ));
+                                    continue;
+                                }
+                            };
+                            pending.store(encoder.pending_len(), Ordering::Release);
+                            let _ = reply.send((Ok(output), Vec::new(), Vec::new()));
                         }
                         Job::Flush { reply } => {
                             let started = Instant::now();
@@ -204,8 +281,14 @@ impl VaapiEncoder {
             return None;
         }
         match ready_rx.recv() {
-            Ok(true) => {
-                tracing::info!(backend = "vaapi", width, height, "video encoder ready");
+            Ok(Some(dmabuf)) => {
+                tracing::info!(
+                    backend = "vaapi",
+                    width,
+                    height,
+                    dmabuf,
+                    "video encoder ready"
+                );
                 let y_len = (padded_width * padded_height) as usize;
                 let uv_len = y_len / 2;
                 Some(Self {
@@ -215,10 +298,53 @@ impl VaapiEncoder {
                     padded: (padded_width, padded_height),
                     buffers: vec![(vec![0u8; y_len], vec![0u8; uv_len])],
                     pending,
+                    dmabuf,
                     failed: false,
                 })
             }
             _ => None,
+        }
+    }
+
+    /// P3：把 dmabuf 送进编码线程导入 + VPP；没有 CPU 像素参与。
+    #[cfg(unix)]
+    fn encode_dmabuf(&mut self, dmabuf: Arc<DmaBufFrame>, window: u64, serial: u64) -> EncodeOutput {
+        if !self.dmabuf {
+            tracing::debug!("dmabuf frame on non-VPP VA-API encoder; skipped");
+            return EncodeOutput::Skipped;
+        }
+        let span = tracing::trace_span!(
+            target: "litway.trace",
+            "server_encode",
+            backend = "vaapi",
+            dmabuf = true,
+            window,
+            serial
+        );
+        let _guard = span.enter();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if let Err(error) = self.tx.send(Job::EncodeDmabuf {
+            dmabuf,
+            serial,
+            reply: reply_tx,
+        }) {
+            drop(error.0);
+            tracing::warn!("VA-API encoder thread stopped");
+            self.failed = true;
+            return EncodeOutput::Skipped;
+        }
+        match reply_rx.recv() {
+            Ok((Ok(output), _, _)) => output,
+            Ok((Err(error), _, _)) => {
+                // 单帧导入/转换失败不回退软编：窗口下一帧继续尝试。
+                tracing::warn!(%error, "VA-API dmabuf encode failed");
+                EncodeOutput::Skipped
+            }
+            Err(_) => {
+                tracing::warn!("VA-API encoder thread exited");
+                self.failed = true;
+                EncodeOutput::Skipped
+            }
         }
     }
 }
@@ -236,9 +362,17 @@ impl VideoEncoder for VaapiEncoder {
         !self.failed
     }
 
+    fn supports_dmabuf(&self) -> bool {
+        self.dmabuf
+    }
+
     fn encode(&mut self, frame: EncodeFrame<'_>) -> EncodeOutput {
         if self.failed || (frame.width, frame.height) != (self.width, self.height) {
             return EncodeOutput::Skipped;
+        }
+        #[cfg(unix)]
+        if let Some(dmabuf) = frame.dmabuf.clone() {
+            return self.encode_dmabuf(dmabuf, frame.window, frame.serial);
         }
         let prepare_started = std::time::Instant::now();
         let (width, height) = even_dimensions(frame.width, frame.height);
@@ -353,8 +487,126 @@ impl VideoEncoder for VaapiEncoder {
     }
 }
 
-fn make_encoder(config: &VaccConfig) -> Result<VaccVaapiEncoder, String> {
-    VaccVaapiEncoder::new(config).map_err(|error| error.to_string())
+fn open_encoder(
+    display: &std::rc::Rc<libva::Display>,
+    config: &VaccConfig,
+) -> Result<VaccVaapiEncoder, String> {
+    VaccVaapiEncoder::open_on(display, config).map_err(|error| error.to_string())
+}
+
+/// P3：导入 dmabuf 后交给 VPP 编码。导入的 surface 由 VPP sync 后释放。
+#[cfg(unix)]
+fn import_and_encode(
+    display: &std::rc::Rc<libva::Display>,
+    encoder: &mut VaccVaapiEncoder,
+    dmabuf: &DmaBufFrame,
+    serial: u64,
+) -> Result<Vec<vacc_core::encoder::EncodedFrame>, String> {
+    let surface = import_dmabuf(display, dmabuf)?;
+    encoder
+        .encode_va_surface(surface, serial as i64)
+        .map_err(|error| error.to_string())
+}
+
+/// 用于 `vaCreateSurfaces(DRM_PRIME_2)` 的 descriptor 包装。
+#[cfg(unix)]
+struct PrimeDescriptor(Box<libva::VADRMPRIMESurfaceDescriptor>);
+
+#[cfg(unix)]
+impl libva::SurfaceMemoryDescriptor for PrimeDescriptor {
+    fn add_attrs(
+        &mut self,
+        attrs: &mut Vec<libva::VASurfaceAttrib>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        attrs.push(libva::VASurfaceAttrib::new_memory_type(
+            libva::MemoryType::DrmPrime2,
+        ));
+        attrs.push(libva::VASurfaceAttrib::new_buffer_descriptor(
+            self.0.as_mut(),
+        ));
+        // descriptor 由 self 持有，Surface 会保存它直到 surface 销毁。
+        None
+    }
+}
+
+/// 把 `DmaBufFrame` 导入为 VA RGB surface。
+///
+/// 驱动在 `vaCreateSurfaces` 后会自己持有 dma-buf 引用，且不会关闭传入
+/// 的 fd；这里借用 plane fd，函数返回后由调用方继续持有 `DmaBufFrame`
+/// 直到 VPP 完成（实际上 surface 已持有资源，提前 drop 也安全）。
+#[cfg(unix)]
+fn import_dmabuf(
+    display: &std::rc::Rc<libva::Display>,
+    dmabuf: &DmaBufFrame,
+) -> Result<libva::Surface<PrimeDescriptor>, String> {
+    use std::os::fd::AsRawFd;
+
+    if dmabuf.planes.is_empty() || dmabuf.planes.len() > 4 {
+        return Err(format!("unsupported plane count {}", dmabuf.planes.len()));
+    }
+    // descriptor 的 surface fourcc 是 VA fourcc，layer 里才是 DRM fourcc。
+    let fourcc = va_fourcc(dmabuf.fourcc)
+        .ok_or_else(|| format!("unsupported DRM fourcc {:#x}", dmabuf.fourcc))?;
+    // SAFETY：C 结构先清零，再逐字段填满有效值。
+    let mut desc: libva::VADRMPRIMESurfaceDescriptor = unsafe { std::mem::zeroed() };
+    desc.fourcc = fourcc;
+    desc.width = dmabuf.width;
+    desc.height = dmabuf.height;
+    desc.num_objects = dmabuf.planes.len() as u32;
+    desc.num_layers = 1;
+    for (index, plane) in dmabuf.planes.iter().enumerate() {
+        desc.objects[index].fd = plane.fd.as_raw_fd();
+        desc.objects[index].size = plane_size(plane, dmabuf.height)?;
+        desc.objects[index].drm_format_modifier = plane.modifier;
+        desc.layers[0].object_index[index] = index as u32;
+        desc.layers[0].offset[index] = plane.offset;
+        desc.layers[0].pitch[index] = plane.stride;
+    }
+    desc.layers[0].drm_format = dmabuf.fourcc;
+    desc.layers[0].num_planes = dmabuf.planes.len() as u32;
+
+    display
+        .create_surfaces::<PrimeDescriptor>(
+            libva::VA_RT_FORMAT_RGB32,
+            None,
+            dmabuf.width,
+            dmabuf.height,
+            None,
+            vec![PrimeDescriptor(Box::new(desc))],
+        )
+        .map_err(|error| format!("vaCreateSurfaces(DRM_PRIME_2): {error}"))?
+        .pop()
+        .ok_or_else(|| "vaCreateSurfaces returned no surface".to_string())
+}
+
+/// DRM fourcc → VA fourcc（descriptor 的 surface fourcc 用 VA 命名）。
+#[cfg(unix)]
+fn va_fourcc(drm_fourcc: u32) -> Option<u32> {
+    const DRM_ARGB8888: u32 = 0x3432_5241; // 'AR24'：内存 B,G,R,A
+    const DRM_XRGB8888: u32 = 0x3432_5258;
+    const DRM_ABGR8888: u32 = 0x3432_4241;
+    const DRM_XBGR8888: u32 = 0x3432_4258;
+    match drm_fourcc {
+        DRM_ARGB8888 => Some(libva::VA_FOURCC_BGRA),
+        DRM_XRGB8888 => Some(libva::VA_FOURCC_BGRX),
+        DRM_ABGR8888 => Some(libva::VA_FOURCC_RGBA),
+        DRM_XBGR8888 => Some(libva::VA_FOURCC_RGBX),
+        _ => None,
+    }
+}
+
+/// dma-buf 对象大小；`lseek(SEEK_END)` 不可用时退回 stride × height。
+#[cfg(unix)]
+fn plane_size(plane: &crate::DmaBufPlane, height: u32) -> Result<u32, String> {
+    use std::io::{Seek, SeekFrom};
+
+    let file = std::fs::File::from(plane.fd.try_clone().map_err(|error| error.to_string())?);
+    let seeked = {
+        let mut file = file;
+        file.seek(SeekFrom::End(0)).unwrap_or(0)
+    };
+    let fallback = u64::from(plane.stride) * u64::from(height);
+    u32::try_from(seeked.max(fallback)).map_err(|_| "dmabuf larger than 4GiB".to_string())
 }
 
 fn padded_dimensions(width: u32, height: u32) -> (u32, u32) {
@@ -403,14 +655,7 @@ mod tests {
             let pixels = test_pixels(width, height, n);
             let packet = encode_one(
                 encoder.as_mut(),
-                EncodeFrame {
-                    width,
-                    height,
-                    pixels: &pixels,
-                    format: litway_protocol::PixelFormat::Argb8888,
-                    window: 0,
-                    serial: 0,
-                },
+                EncodeFrame::cpu(width, height, &pixels, litway_protocol::PixelFormat::Argb8888, 0, 0),
             )
             .expect("packet");
             assert_eq!((packet.width, packet.height), (width, height));
@@ -443,14 +688,7 @@ mod tests {
         let pixels = test_pixels(width, height, 0);
         let packet = encode_one(
             encoder.as_mut(),
-            EncodeFrame {
-                width,
-                height,
-                pixels: &pixels,
-                format: litway_protocol::PixelFormat::Argb8888,
-                window: 0,
-                serial: 0,
-            },
+            EncodeFrame::cpu(width, height, &pixels, litway_protocol::PixelFormat::Argb8888, 0, 0),
         )
         .expect("packet");
         assert_eq!((packet.width, packet.height), (width, height));
@@ -475,25 +713,25 @@ mod tests {
         ))
         .expect("encoder");
         let pixels0 = test_pixels(width, height, 0);
-        let first = encoder.encode(EncodeFrame {
+        let first = encoder.encode(EncodeFrame::cpu(
             width,
             height,
-            pixels: &pixels0,
-            format: litway_protocol::PixelFormat::Argb8888,
-            window: 1,
-            serial: 11,
-        });
+            &pixels0,
+            litway_protocol::PixelFormat::Argb8888,
+            1,
+            11,
+        ));
         assert!(matches!(first, EncodeOutput::Queued), "first frame queued");
 
         let pixels1 = test_pixels(width, height, 1);
-        let second = encoder.encode(EncodeFrame {
+        let second = encoder.encode(EncodeFrame::cpu(
             width,
             height,
-            pixels: &pixels1,
-            format: litway_protocol::PixelFormat::Argb8888,
-            window: 1,
-            serial: 12,
-        });
+            &pixels1,
+            litway_protocol::PixelFormat::Argb8888,
+            1,
+            12,
+        ));
         let EncodeOutput::Frame(packet) = second else {
             panic!("second encode should drain frame 11");
         };
@@ -522,14 +760,7 @@ mod tests {
             let pixels = test_pixels(width, height, n);
             if let Some(packet) = encode_one(
                 encoder.as_mut(),
-                EncodeFrame {
-                    width,
-                    height,
-                    pixels: &pixels,
-                    format: litway_protocol::PixelFormat::Argb8888,
-                    window: 0,
-                    serial: 0,
-                },
+                EncodeFrame::cpu(width, height, &pixels, litway_protocol::PixelFormat::Argb8888, 0, 0),
             ) {
                 packets += 1;
                 keyframes += u32::from(packet.keyframe);
@@ -562,14 +793,7 @@ mod tests {
         let pixels = test_pixels(width, height, 0);
         let packet = encode_one(
             encoder.as_mut(),
-            EncodeFrame {
-                width,
-                height,
-                pixels: &pixels,
-                format: litway_protocol::PixelFormat::Argb8888,
-                window: 1,
-                serial: 0,
-            },
+            EncodeFrame::cpu(width, height, &pixels, litway_protocol::PixelFormat::Argb8888, 1, 0),
         )
         .expect("packet");
         // 对外仍报告原始尺寸；client 解码后裁剪补边。
@@ -860,6 +1084,167 @@ mod tests {
         assert!(aus[0].is_idr, "第一帧必须是 IDR");
         assert_eq!(aus[0].timestamp, 11);
         assert!(!aus[0].data.is_empty(), "VPP 编码输出为空");
+    }
+
+    /// 用 memfd + `/dev/udmabuf` 造一块填充红色的线性 ARGB dma-buf。
+    ///
+    /// 返回 udmabuf 的 fd；memfd 在创建后即可关闭（udmabuf 持有引用）。
+    #[cfg(target_os = "linux")]
+    unsafe fn create_udmabuf(size: u32) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let control = match std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/udmabuf")
+        {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("open /dev/udmabuf: {error}");
+                return None;
+            }
+        };
+        let name = std::ffi::CString::new("litway-vaapi-test").ok()?;
+        // SAFETY：name 是有效 C 字符串。
+        // udmabuf 要求 memfd 允许 seal，并在导入前阻止 resize。
+        let memfd = unsafe {
+            libc::memfd_create(
+                name.as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if memfd < 0 {
+            eprintln!("memfd_create: {}", std::io::Error::last_os_error());
+            return None;
+        }
+        // SAFETY：memfd 由内核返回，所有权转交 OwnedFd。
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd) };
+        // SAFETY：fd 有效。
+        if unsafe { libc::ftruncate(memfd.as_raw_fd(), i64::from(size)) } != 0 {
+            eprintln!("ftruncate: {}", std::io::Error::last_os_error());
+            return None;
+        }
+        // 填红色：内存布局 B,G,R,A。
+        // SAFETY：mmap 长度与 ftruncate 一致。
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                memfd.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return None;
+        }
+        // SAFETY：mapped 指向 size 字节的可写映射。
+        unsafe {
+            let data = std::slice::from_raw_parts_mut(mapped as *mut u8, size as usize);
+            for pixel in data.chunks_exact_mut(4) {
+                pixel[0] = 0;
+                pixel[1] = 0;
+                pixel[2] = 255;
+                pixel[3] = 255;
+            }
+            libc::munmap(mapped, size as usize);
+            libc::fcntl(
+                memfd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK,
+            );
+        }
+
+        #[repr(C)]
+        struct UdmabufCreate {
+            memfd: u32,
+            flags: u32,
+            offset: u64,
+            size: u64,
+        }
+        // _IOW('u', 0x42, struct udmabuf_create)
+        const UDMABUF_CREATE: libc::c_ulong = 0x4018_7542;
+        let mut request = UdmabufCreate {
+            memfd: memfd.as_raw_fd() as u32,
+            flags: 0,
+            offset: 0,
+            size: u64::from(size),
+        };
+        // SAFETY：request 布局与内核 udmabuf_create 一致。
+        let fd = unsafe { libc::ioctl(control.as_raw_fd(), UDMABUF_CREATE, &mut request) };
+        if fd < 0 {
+            eprintln!("UDMABUF_CREATE: {}", std::io::Error::last_os_error());
+            return None;
+        }
+        // SAFETY：fd 由 UDMABUF_CREATE 返回。
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// P3：真实 dma-buf 导入（DRM_PRIME_2）+ VPP 编码，颜色可解码验证。
+    ///
+    /// 用 udmabuf 造一块红色线性 ARGB dma-buf，再走
+    /// `EncodeFrame::from_dmabuf`，验证导入与 VPP 输出。
+    #[test]
+    #[ignore = "需要 VA-API VideoProc、H.264 编码设备与 /dev/udmabuf"]
+    fn dmabuf_import_encodes_red_frame() {
+        use crate::{DmaBufFrame, DmaBufPlane};
+        use openh264::decoder::Decoder;
+        use openh264::formats::YUVSource;
+        use std::sync::Arc;
+
+        const WIDTH: u32 = 320;
+        const HEIGHT: u32 = 240;
+        let mut encoder = new_encoder(EncoderConfig::new(
+            WIDTH,
+            HEIGHT,
+            30,
+            2_000_000,
+            BackendChoice::Vaapi,
+        ))
+        .expect("VA-API encoder");
+        if !encoder.supports_dmabuf() {
+            panic!("driver lacks VPP; dmabuf path unavailable");
+        }
+
+        // 用 memfd + /dev/udmabuf 造线性 ARGB dma-buf，模拟 compositor 输入。
+        let stride = WIDTH * 4;
+        let dmabuf_fd = unsafe { create_udmabuf(stride * HEIGHT) }
+            .unwrap_or_else(|| panic!("/dev/udmabuf unavailable; cannot test dmabuf import"));
+        let dmabuf = Arc::new(DmaBufFrame {
+            width: WIDTH,
+            height: HEIGHT,
+            format: litway_protocol::PixelFormat::Argb8888,
+            // DRM_FORMAT_ARGB8888（内存 B,G,R,A）
+            fourcc: 0x3432_5241,
+            planes: vec![DmaBufPlane {
+                fd: dmabuf_fd,
+                offset: 0,
+                stride,
+                modifier: 0,
+            }],
+        });
+
+        let mut packets = match encoder.encode(EncodeFrame::from_dmabuf(Arc::clone(&dmabuf), 0, 7))
+        {
+            EncodeOutput::Frame(packet) => vec![packet],
+            EncodeOutput::Queued => Vec::new(),
+            EncodeOutput::Skipped => panic!("dmabuf frame skipped"),
+        };
+        packets.extend(encoder.flush());
+        let packet = packets.into_iter().next().expect("encoded packet");
+        assert_eq!(packet.serial, 7);
+        assert!(!packet.data.is_empty());
+
+        let mut decoder = Decoder::new().expect("decoder");
+        let frame = decoder.decode(&packet.data).expect("decode").expect("frame");
+        let (width, height) = frame.dimensions();
+        let mut rgba = vec![0u8; width * height * 4];
+        frame.write_rgba8(&mut rgba);
+        let pixel = &rgba[(height / 2 * width + width / 2) * 4..][..4];
+        assert!(pixel[0] > 200, "red channel {}", pixel[0]);
+        assert!(pixel[1] < 60, "green channel {}", pixel[1]);
+        assert!(pixel[2] < 60, "blue channel {}", pixel[2]);
     }
 
     fn test_pixels(width: u32, height: u32, n: u32) -> Vec<u8> {

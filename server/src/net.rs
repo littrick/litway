@@ -1206,14 +1206,14 @@ fn queue_video_frame(
             let pixels = frame.pixels.clone();
             let handle = tokio::task::spawn_blocking(move || {
                 let mut encoder = taken;
-                let encoded = encoder.encode(EncodeFrame {
-                    width: meta.width,
-                    height: meta.height,
-                    pixels: &pixels,
-                    format: meta.format,
-                    window: meta.window,
-                    serial: meta.serial,
-                });
+                let encoded = encoder.encode(EncodeFrame::cpu(
+                    meta.width,
+                    meta.height,
+                    &pixels,
+                    meta.format,
+                    meta.window,
+                    meta.serial,
+                ));
                 (encoder, encoded)
             });
             jobs.push(PendingVideo::Encoded {

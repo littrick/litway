@@ -283,14 +283,14 @@ mod tests {
             }
             let Some(packet) = encode_one(
                 encoder.as_mut(),
-                crate::EncodeFrame {
+                crate::EncodeFrame::cpu(
                     width,
                     height,
-                    pixels: &pixels,
-                    format: litway_protocol::PixelFormat::Argb8888,
-                    window: 0,
-                    serial: 0,
-                },
+                    &pixels,
+                    litway_protocol::PixelFormat::Argb8888,
+                    0,
+                    0,
+                ),
             ) else {
                 continue;
             };

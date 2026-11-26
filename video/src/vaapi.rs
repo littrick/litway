@@ -143,7 +143,7 @@ impl VaapiEncoder {
                     max_ref_frames: 1,
                     ..Default::default()
                 };
-                let device = match VaapiEncoderDevice::new() {
+                let mut device = match VaapiEncoderDevice::new() {
                     Ok(device) => device,
                     Err(error) => {
                         tracing::warn!(%error, width, height, "failed to open VA-API device");
@@ -151,7 +151,7 @@ impl VaapiEncoder {
                         return;
                     }
                 };
-                let display = device.display().clone();
+                let mut display = device.display().clone();
                 let mut encoder = match open_encoder(&display, &vacc_config) {
                     Ok(encoder) => encoder,
                     Err(error) => {
@@ -183,7 +183,7 @@ impl VaapiEncoder {
                                 // iHD 在连续编码约 110 帧后会偶发 internal
                                 // encoding error；重建 session 后从 IDR 继续。
                                 tracing::warn!(%error, "VA-API encode failed; recreating encoder");
-                                match open_encoder(&display, &vacc_config) {
+                                match recreate_encoder(&mut device, &mut display, &vacc_config) {
                                     Ok(fresh) => {
                                         encoder = fresh;
                                         inflight.clear();
@@ -234,7 +234,7 @@ impl VaapiEncoder {
                                 // 与 CPU 路径一致：iHD 偶发 internal error 时重建
                                 // 后重试一次。
                                 tracing::warn!(%error, "VA-API dmabuf encode failed; recreating encoder");
-                                match open_encoder(&display, &vacc_config) {
+                                match recreate_encoder(&mut device, &mut display, &vacc_config) {
                                     Ok(fresh) => {
                                         encoder = fresh;
                                         inflight.clear();
@@ -527,6 +527,22 @@ fn open_encoder(
     config: &VaccConfig,
 ) -> Result<VaccVaapiEncoder, String> {
     VaccVaapiEncoder::open_on(display, config).map_err(|error| error.to_string())
+}
+
+/// iHD 报 internal encoding error 后重建编码器。
+///
+/// 必须换一个新的 VADisplay：实测在同一个 display 上重建后，编码器仍会
+/// 每隔一个 GOP 产出损坏的 IDR（openh264 报 `dsDepLayerLost`），client
+/// 卡住直到下一个 IDR。换 device/display 后码流恢复正常。
+fn recreate_encoder(
+    device: &mut VaapiEncoderDevice,
+    display: &mut std::rc::Rc<libva::Display>,
+    config: &VaccConfig,
+) -> Result<VaccVaapiEncoder, String> {
+    let fresh = VaapiEncoderDevice::new().map_err(|error| error.to_string())?;
+    *display = fresh.display().clone();
+    *device = fresh;
+    open_encoder(display, config)
 }
 
 /// P3：导入 dmabuf 后交给 VPP 编码。导入的 surface 由 VPP sync 后释放。

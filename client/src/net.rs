@@ -434,25 +434,54 @@ where
                 if gap > Duration::from_millis(80) {
                     tracing::debug!(gap_ms = gap.as_millis(), "audio arrival gap");
                 }
-                let (codec, data) = split_audio(&framed.body).context("bad audio")?;
+                let (codec, seq, data) = split_audio(&framed.body).context("bad audio")?;
                 audio_chunks += 1;
                 if audio_chunks == 1 || audio_chunks.is_multiple_of(500) {
                     tracing::info!(codec = ?codec, bytes = data.len(), chunks = audio_chunks, "audio received");
                 }
-                match codec {
-                    AudioCodec::Raw => state.send_audio(data.to_vec()),
+                // 音频链路的 trace 阶段：arrive → decode（含 PCM 转换）→ enqueue。
+                // window 固定 0，serial 用音频块号，和 server 侧共用 flow id。
+                tracing::event!(
+                    name: "audio_arrive",
+                    target: "litway.trace",
+                    tracing::Level::TRACE,
+                    window = 0,
+                    serial = seq,
+                    bytes = data.len(),
+                    codec = ?codec,
+                );
+                let decode_span = tracing::trace_span!(
+                    target: "litway.trace",
+                    "audio_decode",
+                    window = 0,
+                    serial = seq,
+                    bytes = data.len(),
+                    codec = ?codec
+                );
+                let pcm = decode_span.in_scope(|| match codec {
+                    AudioCodec::Raw => Some(data.to_vec()),
                     AudioCodec::Opus => {
                         if audio_decoder.is_none() {
                             audio_decoder = litway_protocol::opus::OpusDecoder::new();
                         }
-                        if let Some(decoder) = audio_decoder.as_mut()
-                            && let Some(pcm) = decoder.decode(data)
-                        {
-                            let bytes: Vec<u8> =
-                                pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
-                            state.send_audio(bytes);
-                        }
+                        audio_decoder.as_mut().and_then(|decoder| {
+                            decoder.decode(data).map(|pcm| {
+                                pcm.iter()
+                                    .flat_map(|sample| sample.to_le_bytes())
+                                    .collect::<Vec<u8>>()
+                            })
+                        })
                     }
+                });
+                if let Some(pcm) = pcm {
+                    let enqueue_span = tracing::trace_span!(
+                        target: "litway.trace",
+                        "audio_enqueue",
+                        window = 0,
+                        serial = seq,
+                        bytes = pcm.len()
+                    );
+                    enqueue_span.in_scope(|| state.send_audio(pcm));
                 }
             }
             KIND_STDIO => {

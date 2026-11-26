@@ -9,3 +9,5 @@ edition = "2024"
 # GPUI 0.2.2 的传递依赖 xattr 0.2.3 仍引用 libc::ENOATTR；Linux 上改用 ENODATA。
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+# litway 的 VA-API 编码后端 fork：coded buffer 池 + 正确的 H.264 level。
+vacc-vaapi-encode = { path = "vendor/vacc-vaapi-encode" }

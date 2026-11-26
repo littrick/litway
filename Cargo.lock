@@ -6602,8 +6602,6 @@ dependencies = [
 [[package]]
 name = "vacc-vaapi-encode"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cafaf7bd018cbd7a3fb035d06e0375e8986bbf4ff9359b4c540db26a18529892"
 dependencies = [
  "log",
  "pkg-config",

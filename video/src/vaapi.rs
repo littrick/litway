@@ -13,7 +13,7 @@ use vacc_core::encoder::Encoder as _;
 use vacc_core::encoder::{EncoderConfig as VaccConfig, InputFrame};
 use vacc_vaapi_encode::{VaapiEncoder as VaccVaapiEncoder, VaapiEncoderDevice};
 
-use crate::convert::{crop_to_even, even_dimensions, frame_to_rgba, rgba_to_nv12_padded};
+use crate::convert::{even_dimensions, frame_to_nv12_padded_into};
 use crate::{Backend, EncodeFrame, EncodedPacket, EncoderConfig, VideoEncoder};
 
 /// 每 `INTRA_PERIOD` 帧插入 IDR；与 OpenH264 后端保持一致。
@@ -25,14 +25,21 @@ pub(crate) struct VaapiEncoder {
     tx: mpsc::Sender<Job>,
     width: u32,
     height: u32,
+    padded: (u32, u32),
+    /// 复用的 padded NV12 buffer，避免每帧分配/缺页。
+    buffers: Vec<(Vec<u8>, Vec<u8>)>,
     failed: bool,
 }
+
+/// 编码结果 + 归还的 y/uv buffer。
+type EncodeReply = (Result<Option<EncodedPacket>, String>, Vec<u8>, Vec<u8>);
 
 struct Job {
     y: Vec<u8>,
     uv: Vec<u8>,
     padded: (u32, u32),
-    reply: mpsc::SyncSender<Result<Option<EncodedPacket>, String>>,
+    /// 编码完成后把 y/uv 一起还回来，供下一帧复用。
+    reply: mpsc::SyncSender<EncodeReply>,
 }
 
 /// auto 探测：打开 VA display 并检查 H.264 Main slice encode。
@@ -88,7 +95,13 @@ impl VaapiEncoder {
                 };
                 let mut pts = 0i64;
                 while let Ok(job) = rx.recv() {
-                    let frame = InputFrame::packed(job.padded.0, job.padded.1, &job.y, &job.uv);
+                    let Job {
+                        y,
+                        uv,
+                        padded,
+                        reply,
+                    } = job;
+                    let frame = InputFrame::packed(padded.0, padded.1, &y, &uv);
                     let mut result = encoder.encode(&frame, pts);
                     if let Err(error) = &result {
                         // iHD 在连续编码约 110 帧后会偶发 internal encoding
@@ -101,7 +114,7 @@ impl VaapiEncoder {
                                 result = encoder.encode(&frame, pts);
                             }
                             Err(error) => {
-                                let _ = job.reply.send(Err(error));
+                                let _ = reply.send((Err(error), y, uv));
                                 continue;
                             }
                         }
@@ -118,7 +131,7 @@ impl VaapiEncoder {
                             })
                         })
                         .map_err(|error| error.to_string());
-                    let _ = job.reply.send(result);
+                    let _ = reply.send((result, y, uv));
                     pts += 1_000_000_000 / fps;
                 }
             });
@@ -130,10 +143,14 @@ impl VaapiEncoder {
         match ready_rx.recv() {
             Ok(true) => {
                 tracing::info!(backend = "vaapi", width, height, "video encoder ready");
+                let y_len = (padded_width * padded_height) as usize;
+                let uv_len = y_len / 2;
                 Some(Self {
                     tx,
                     width,
                     height,
+                    padded: (padded_width, padded_height),
+                    buffers: vec![(vec![0u8; y_len], vec![0u8; uv_len])],
                     failed: false,
                 })
             }
@@ -160,7 +177,19 @@ impl VideoEncoder for VaapiEncoder {
             return None;
         }
         let prepare_started = std::time::Instant::now();
-        let (width, height, padded_width, padded_height, y, uv) = {
+        let (width, height) = even_dimensions(frame.width, frame.height);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (padded_width, padded_height) = self.padded;
+        let (mut y, mut uv) = self
+            .buffers
+            .pop()
+            .unwrap_or_else(|| {
+                let y_len = (padded_width * padded_height) as usize;
+                (vec![0u8; y_len], vec![0u8; y_len / 2])
+            });
+        {
             let span = tracing::trace_span!(
                 target: "litway.trace",
                 "server_convert",
@@ -171,8 +200,18 @@ impl VideoEncoder for VaapiEncoder {
                 height = frame.height
             );
             let _guard = span.enter();
-            let Some(rgba) = frame_to_rgba(frame.width, frame.height, frame.pixels, frame.format)
-            else {
+            if !frame_to_nv12_padded_into(
+                frame.pixels,
+                frame.format,
+                frame.width,
+                frame.height,
+                width,
+                height,
+                padded_width,
+                padded_height,
+                &mut y,
+                &mut uv,
+            ) {
                 tracing::warn!(
                     width = frame.width,
                     height = frame.height,
@@ -180,24 +219,10 @@ impl VideoEncoder for VaapiEncoder {
                     pixels = frame.pixels.len(),
                     "invalid VA-API h264 input"
                 );
-                return None;
-            };
-            let (width, height) = even_dimensions(frame.width, frame.height);
-            if width == 0 || height == 0 {
+                self.buffers.push((y, uv));
                 return None;
             }
-            let rgba = crop_to_even(
-                &rgba,
-                frame.width as usize,
-                frame.height as usize,
-                width,
-                height,
-            );
-            let (padded_width, padded_height) = padded_dimensions(width, height);
-            let (y, uv) =
-                rgba_to_nv12_padded(&rgba, width, height, padded_width, padded_height);
-            (width, height, padded_width, padded_height, y, uv)
-        };
+        }
         let prepare_us = prepare_started.elapsed().as_micros() as u64;
         let submit_started = std::time::Instant::now();
         let span = tracing::trace_span!(
@@ -218,19 +243,26 @@ impl VideoEncoder for VaapiEncoder {
             padded: (padded_width, padded_height),
             reply: reply_tx,
         };
-        if self.tx.send(job).is_err() {
+        if let Err(error) = self.tx.send(job) {
+            let Job { y, uv, .. } = error.0;
+            self.buffers.push((y, uv));
             tracing::warn!("VA-API encoder thread stopped");
             self.failed = true;
             return None;
         }
         match reply_rx.recv() {
-            Ok(Ok(Some(mut packet))) => {
+            Ok((Ok(Some(mut packet)), y, uv)) => {
+                self.buffers.push((y, uv));
                 packet.prepare_us = prepare_us;
                 packet.submit_us = submit_started.elapsed().as_micros() as u64;
                 Some(packet)
             }
-            Ok(Ok(None)) => None,
-            Ok(Err(error)) => {
+            Ok((Ok(None), y, uv)) => {
+                self.buffers.push((y, uv));
+                None
+            }
+            Ok((Err(error), y, uv)) => {
+                self.buffers.push((y, uv));
                 tracing::warn!(%error, "VA-API encode failed");
                 self.failed = true;
                 None

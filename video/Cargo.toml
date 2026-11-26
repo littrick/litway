@@ -11,6 +11,7 @@ vaapi = ["dep:vacc-vaapi-encode", "dep:vacc-core"]
 
 [dependencies]
 litway-protocol = { path = "../protocol" }
+rayon = "1"
 
 [target.'cfg(not(target_env = "musl"))'.dependencies]
 openh264 = "0.9"

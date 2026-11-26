@@ -149,6 +149,128 @@ pub(crate) fn rgba_to_nv12_padded(
     (y, uv)
 }
 
+/// 直接从源像素格式转换到补齐的 NV12，结果写入调用方复用的 buffer。
+///
+/// 相比 `frame_to_rgba -> crop_to_even -> rgba_to_i420 ->
+/// rgba_to_nv12_padded`，这里只遍历源像素一次：
+/// - 跳过中间 RGBA / I420 分配和两次整帧拷贝；
+/// - Y 和 UV 直接写进 padded buffer；
+/// - 按行对并行（rayon）；
+/// - `out_*` 是偶数可见区域（原始尺寸裁掉最多 1 行/列），
+///   `dst_*` 是 16 对齐后的编码尺寸，补边部分写 0。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn frame_to_nv12_padded_into(
+    pixels: &[u8],
+    format: PixelFormat,
+    src_width: u32,
+    src_height: u32,
+    out_width: u32,
+    out_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    y: &mut [u8],
+    uv: &mut [u8],
+) -> bool {
+    let (sw, sh) = (src_width as usize, src_height as usize);
+    let (ow, oh) = (out_width as usize, out_height as usize);
+    let (dw, dh) = (dst_width as usize, dst_height as usize);
+    if sw == 0
+        || sh == 0
+        || ow == 0
+        || oh == 0
+        || !ow.is_multiple_of(2)
+        || !oh.is_multiple_of(2)
+        || ow > sw
+        || oh > sh
+        || dw < ow
+        || dh < oh
+        || !dw.is_multiple_of(2)
+        || !dh.is_multiple_of(2)
+        || pixels.len() != sw * sh * 4
+        || y.len() != dw * dh
+        || uv.len() != dw * dh / 2
+    {
+        return false;
+    }
+
+    let (r_off, g_off, b_off) = match format {
+        PixelFormat::Xrgb8888 | PixelFormat::Argb8888 => (0, 1, 2),
+        PixelFormat::Xbgr8888 | PixelFormat::Abgr8888 => (2, 1, 0),
+    };
+
+    // 复用 buffer 里可能有上一帧数据：补边区域先清零。
+    if oh < dh {
+        y[oh * dw..].fill(0);
+        uv[(oh / 2) * dw..].fill(0);
+    }
+
+    use rayon::prelude::*;
+    let y_visible = &mut y[..oh * dw];
+    let uv_visible = &mut uv[..(oh / 2) * dw];
+    y_visible
+        .par_chunks_mut(dw * 2)
+        .zip(uv_visible.par_chunks_mut(dw))
+        .enumerate()
+        .for_each(|(pair, (rows, uv_row))| {
+            let row0 = pair * 2;
+            let src0 = &pixels[row0 * sw * 4..];
+            let src1 = &pixels[(row0 + 1) * sw * 4..];
+            let (row_y0, row_y1) = rows.split_at_mut(dw);
+
+            convert_y_row_scalar(src0, &mut row_y0[..ow], ow, r_off, g_off, b_off);
+            convert_y_row_scalar(src1, &mut row_y1[..ow], ow, r_off, g_off, b_off);
+
+            // 2x2 块：两行各两个像素，求平均后写交错 UV。
+            for col in (0..ow).step_by(2) {
+                let mut r_sum = 0u32;
+                let mut g_sum = 0u32;
+                let mut b_sum = 0u32;
+                for src in [src0, src1] {
+                    for dx in 0..2 {
+                        let index = (col + dx) * 4;
+                        r_sum += u32::from(src[index + r_off]);
+                        g_sum += u32::from(src[index + g_off]);
+                        b_sum += u32::from(src[index + b_off]);
+                    }
+                }
+                let r = (r_sum + 2) / 4;
+                let g = (g_sum + 2) / 4;
+                let b = (b_sum + 2) / 4;
+                let u = ((-26 * r as i32 - 86 * g as i32 + 112 * b as i32 + 128) >> 8) + 128;
+                let v = ((112 * r as i32 - 102 * g as i32 - 10 * b as i32 + 128) >> 8) + 128;
+                uv_row[col] = u.clamp(16, 240) as u8;
+                uv_row[col + 1] = v.clamp(16, 240) as u8;
+            }
+
+            // 右侧/底部的补边保持 0。
+            if ow < dw {
+                row_y0[ow..].fill(0);
+                row_y1[ow..].fill(0);
+                uv_row[ow..].fill(0);
+            }
+        });
+    true
+}
+
+/// 转换一行源像素到 Y plane；P1 的 SIMD 会替换这里的实现。
+fn convert_y_row_scalar(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    r_off: usize,
+    g_off: usize,
+    b_off: usize,
+) {
+    for (x, out) in dst.iter_mut().enumerate().take(width) {
+        let index = x * 4;
+        let r = u32::from(src[index + r_off]);
+        let g = u32::from(src[index + g_off]);
+        let b = u32::from(src[index + b_off]);
+        let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+        *out = y.min(235) as u8;
+    }
+}
+
 /// 根据分辨率选择初始码率：720p 约 2.5 Mbps，1080p 约 5 Mbps。
 pub fn bitrate_for(width: u32, height: u32) -> u32 {
     let pixels = width as u64 * height as u64;
@@ -202,6 +324,70 @@ mod tests {
         assert_eq!(uv[0], 128, "neutral chroma");
         assert_eq!(y[10 * 32 + 18], 0, "right padding is black");
         assert_eq!(y[10 * 32], 0, "bottom padding is black");
+    }
+
+    fn pattern(width: u32, height: u32) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.extend_from_slice(&[
+                    (x * 7 + y * 3) as u8,
+                    (x * 11 + y * 5) as u8,
+                    (x * 13 + y * 17) as u8,
+                    (x * 19 + y * 23) as u8,
+                ]);
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn direct_nv12_matches_old_pipeline() {
+        let (width, height) = (18u32, 10u32);
+        let pixels = pattern(width, height);
+        for format in [
+            PixelFormat::Xrgb8888,
+            PixelFormat::Argb8888,
+            PixelFormat::Xbgr8888,
+            PixelFormat::Abgr8888,
+        ] {
+            let rgba = frame_to_rgba(width, height, &pixels, format).unwrap();
+            let (old_y, old_uv) = rgba_to_nv12_padded(&rgba, width, height, 32, 16);
+
+            let mut y = vec![0xAA; 32 * 16];
+            let mut uv = vec![0xAA; 32 * 16 / 2];
+            assert!(frame_to_nv12_padded_into(
+                &pixels, format, width, height, width, height, 32, 16, &mut y, &mut uv
+            ));
+            assert_eq!((y, uv), (old_y, old_uv), "format {format:?}");
+        }
+    }
+
+    #[test]
+    fn direct_nv12_crops_odd_and_clears_padding() {
+        let (src_w, src_h) = (19u32, 11u32);
+        let (out_w, out_h) = (18u32, 10u32);
+        let (dst_w, dst_h) = (32u32, 16u32);
+        let pixels = pattern(src_w, src_h);
+        let rgba = frame_to_rgba(src_w, src_h, &pixels, PixelFormat::Xrgb8888).unwrap();
+        let cropped = crop_to_even(&rgba, src_w as usize, src_h as usize, out_w, out_h);
+        let (old_y, old_uv) = rgba_to_nv12_padded(&cropped, out_w, out_h, dst_w, dst_h);
+
+        let mut y = vec![0xAA; (dst_w * dst_h) as usize];
+        let mut uv = vec![0xAA; (dst_w * dst_h / 2) as usize];
+        assert!(frame_to_nv12_padded_into(
+            &pixels,
+            PixelFormat::Xrgb8888,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            dst_w,
+            dst_h,
+            &mut y,
+            &mut uv
+        ));
+        assert_eq!((y, uv), (old_y, old_uv));
     }
 
     #[test]

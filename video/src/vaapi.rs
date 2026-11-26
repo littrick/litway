@@ -543,22 +543,42 @@ fn import_and_encode(
         .map_err(|error| error.to_string())
 }
 
-/// 用于 `vaCreateSurfaces(DRM_PRIME_2)` 的 descriptor 包装。
+/// dma-buf 导入所用的 descriptor：DRM_PRIME_2 或 legacy DRM_PRIME。
 #[cfg(unix)]
-struct PrimeDescriptor(Box<libva::VADRMPRIMESurfaceDescriptor>);
+enum ImportedDescriptor {
+    Prime(Box<libva::VADRMPRIMESurfaceDescriptor>),
+    Legacy {
+        _buffers: Box<[usize; 1]>,
+        raw: Box<libva::VASurfaceAttribExternalBuffers>,
+    },
+}
 
 #[cfg(unix)]
-impl libva::SurfaceMemoryDescriptor for PrimeDescriptor {
+impl libva::SurfaceMemoryDescriptor for ImportedDescriptor {
     fn add_attrs(
         &mut self,
         attrs: &mut Vec<libva::VASurfaceAttrib>,
     ) -> Option<Box<dyn std::any::Any>> {
-        attrs.push(libva::VASurfaceAttrib::new_memory_type(
-            libva::MemoryType::DrmPrime2,
-        ));
-        attrs.push(libva::VASurfaceAttrib::new_buffer_descriptor(
-            self.0.as_mut(),
-        ));
+        match self {
+            Self::Prime(desc) => {
+                attrs.push(libva::VASurfaceAttrib::new_memory_type(
+                    libva::MemoryType::DrmPrime2,
+                ));
+                attrs.push(libva::VASurfaceAttrib::new_buffer_descriptor(
+                    desc.as_mut(),
+                ));
+            }
+            Self::Legacy { raw, .. } => {
+                attrs.push(libva::VASurfaceAttrib {
+                    type_: libva::VASurfaceAttribType::VASurfaceAttribMemoryType,
+                    flags: libva::VA_SURFACE_ATTRIB_SETTABLE,
+                    value: (libva::VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME as i32).into(),
+                });
+                attrs.push(libva::VASurfaceAttrib::new_buffer_descriptor(
+                    raw.as_mut(),
+                ));
+            }
+        }
         // descriptor 由 self 持有，Surface 会保存它直到 surface 销毁。
         None
     }
@@ -573,7 +593,7 @@ impl libva::SurfaceMemoryDescriptor for PrimeDescriptor {
 fn import_dmabuf(
     display: &std::rc::Rc<libva::Display>,
     dmabuf: &DmaBufFrame,
-) -> Result<libva::Surface<PrimeDescriptor>, String> {
+) -> Result<libva::Surface<ImportedDescriptor>, String> {
     use std::os::fd::AsRawFd;
 
     if dmabuf.planes.is_empty() || dmabuf.planes.len() > 4 {
@@ -599,15 +619,59 @@ fn import_dmabuf(
     }
     desc.layers[0].drm_format = dmabuf.fourcc;
     desc.layers[0].num_planes = dmabuf.planes.len() as u32;
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::debug!(
+            fourcc = format_args!("{:#x}", dmabuf.fourcc),
+            modifier = format_args!("{:#x}", dmabuf.planes[0].modifier),
+            planes = dmabuf.planes.len(),
+            width = dmabuf.width,
+            height = dmabuf.height,
+            stride = dmabuf.planes[0].stride,
+            "import dmabuf"
+        );
+    });
+
+    // 单 plane 线性 buffer 走 legacy DRM_PRIME：少一层 modifier 解析，
+    // 对系统内存 dmabuf（udmabuf）实测通道正确。
+    if dmabuf.planes.len() == 1 && dmabuf.planes[0].modifier == 0 {
+        let plane = &dmabuf.planes[0];
+        let mut buffers = Box::new([plane.fd.as_raw_fd() as usize]);
+        let raw = Box::new(libva::VASurfaceAttribExternalBuffers {
+            pixel_format: fourcc,
+            width: dmabuf.width,
+            height: dmabuf.height,
+            data_size: plane_size(plane, dmabuf.height)?,
+            num_planes: 1,
+            pitches: [plane.stride, 0, 0, 0],
+            offsets: [plane.offset, 0, 0, 0],
+            buffers: buffers.as_mut_ptr(),
+            num_buffers: 1,
+            flags: 0,
+            private_data: std::ptr::null_mut(),
+        });
+        return display
+            .create_surfaces::<ImportedDescriptor>(
+                libva::VA_RT_FORMAT_RGB32,
+                Some(fourcc),
+                dmabuf.width,
+                dmabuf.height,
+                None,
+                vec![ImportedDescriptor::Legacy { _buffers: buffers, raw }],
+            )
+            .map_err(|error| format!("vaCreateSurfaces(DRM_PRIME): {error}"))?
+            .pop()
+            .ok_or_else(|| "vaCreateSurfaces returned no surface".to_string());
+    }
 
     display
-        .create_surfaces::<PrimeDescriptor>(
+        .create_surfaces::<ImportedDescriptor>(
             libva::VA_RT_FORMAT_RGB32,
-            None,
+            Some(fourcc),
             dmabuf.width,
             dmabuf.height,
             None,
-            vec![PrimeDescriptor(Box::new(desc))],
+            vec![ImportedDescriptor::Prime(Box::new(desc))],
         )
         .map_err(|error| format!("vaCreateSurfaces(DRM_PRIME_2): {error}"))?
         .pop()
@@ -622,10 +686,9 @@ fn va_fourcc(drm_fourcc: u32) -> Option<u32> {
     const DRM_ABGR8888: u32 = 0x3432_4241;
     const DRM_XBGR8888: u32 = 0x3432_4258;
     match drm_fourcc {
-        DRM_ARGB8888 => Some(libva::VA_FOURCC_BGRA),
-        DRM_XRGB8888 => Some(libva::VA_FOURCC_BGRX),
-        DRM_ABGR8888 => Some(libva::VA_FOURCC_RGBA),
-        DRM_XBGR8888 => Some(libva::VA_FOURCC_RGBX),
+        // X 与 A 在内存里都只是第 4 字节，颜色通道顺序相同。
+        DRM_ARGB8888 | DRM_XRGB8888 => Some(libva::VA_FOURCC_BGRA),
+        DRM_ABGR8888 | DRM_XBGR8888 => Some(libva::VA_FOURCC_RGBA),
         _ => None,
     }
 }
@@ -1217,19 +1280,38 @@ mod tests {
     }
 
     /// P3：真实 dma-buf 导入（DRM_PRIME_2）+ VPP 编码，颜色可解码验证。
-    ///
-    /// 用 udmabuf 造一块红色线性 ARGB dma-buf，再走
-    /// `EncodeFrame::from_dmabuf`，验证导入与 VPP 输出。
     #[test]
     #[ignore = "需要 VA-API VideoProc、H.264 编码设备与 /dev/udmabuf"]
     fn dmabuf_import_encodes_red_frame() {
+        assert_solid_red_dmabuf(0x3432_5241, "ARGB8888");
+    }
+
+    /// XRGB8888 与 ARGB8888 的内存都是 B,G,R,*，导入后颜色必须一致。
+    #[test]
+    #[ignore = "需要 VA-API VideoProc、H.264 编码设备与 /dev/udmabuf"]
+    fn xrgb_dmabuf_import_preserves_channels() {
+        assert_solid_red_dmabuf(0x3432_5258, "XRGB8888");
+    }
+
+    fn assert_solid_red_dmabuf(fourcc: u32, label: &str) {
+        assert_solid_red_dmabuf_sized(fourcc, label, 320, 240);
+    }
+
+    /// 1080p 高度不是 16 对齐，覆盖 VPP 输出补边路径。
+    #[test]
+    #[ignore = "需要 VA-API VideoProc、H.264 编码设备与 /dev/udmabuf"]
+    fn xrgb_dmabuf_1080p_preserves_channels() {
+        assert_solid_red_dmabuf_sized(0x3432_5258, "XRGB8888-1080p", 1920, 1080);
+    }
+
+    #[allow(non_snake_case)]
+    fn assert_solid_red_dmabuf_sized(fourcc: u32, label: &str, width: u32, height: u32) {
         use crate::{DmaBufFrame, DmaBufPlane};
         use openh264::decoder::Decoder;
         use openh264::formats::YUVSource;
         use std::sync::Arc;
 
-        const WIDTH: u32 = 320;
-        const HEIGHT: u32 = 240;
+        let (WIDTH, HEIGHT) = (width, height);
         let mut encoder = new_encoder(EncoderConfig::new(
             WIDTH,
             HEIGHT,
@@ -1250,8 +1332,7 @@ mod tests {
             width: WIDTH,
             height: HEIGHT,
             format: litway_protocol::PixelFormat::Argb8888,
-            // DRM_FORMAT_ARGB8888（内存 B,G,R,A）
-            fourcc: 0x3432_5241,
+            fourcc,
             planes: vec![DmaBufPlane {
                 fd: dmabuf_fd,
                 offset: 0,
@@ -1277,9 +1358,9 @@ mod tests {
         let mut rgba = vec![0u8; width * height * 4];
         frame.write_rgba8(&mut rgba);
         let pixel = &rgba[(height / 2 * width + width / 2) * 4..][..4];
-        assert!(pixel[0] > 200, "red channel {}", pixel[0]);
-        assert!(pixel[1] < 60, "green channel {}", pixel[1]);
-        assert!(pixel[2] < 60, "blue channel {}", pixel[2]);
+        assert!(pixel[0] > 200, "{label} red channel {}", pixel[0]);
+        assert!(pixel[1] < 60, "{label} green channel {}", pixel[1]);
+        assert!(pixel[2] < 60, "{label} blue channel {}", pixel[2]);
     }
 
     fn test_pixels(width: u32, height: u32, n: u32) -> Vec<u8> {

@@ -50,15 +50,22 @@ const SUPPORTED_FORMATS: [(u32, PixelFormat); 4] = [
 ];
 
 /// 当前实际可导入的 `(fourcc, modifier)`；LINEAR 始终可用。
+///
+/// 零拷贝（VA-API 直接导入）只支持 LINEAR：iHD 对 tiled/CCS RGB 的
+/// DRM_PRIME_2 导入会静默产生错误像素（实测绿色竖条纹）。开启零拷贝时
+/// 只广告 LINEAR，其余情况保持原来的 EGL/CPU 路径。
 pub(super) fn advertised_modifiers(state: &CompositorState) -> Vec<(u32, u64)> {
     // musl 构建没有 EGL，state 不参与格式计算。
     #[cfg(target_env = "musl")]
     let _ = state;
+    let zero_copy = state.registry.zero_copy();
     let mut pairs = Vec::new();
     for (fourcc, _) in SUPPORTED_FORMATS {
         pairs.push((fourcc, DRM_FORMAT_MOD_LINEAR));
         #[cfg(not(target_env = "musl"))]
-        if let Some(egl) = &state.egl {
+        if !zero_copy
+            && let Some(egl) = &state.egl
+        {
             for &(format, modifier) in &egl.capabilities().modifiers {
                 if format == fourcc && modifier != DRM_FORMAT_MOD_LINEAR {
                     pairs.push((fourcc, modifier));
@@ -641,8 +648,15 @@ fn build_buffer(
     let plane0 = &params.planes[0];
     let egl_modifier =
         plane0.modifier != DRM_FORMAT_MOD_LINEAR && plane0.modifier != DRM_FORMAT_MOD_INVALID;
-    if egl_modifier && !advertised.contains(&(format, plane0.modifier)) {
-        return Err("modifier not advertised");
+    // 所有 format/modifier 都必须已广告：零拷贝模式下 LINEAR 也只开放
+    // ARGB/ABGR（见 advertised_modifiers）。
+    let effective_modifier = if egl_modifier {
+        plane0.modifier
+    } else {
+        DRM_FORMAT_MOD_LINEAR
+    };
+    if !advertised.contains(&(format, effective_modifier)) {
+        return Err("format/modifier not advertised");
     }
     let stride = plane0.stride as usize;
     let offset = plane0.offset as usize;
@@ -809,7 +823,9 @@ mod tests {
     fn linear_import_strips_stride_padding() {
         let (file, path) = temp_file(32 * 3);
         let mut params = params_with_plane(file, 0, 32, DRM_FORMAT_MOD_LINEAR);
-        let data = build_buffer(&mut params, 4, 3, FOURCC_ARGB8888, 0, &[]).expect("import");
+        let advertised = [(FOURCC_ARGB8888, DRM_FORMAT_MOD_LINEAR)];
+        let data =
+            build_buffer(&mut params, 4, 3, FOURCC_ARGB8888, 0, &advertised).expect("import");
         let _ = std::fs::remove_file(path);
 
         let (layout, pixels) = data.copy_pixels().expect("copy");
@@ -826,7 +842,9 @@ mod tests {
     fn legacy_invalid_modifier_is_accepted() {
         let (file, path) = temp_file(4 * 4);
         let mut params = params_with_plane(file, 0, 16, DRM_FORMAT_MOD_INVALID);
-        let data = build_buffer(&mut params, 4, 1, FOURCC_XRGB8888, 0, &[]).expect("import");
+        let advertised = [(FOURCC_XRGB8888, DRM_FORMAT_MOD_LINEAR)];
+        let data =
+            build_buffer(&mut params, 4, 1, FOURCC_XRGB8888, 0, &advertised).expect("import");
         let _ = std::fs::remove_file(path);
         assert_eq!(data.copy_pixels().expect("copy").0.width, 4);
     }
@@ -892,7 +910,9 @@ mod tests {
     fn linear_descriptor_outlives_dmabuf_data() {
         let (file, path) = temp_file(32 * 3);
         let mut params = params_with_plane(file, 0, 32, DRM_FORMAT_MOD_LINEAR);
-        let data = build_buffer(&mut params, 4, 3, FOURCC_ARGB8888, 0, &[]).expect("import");
+        let advertised = [(FOURCC_ARGB8888, DRM_FORMAT_MOD_LINEAR)];
+        let data =
+            build_buffer(&mut params, 4, 3, FOURCC_ARGB8888, 0, &advertised).expect("import");
         let descriptor = data.descriptor().expect("descriptor");
         assert_eq!(
             (descriptor.width, descriptor.height),
@@ -955,7 +975,9 @@ mod tests {
         // legacy INVALID modifier 归一化成 LINEAR。
         let (file, path) = temp_file(64);
         let mut params = params_with_plane(file, 0, 16, DRM_FORMAT_MOD_INVALID);
-        let data = build_buffer(&mut params, 4, 2, FOURCC_XRGB8888, 0, &[]).expect("import");
+        let advertised = [(FOURCC_XRGB8888, DRM_FORMAT_MOD_LINEAR)];
+        let data =
+            build_buffer(&mut params, 4, 2, FOURCC_XRGB8888, 0, &advertised).expect("import");
         let _ = std::fs::remove_file(path);
         let descriptor = data.descriptor().expect("descriptor");
         assert_eq!(descriptor.planes[0].modifier, DRM_FORMAT_MOD_LINEAR);

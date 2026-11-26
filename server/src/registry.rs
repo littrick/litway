@@ -396,7 +396,12 @@ impl AppRegistry {
 
     /// 是否把 dmabuf 直接交给 VA-API VPP 编码（首次调用探测并缓存）。
     ///
-    /// 条件：H.264 传输、解析后的后端是 VA-API、驱动支持 VideoProc。
+    /// 条件：显式设置 `LITWAY_DMABUF_VA=1`（实验开关）、H.264 传输、
+    /// 解析后的后端是 VA-API、驱动支持 VideoProc。
+    ///
+    /// 默认关闭：iHD 对 GPU 本地 dmabuf 的 RGB 通道解释与 Mesa/EGL
+    /// 不一致（XR24 被按 R,G,B 读，R/B 互换），颜色会错；EGL 转换
+    /// 路径解决前不默认启用。
     pub fn zero_copy(&self) -> bool {
         match self.zero_copy.load(Ordering::Acquire) {
             1 => true,
@@ -408,10 +413,14 @@ impl AppRegistry {
                 } else {
                     choice
                 };
-                let enabled = self.video_codec() == FrameCodec::H264
+                // 实验开关：默认关闭，需显式设置 LITWAY_DMABUF_VA=1。
+                // 环境变量由运维/测试显式设置，不是攻击面。
+                let experimental = std::env::var_os("LITWAY_DMABUF_VA").is_some();
+                let enabled = experimental
+                    && self.video_codec() == FrameCodec::H264
                     && resolved == BackendChoice::Vaapi
                     && litway_video::dmabuf_available();
-                tracing::info!(enabled, "dmabuf zero-copy");
+                tracing::info!(enabled, experimental, "dmabuf zero-copy");
                 self.zero_copy
                     .store(if enabled { 1 } else { 2 }, Ordering::Release);
                 enabled

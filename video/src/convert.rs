@@ -217,8 +217,8 @@ pub(crate) fn frame_to_nv12_padded_into(
             let src1 = &pixels[(row0 + 1) * sw * 4..];
             let (row_y0, row_y1) = rows.split_at_mut(dw);
 
-            convert_y_row_scalar(src0, &mut row_y0[..ow], ow, r_off, g_off, b_off);
-            convert_y_row_scalar(src1, &mut row_y1[..ow], ow, r_off, g_off, b_off);
+            convert_y_row(src0, &mut row_y0[..ow], ow, r_off, g_off, b_off);
+            convert_y_row(src1, &mut row_y1[..ow], ow, r_off, g_off, b_off);
 
             // 2x2 块：两行各两个像素，求平均后写交错 UV。
             for col in (0..ow).step_by(2) {
@@ -252,7 +252,33 @@ pub(crate) fn frame_to_nv12_padded_into(
     true
 }
 
-/// 转换一行源像素到 Y plane；P1 的 SIMD 会替换这里的实现。
+#[inline]
+fn y_from_rgb(r: u32, g: u32, b: u32) -> u8 {
+    (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).min(235) as u8
+}
+
+/// 转换一行源像素到 Y plane；有 SSE4.1/SSSE3 时走 SIMD。
+fn convert_y_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    r_off: usize,
+    g_off: usize,
+    b_off: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("ssse3")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+        {
+            // SAFETY: 上面已检测 ssse3/sse4.1。
+            unsafe { convert_y_row_simd(src, dst, width, r_off, g_off, b_off) };
+            return;
+        }
+    }
+    convert_y_row_scalar(src, dst, width, r_off, g_off, b_off);
+}
+
 fn convert_y_row_scalar(
     src: &[u8],
     dst: &mut [u8],
@@ -263,11 +289,73 @@ fn convert_y_row_scalar(
 ) {
     for (x, out) in dst.iter_mut().enumerate().take(width) {
         let index = x * 4;
-        let r = u32::from(src[index + r_off]);
-        let g = u32::from(src[index + g_off]);
-        let b = u32::from(src[index + b_off]);
-        let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-        *out = y.min(235) as u8;
+        *out = y_from_rgb(
+            u32::from(src[index + r_off]),
+            u32::from(src[index + g_off]),
+            u32::from(src[index + b_off]),
+        );
+    }
+}
+
+/// 一次处理 4 个像素：用 pshufb 把 R/G/B 压到低 4 字节，再按 32 位计算 Y。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3,sse4.1")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn convert_y_row_simd(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    r_off: usize,
+    g_off: usize,
+    b_off: usize,
+) {
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn channel(v: __m128i, offset: usize) -> __m128i {
+        let mask: [u8; 16] = match offset {
+            0 => [0, 4, 8, 12, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+            1 => [1, 5, 9, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+            _ => [2, 6, 10, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        };
+        let mask = _mm_loadu_si128(mask.as_ptr() as *const __m128i);
+        _mm_shuffle_epi8(v, mask)
+    }
+
+    let mut x = 0usize;
+    while x + 4 <= width {
+        let v = _mm_loadu_si128(src.as_ptr().add(x * 4) as *const __m128i);
+        let r = _mm_cvtepu8_epi32(channel(v, r_off));
+        let g = _mm_cvtepu8_epi32(channel(v, g_off));
+        let b = _mm_cvtepu8_epi32(channel(v, b_off));
+
+        let y = _mm_add_epi32(
+            _mm_add_epi32(
+                _mm_mullo_epi32(r, _mm_set1_epi32(47)),
+                _mm_mullo_epi32(g, _mm_set1_epi32(157)),
+            ),
+            _mm_mullo_epi32(b, _mm_set1_epi32(16)),
+        );
+        let y = _mm_add_epi32(y, _mm_set1_epi32(128));
+        let y = _mm_srli_epi32(y, 8);
+        let y = _mm_add_epi32(y, _mm_set1_epi32(16));
+        let y = _mm_min_epi32(y, _mm_set1_epi32(235));
+        let y16 = _mm_packs_epi32(y, y);
+        let y8 = _mm_packus_epi16(y16, y16);
+        let mut out = [0u8; 16];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, y8);
+        dst[x..x + 4].copy_from_slice(&out[..4]);
+        x += 4;
+    }
+
+    for (x, out) in dst.iter_mut().enumerate().take(width).skip(x) {
+        let index = x * 4;
+        *out = y_from_rgb(
+            u32::from(src[index + r_off]),
+            u32::from(src[index + g_off]),
+            u32::from(src[index + b_off]),
+        );
     }
 }
 
@@ -388,6 +476,43 @@ mod tests {
             &mut uv
         ));
         assert_eq!((y, uv), (old_y, old_uv));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_y_matches_scalar() {
+        if !(std::arch::is_x86_feature_detected!("ssse3")
+            && std::arch::is_x86_feature_detected!("sse4.1"))
+        {
+            return;
+        }
+        let pixels = pattern(67, 1);
+        for (r_off, g_off, b_off) in [(0, 1, 2), (2, 1, 0)] {
+            for width in [64usize, 67] {
+                let mut scalar = vec![0u8; width];
+                convert_y_row_scalar(
+                    &pixels[..],
+                    &mut scalar,
+                    width,
+                    r_off,
+                    g_off,
+                    b_off,
+                );
+                let mut simd = vec![0u8; width];
+                // SAFETY: 已检测 ssse3/sse4.1。
+                unsafe {
+                    convert_y_row_simd(
+                        &pixels[..],
+                        &mut simd,
+                        width,
+                        r_off,
+                        g_off,
+                        b_off,
+                    )
+                };
+                assert_eq!(scalar, simd, "width={width} offsets=({r_off},{g_off},{b_off})");
+            }
+        }
     }
 
     #[test]

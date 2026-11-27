@@ -1436,9 +1436,11 @@ impl Render for WindowView {
                                 }),
                             )
                             .child(match image {
+                                // 软编可能把 4K 缩到 1080p 传输；图像铺满
+                                // 窗口（Contain 保持宽高比），由 client 放大。
                                 Some(image) => img(ImageSource::Render(image))
-                                    .max_w_full()
-                                    .max_h_full()
+                                    .w_full()
+                                    .h_full()
                                     .into_any_element(),
                                 None => div()
                                     .text_sm()

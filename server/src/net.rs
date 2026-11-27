@@ -241,6 +241,12 @@ async fn handle_connection(
     write_control(&mut stream, &ServerMsg::Welcome { version })
         .await
         .map_err(io_err)?;
+    // 环境快照紧跟 Welcome：client HUD 用它显示 GPU/编码后端/音频能力。
+    if let Some(env) = registry.server_env() {
+        write_control(&mut stream, &ServerMsg::ServerEnv { env })
+            .await
+            .map_err(io_err)?;
+    }
 
     tracing::info!(apps = registry.len(), "tcp client handshake accepted");
     let epoch_rx = registry.subscribe();
@@ -922,6 +928,75 @@ fn split_pty(master: OwnedFd) -> io::Result<(AsyncFd<OwnedFd>, AsyncFd<OwnedFd>)
     Ok((read, write))
 }
 
+/// server 可用的音频采集命令；按顺序尝试第一个能启动的。
+const CAPTURE_COMMANDS: &[(&str, &[&str])] = &[
+    (
+        "pw-record",
+        &[
+            "--target=@DEFAULT_AUDIO_SINK@",
+            "--format=s16",
+            "--rate=48000",
+            "--channels=2",
+            "--latency=10ms",
+            "-",
+        ],
+    ),
+    (
+        "parec",
+        &[
+            "--device=@DEFAULT_MONITOR@",
+            "--format=s16le",
+            "--rate=48000",
+            "--channels=2",
+            "--raw",
+            "--latency-msec=10",
+        ],
+    ),
+    (
+        "pacat",
+        &[
+            "--device=@DEFAULT_MONITOR@",
+            "--format=s16le",
+            "--rate=48000",
+            "--channels=2",
+            "--raw",
+            "--latency-msec=10",
+        ],
+    ),
+];
+
+/// server 是否具备音频采集条件：PATH 中有采集程序，且能找到
+/// Pulse/PipeWire socket。握手时随 `ServerEnv` 发给 client 显示在 HUD。
+pub fn audio_capture_available() -> bool {
+    capture_program_available() && audio_socket_available()
+}
+
+fn capture_program_available() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    CAPTURE_COMMANDS.iter().any(|(program, _)| {
+        std::env::split_paths(&paths).any(|dir| {
+            dir.join(program).metadata().is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
+    })
+}
+
+fn audio_socket_available() -> bool {
+    let uid = unsafe { nix::libc::getuid() };
+    let mut dirs = Vec::new();
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        dirs.push(std::path::PathBuf::from(dir));
+    }
+    dirs.push(std::path::PathBuf::from(format!("/run/user/{uid}")));
+    dirs.into_iter()
+        .any(|dir| dir.join("pulse/native").exists() || dir.join("pipewire-0").exists())
+}
+
 /// 从 server 的默认音频 sink monitor 采集 PCM，推给当前 client。
 async fn capture_audio(tx: mpsc::Sender<AudioChunk>, mut start_rx: mpsc::Receiver<bool>) {
     let use_opus = tokio::select! {
@@ -931,42 +1006,6 @@ async fn capture_audio(tx: mpsc::Sender<AudioChunk>, mut start_rx: mpsc::Receive
             None => return,
         },
     };
-
-    const CAPTURE_COMMANDS: &[(&str, &[&str])] = &[
-        (
-            "pw-record",
-            &[
-                "--target=@DEFAULT_AUDIO_SINK@",
-                "--format=s16",
-                "--rate=48000",
-                "--channels=2",
-                "--latency=10ms",
-                "-",
-            ],
-        ),
-        (
-            "parec",
-            &[
-                "--device=@DEFAULT_MONITOR@",
-                "--format=s16le",
-                "--rate=48000",
-                "--channels=2",
-                "--raw",
-                "--latency-msec=10",
-            ],
-        ),
-        (
-            "pacat",
-            &[
-                "--device=@DEFAULT_MONITOR@",
-                "--format=s16le",
-                "--rate=48000",
-                "--channels=2",
-                "--raw",
-                "--latency-msec=10",
-            ],
-        ),
-    ];
 
     let audio_runtime = crate::sandbox::audio_runtime_dir();
     let mut child = None;

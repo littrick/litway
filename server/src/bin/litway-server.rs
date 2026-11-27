@@ -272,6 +272,36 @@ async fn main() -> Result<()> {
     }
 
     let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli, trace_stream)?;
+
+    // 握手时下发给 client 的环境快照：GPU、编码后端与音频采集能力。
+    let resolved_backend = match cli.video_encoder.to_choice() {
+        litway_video::BackendChoice::Auto => litway_video::auto_backend(),
+        choice => choice,
+    };
+    let video_backend = match resolved_backend {
+        litway_video::BackendChoice::Vaapi => "vaapi",
+        litway_video::BackendChoice::Vulkan => "vulkan",
+        litway_video::BackendChoice::OpenH264 => "openh264",
+        litway_video::BackendChoice::Auto => "auto",
+    };
+    let server_env = litway_protocol::ServerEnv {
+        gpu: gpu.has_hardware(),
+        gpu_name: gpu
+            .devices
+            .first()
+            .map(|device| device.kind.label().to_string()),
+        video_backend: video_backend.to_string(),
+        audio: litway_server::net::audio_capture_available(),
+    };
+    tracing::info!(
+        gpu = server_env.gpu,
+        gpu_name = server_env.gpu_name.as_deref(),
+        video_backend,
+        audio = server_env.audio,
+        "server environment"
+    );
+    registry.set_server_env(server_env);
+
     let cmd_tx = handle.command_sender();
 
     let sessions = Arc::new(SessionManager::new(

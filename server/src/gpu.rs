@@ -26,6 +26,19 @@ pub enum GpuKind {
     Unknown,
 }
 
+impl GpuKind {
+    /// 用于日志/HUD 的厂商名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Intel => "Intel",
+            Self::Amd => "AMD",
+            Self::Nvidia => "NVIDIA",
+            Self::Other => "Other",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GpuDevice {
     pub path: PathBuf,

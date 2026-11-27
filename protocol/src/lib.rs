@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
 /// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk；
 /// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent。
-pub const PROTOCOL_VERSION: u16 = 24;
+pub const PROTOCOL_VERSION: u16 = 25;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -200,6 +200,10 @@ pub enum ClientMsg {
 pub enum ServerMsg {
     Welcome {
         version: u16,
+    },
+    /// server 的环境快照，握手后紧跟着 Welcome 发送。
+    ServerEnv {
+        env: ServerEnv,
     },
     /// Launch 已被 server 接受并 spawn；session 当前为 0（会话隔离后续接入）。
     LaunchAccepted {
@@ -474,6 +478,19 @@ pub enum ErrorCode {
     BadMessage = 3,
     AppNotFound = 4,
     Internal = 5,
+}
+
+/// server 进程的软硬件环境快照；握手后发给 client 显示在 HUD。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerEnv {
+    /// 是否有可访问的 GPU 设备（决定 APP 渲染和编码后端）。
+    pub gpu: bool,
+    /// GPU 厂商描述（Intel/AMD/NVIDIA/Other）；无 GPU 时 None。
+    pub gpu_name: Option<String>,
+    /// 解析后的视频编码后端：vaapi / vulkan / openh264。
+    pub video_backend: String,
+    /// 是否具备音频采集条件（采集程序 + 音频 socket）。
+    pub audio: bool,
 }
 
 /// 音频负载格式。

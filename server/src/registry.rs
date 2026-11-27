@@ -14,7 +14,8 @@ use wayland_server::Resource as _;
 use crate::compositor::CompositorCmd;
 use crate::traffic::TrafficCounters;
 use litway_protocol::{
-    AppId, AppMetrics, FrameCodec, FrameMeta, Metrics, SessionMetrics, WindowId, WindowMetrics,
+    AppId, AppMetrics, FrameCodec, FrameMeta, Metrics, ServerEnv, SessionMetrics, WindowId,
+    WindowMetrics,
 };
 use litway_trace::TraceStreamHandle;
 use litway_video::{
@@ -393,6 +394,8 @@ pub struct AppRegistry {
     /// P3 零拷贝状态：0 未探测，1 启用，2 禁用。
     zero_copy: AtomicU8,
     trace_stream: Mutex<Option<TraceStreamHandle>>,
+    /// server 环境快照；握手后发给 client 显示在 HUD。
+    server_env: Mutex<Option<ServerEnv>>,
 }
 
 impl AppRegistry {
@@ -409,7 +412,17 @@ impl AppRegistry {
             video_encoder: Mutex::new(BackendChoice::OpenH264),
             zero_copy: AtomicU8::new(0),
             trace_stream: Mutex::new(None),
+            server_env: Mutex::new(None),
         }
+    }
+
+    /// 记录 server 环境；握手时发给 client。
+    pub fn set_server_env(&self, env: ServerEnv) {
+        *self.server_env.lock().expect("server env poisoned") = Some(env);
+    }
+
+    pub fn server_env(&self) -> Option<ServerEnv> {
+        self.server_env.lock().expect("server env poisoned").clone()
     }
 
     /// 是否把 dmabuf 直接交给 VA-API VPP 编码（首次调用探测并缓存）。
@@ -864,6 +877,20 @@ mod tests {
             .find(|session| session.session == 7)
             .expect("session metrics");
         assert_eq!(session.latency_us, 1234);
+    }
+
+    #[test]
+    fn server_env_roundtrips() {
+        let registry = AppRegistry::new();
+        assert_eq!(registry.server_env(), None);
+        let env = ServerEnv {
+            gpu: true,
+            gpu_name: Some("Intel".into()),
+            video_backend: "vaapi".into(),
+            audio: true,
+        };
+        registry.set_server_env(env.clone());
+        assert_eq!(registry.server_env(), Some(env));
     }
 
     #[test]

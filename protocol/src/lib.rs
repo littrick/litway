@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
 /// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk；
 /// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent。
-pub const PROTOCOL_VERSION: u16 = 25;
+pub const PROTOCOL_VERSION: u16 = 26;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -204,6 +204,11 @@ pub enum ServerMsg {
     /// server 的环境快照，握手后紧跟着 Welcome 发送。
     ServerEnv {
         env: ServerEnv,
+    },
+    /// server 音频静音门控状态切换：`active=false` 时暂停发送音频，
+    /// client 应输出静音且不要把空档当成 underrun。
+    AudioActive {
+        active: bool,
     },
     /// Launch 已被 server 接受并 spawn；session 当前为 0（会话隔离后续接入）。
     LaunchAccepted {

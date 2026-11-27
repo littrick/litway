@@ -84,6 +84,15 @@ struct AudioChunk {
     data: Vec<u8>,
 }
 
+/// 音频通道事件：PCM 块或静音状态切换。
+///
+/// 两者走同一队列，保证先写完 hangover 音频再通知 client 静音，
+/// 不会出现“控制消息先到、残余音频后到”导致的误 underrun。
+enum AudioEvent {
+    Pcm(AudioChunk),
+    Active(bool),
+}
+
 /// APP 的输入端：普通管道或 PTY master。
 enum AppInput {
     Pipe(tokio::process::ChildStdin),
@@ -284,7 +293,7 @@ async fn handle_connection(
     let (audio_start_tx, audio_start_rx) = mpsc::channel::<bool>(1);
     // 5 秒音频缓冲：多窗口时 writer 偶尔会被视频写阻塞，用队列吸收抖动；
     // 音频由独立 writer 发送，不再排在 H.264 编码后面。
-    let (audio_tx, audio_rx) = mpsc::channel::<AudioChunk>(512);
+    let (audio_tx, audio_rx) = mpsc::channel::<AudioEvent>(512);
     let audio_writer = tokio::spawn(audio_writer(audio_rx, shared_writer));
     let audio_task = tokio::spawn(capture_audio(audio_tx, audio_start_rx));
 
@@ -965,6 +974,80 @@ const CAPTURE_COMMANDS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// 静音判定阈值：10ms 块的 RMS（s16 幅度）。默认 32，约 -60 dBFS；
+/// 可用 `LITWAY_AUDIO_SILENCE_RMS` 覆盖，便于按设备噪声调参。
+const SILENCE_RMS: u32 = 32;
+/// 连续静音超过多少块后停止发送（10ms/块）。30 块 = 300ms 尾音。
+const SILENCE_HANGOVER_CHUNKS: u32 = 30;
+
+fn silence_rms_threshold() -> u32 {
+    std::env::var("LITWAY_AUDIO_SILENCE_RMS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(SILENCE_RMS)
+}
+
+/// 计算一块 s16le 交错立体声的 RMS。
+fn chunk_rms(pcm: &[u8]) -> u32 {
+    let samples = pcm.as_chunks::<2>().0;
+    if samples.is_empty() {
+        return 0;
+    }
+    let sum: u64 = samples
+        .iter()
+        .map(|sample| {
+            let value = i64::from(i16::from_le_bytes(*sample));
+            (value * value) as u64
+        })
+        .sum();
+    (sum as f64 / samples.len() as f64).sqrt() as u32
+}
+
+/// 静音门控：连续静音超过 hangover 后停止发送，声音恢复时立即发送。
+#[derive(Debug)]
+struct SilenceGate {
+    threshold_rms: u32,
+    hangover_chunks: u32,
+    silent_run: u32,
+    muted: bool,
+}
+
+impl SilenceGate {
+    fn new(threshold_rms: u32, hangover_chunks: u32) -> Self {
+        Self {
+            threshold_rms,
+            hangover_chunks,
+            silent_run: 0,
+            muted: false,
+        }
+    }
+
+    /// 更新一块 PCM 的判定，返回 (是否发送本块, 活跃状态变化)。
+    fn update(&mut self, rms: u32) -> (bool, Option<bool>) {
+        if rms >= self.threshold_rms {
+            self.silent_run = 0;
+            if self.muted {
+                self.muted = false;
+                return (true, Some(true));
+            }
+            (true, None)
+        } else {
+            self.silent_run = self.silent_run.saturating_add(1);
+            if !self.muted && self.silent_run > self.hangover_chunks {
+                self.muted = true;
+                (false, Some(false))
+            } else {
+                (!self.muted, None)
+            }
+        }
+    }
+
+    fn is_muted(&self) -> bool {
+        self.muted
+    }
+}
+
 /// server 是否具备音频采集条件：PATH 中有采集程序，且能找到
 /// Pulse/PipeWire socket。握手时随 `ServerEnv` 发给 client 显示在 HUD。
 pub fn audio_capture_available() -> bool {
@@ -998,7 +1081,7 @@ fn audio_socket_available() -> bool {
 }
 
 /// 从 server 的默认音频 sink monitor 采集 PCM，推给当前 client。
-async fn capture_audio(tx: mpsc::Sender<AudioChunk>, mut start_rx: mpsc::Receiver<bool>) {
+async fn capture_audio(tx: mpsc::Sender<AudioEvent>, mut start_rx: mpsc::Receiver<bool>) {
     let use_opus = tokio::select! {
         _ = tx.closed() => return,
         started = start_rx.recv() => match started {
@@ -1049,9 +1132,11 @@ async fn capture_audio(tx: mpsc::Sender<AudioChunk>, mut start_rx: mpsc::Receive
         .then(|| litway_protocol::opus::OpusEncoder::new(96_000))
         .flatten();
     let mut buffer = vec![0u8; AUDIO_CHUNK_BYTES];
+    let mut gate = SilenceGate::new(silence_rms_threshold(), SILENCE_HANGOVER_CHUNKS);
     let mut read_chunks = 0u64;
     let mut sent_chunks = 0u64;
     let mut dropped_chunks = 0u64;
+    let mut muted_chunks = 0u64;
     loop {
         tokio::select! {
             _ = tx.closed() => break,
@@ -1060,6 +1145,29 @@ async fn capture_audio(tx: mpsc::Sender<AudioChunk>, mut start_rx: mpsc::Receive
                     break;
                 }
                 read_chunks += 1;
+                let (send, active_change) = gate.update(chunk_rms(&buffer));
+                if let Some(active) = active_change {
+                    // 与 PCM 同队列，保证 hangover 音频先写完再通知静音；
+                    // client 收到 false 后持续输出静音且不计 underrun。
+                    if tx.try_send(AudioEvent::Active(active)).is_err() {
+                        tracing::warn!(active, "audio active notification dropped");
+                    }
+                    tracing::debug!(active, "audio activity changed");
+                }
+                if !send {
+                    muted_chunks += 1;
+                    if read_chunks.is_multiple_of(500) {
+                        tracing::info!(
+                            read_chunks,
+                            sent_chunks,
+                            dropped_chunks,
+                            muted_chunks,
+                            muted = gate.is_muted(),
+                            "audio capture stats"
+                        );
+                    }
+                    continue;
+                }
                 let event = if let Some(encoder) = encoder.as_mut() {
                     let pcm: Vec<i16> = buffer
                         .as_chunks::<2>()
@@ -1084,7 +1192,7 @@ async fn capture_audio(tx: mpsc::Sender<AudioChunk>, mut start_rx: mpsc::Receive
                     }
                 };
                 // 队列满时丢弃这一块，避免音频拖慢画面。
-                if tx.try_send(event).is_ok() {
+                if tx.try_send(AudioEvent::Pcm(event)).is_ok() {
                     sent_chunks += 1;
                 } else {
                     dropped_chunks += 1;
@@ -1094,6 +1202,8 @@ async fn capture_audio(tx: mpsc::Sender<AudioChunk>, mut start_rx: mpsc::Receive
                         read_chunks,
                         sent_chunks,
                         dropped_chunks,
+                        muted_chunks,
+                        muted = gate.is_muted(),
                         "audio capture stats"
                     );
                 }
@@ -1674,22 +1784,35 @@ where
 
 /// 独立音频 writer：只做拆包写 TCP，不参与视频编码。
 async fn audio_writer<W>(
-    mut rx: mpsc::Receiver<AudioChunk>,
+    mut rx: mpsc::Receiver<AudioEvent>,
     writer: Arc<Mutex<W>>,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin + Send,
 {
     let mut written_audio = 0u64;
-    while let Some(chunk) = rx.recv().await {
-        let mut writer = writer.lock().await;
-        write_audio(&mut *writer, chunk.codec, &chunk.data)
-            .await
-            .map_err(io_err)?;
-        drop(writer);
-        written_audio += 1;
-        if written_audio.is_multiple_of(500) {
-            tracing::info!(written_audio, "audio writer stats");
+    let mut active = true;
+    while let Some(event) = rx.recv().await {
+        match event {
+            AudioEvent::Pcm(chunk) => {
+                let mut writer = writer.lock().await;
+                write_audio(&mut *writer, chunk.codec, &chunk.data)
+                    .await
+                    .map_err(io_err)?;
+                drop(writer);
+                written_audio += 1;
+                if written_audio.is_multiple_of(500) {
+                    tracing::info!(written_audio, active, "audio writer stats");
+                }
+            }
+            AudioEvent::Active(next) => {
+                let mut writer = writer.lock().await;
+                write_control(&mut *writer, &ServerMsg::AudioActive { active: next })
+                    .await
+                    .map_err(io_err)?;
+                drop(writer);
+                active = next;
+            }
         }
     }
     Ok(())
@@ -2250,5 +2373,36 @@ mod tests {
             written < (width * height * 4) as usize,
             "encoded frame ({written} B) should be much smaller than raw"
         );
+    }
+
+    #[test]
+    fn silence_gate_holds_then_mutes_and_resumes() {
+        let mut gate = SilenceGate::new(32, 30);
+        // 30 块 hangover 照常发送，保留尾音。
+        for _ in 0..30 {
+            assert_eq!(gate.update(0), (true, None));
+        }
+        // 第 31 块静音进入 muted，并通知一次。
+        assert_eq!(gate.update(0), (false, Some(false)));
+        assert!(gate.is_muted());
+        assert_eq!(gate.update(0), (false, None));
+        // 任何高于阈值的声音立即恢复。
+        assert_eq!(gate.update(32), (true, Some(true)));
+        assert!(!gate.is_muted());
+        assert_eq!(gate.update(1000), (true, None));
+        // 恢复后重新累计 hangover。
+        assert_eq!(gate.update(0), (true, None));
+    }
+
+    #[test]
+    fn chunk_rms_matches_signal_level() {
+        assert_eq!(chunk_rms(&[0u8; 1920]), 0);
+        // ±1000 交替的块，RMS 应为 1000。
+        let mut pcm = Vec::new();
+        for _ in 0..960 {
+            pcm.extend_from_slice(&1000i16.to_le_bytes());
+            pcm.extend_from_slice(&(-1000i16).to_le_bytes());
+        }
+        assert_eq!(chunk_rms(&pcm), 1000);
     }
 }

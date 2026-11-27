@@ -81,8 +81,6 @@ enum WriterEvent {
 /// 采集到的一块音频；由独立的 audio writer 任务直接写 TCP。
 struct AudioChunk {
     codec: AudioCodec,
-    /// 本 session 单调递增的块号；写入线上并作为 trace flow id。
-    seq: u32,
     data: Vec<u8>,
 }
 
@@ -1015,7 +1013,6 @@ async fn capture_audio(tx: mpsc::Sender<AudioChunk>, mut start_rx: mpsc::Receive
     let mut read_chunks = 0u64;
     let mut sent_chunks = 0u64;
     let mut dropped_chunks = 0u64;
-    let mut next_seq: u32 = 1;
     loop {
         tokio::select! {
             _ = tx.closed() => break,
@@ -1024,46 +1021,29 @@ async fn capture_audio(tx: mpsc::Sender<AudioChunk>, mut start_rx: mpsc::Receive
                     break;
                 }
                 read_chunks += 1;
-                let seq = next_seq;
-                next_seq = next_seq.wrapping_add(1).max(1);
-                // audio_capture：PCM 到达后的打包/Opus 编码耗时；窗口字段
-                // 固定 0，serial 用音频块号，与 client 侧共用 flow id。
-                let span = tracing::trace_span!(
-                    target: "litway.trace",
-                    "audio_capture",
-                    window = 0,
-                    serial = seq,
-                    bytes = buffer.len(),
-                    opus = use_opus
-                );
-                let event = span.in_scope(|| {
-                    if let Some(encoder) = encoder.as_mut() {
-                        let pcm: Vec<i16> = buffer
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|bytes| i16::from_le_bytes(*bytes))
-                            .collect();
-                        match encoder.encode(&pcm) {
-                            Some(packet) => AudioChunk {
-                                codec: AudioCodec::Opus,
-                                seq,
-                                data: packet,
-                            },
-                            None => AudioChunk {
-                                codec: AudioCodec::Raw,
-                                seq,
-                                data: buffer.clone(),
-                            },
-                        }
-                    } else {
-                        AudioChunk {
+                let event = if let Some(encoder) = encoder.as_mut() {
+                    let pcm: Vec<i16> = buffer
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| i16::from_le_bytes(*bytes))
+                        .collect();
+                    match encoder.encode(&pcm) {
+                        Some(packet) => AudioChunk {
+                            codec: AudioCodec::Opus,
+                            data: packet,
+                        },
+                        None => AudioChunk {
                             codec: AudioCodec::Raw,
-                            seq,
                             data: buffer.clone(),
-                        }
+                        },
                     }
-                });
+                } else {
+                    AudioChunk {
+                        codec: AudioCodec::Raw,
+                        data: buffer.clone(),
+                    }
+                };
                 // 队列满时丢弃这一块，避免音频拖慢画面。
                 if tx.try_send(event).is_ok() {
                     sent_chunks += 1;
@@ -1663,17 +1643,8 @@ where
 {
     let mut written_audio = 0u64;
     while let Some(chunk) = rx.recv().await {
-        let span = tracing::trace_span!(
-            target: "litway.trace",
-            "audio_write",
-            window = 0,
-            serial = chunk.seq,
-            bytes = chunk.data.len(),
-            codec = ?chunk.codec
-        );
         let mut writer = writer.lock().await;
-        write_audio(&mut *writer, chunk.codec, chunk.seq, &chunk.data)
-            .instrument(span)
+        write_audio(&mut *writer, chunk.codec, &chunk.data)
             .await
             .map_err(io_err)?;
         drop(writer);

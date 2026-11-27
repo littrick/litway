@@ -283,15 +283,12 @@ async fn audio_roundtrip_over_framing() {
     let (mut tx, mut rx) = duplex(4096);
     let data = vec![1u8, 2, 3, 4, 5, 6];
 
-    write_audio(&mut tx, AudioCodec::Raw, 42, &data)
-        .await
-        .unwrap();
+    write_audio(&mut tx, AudioCodec::Raw, &data).await.unwrap();
 
     let framed = read_framed(&mut rx, MAX_FRAME_BYTES).await.unwrap();
     assert_eq!(framed.kind, KIND_AUDIO);
-    let (codec, seq, got) = split_audio(&framed.body).unwrap();
+    let (codec, got) = split_audio(&framed.body).unwrap();
     assert_eq!(codec, AudioCodec::Raw);
-    assert_eq!(seq, 42);
     assert_eq!(got, data);
 }
 

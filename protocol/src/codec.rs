@@ -180,11 +180,10 @@ where
     write_framed(writer, KIND_STDIO, &[stream], data).await
 }
 
-/// 写一块 PCM 音频。`seq` 是 server 单调递增的块号，用于 trace 关联。
+/// 写一块 PCM 音频。
 pub async fn write_audio<W>(
     writer: &mut W,
     codec: AudioCodec,
-    seq: u32,
     data: &[u8],
 ) -> Result<(), CodecError>
 where
@@ -199,18 +198,12 @@ where
             max: MAX_AUDIO_CHUNK,
         });
     }
-    let mut meta = [0u8; 5];
-    meta[0] = codec as u8;
-    meta[1..5].copy_from_slice(&seq.to_le_bytes());
-    write_framed(writer, KIND_AUDIO, &meta, data).await
+    write_framed(writer, KIND_AUDIO, &[codec as u8], data).await
 }
 
-/// 拆出 audio codec、块号与负载。
-pub fn split_audio(body: &[u8]) -> Result<(AudioCodec, u32, &[u8]), CodecError> {
-    let Some((&codec, rest)) = body.split_first() else {
-        return Err(CodecError::EmptyMessage);
-    };
-    let Some((seq, data)) = rest.split_at_checked(4) else {
+/// 拆出 audio codec 与负载。
+pub fn split_audio(body: &[u8]) -> Result<(AudioCodec, &[u8]), CodecError> {
+    let Some((&codec, data)) = body.split_first() else {
         return Err(CodecError::EmptyMessage);
     };
     let codec = match codec {
@@ -218,14 +211,13 @@ pub fn split_audio(body: &[u8]) -> Result<(AudioCodec, u32, &[u8]), CodecError> 
         1 => AudioCodec::Opus,
         other => return Err(CodecError::BadAudioCodec(other)),
     };
-    let seq = u32::from_le_bytes([seq[0], seq[1], seq[2], seq[3]]);
     if data.len() > MAX_AUDIO_CHUNK {
         return Err(CodecError::MessageTooLarge {
             len: body.len(),
-            max: 5 + MAX_AUDIO_CHUNK,
+            max: 1 + MAX_AUDIO_CHUNK,
         });
     }
-    Ok((codec, seq, data))
+    Ok((codec, data))
 }
 
 /// 拆出 `kind=2` body 的 stream 与数据。

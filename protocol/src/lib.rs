@@ -21,8 +21,7 @@ use serde::{Deserialize, Serialize};
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
 /// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk；
 /// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent。
-/// v25：音频块 body 前缀增加 u32 块号（用于 trace 关联）。
-pub const PROTOCOL_VERSION: u16 = 25;
+pub const PROTOCOL_VERSION: u16 = 24;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;

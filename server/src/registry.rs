@@ -175,6 +175,16 @@ impl WindowMetricsCounters {
         let submit = samples.iter().map(|(_, _, submit)| submit).sum::<u64>();
         (prepare / count, submit / count)
     }
+
+    /// 编码一帧的平均耗时（convert + encode）；没有近期样本时返回 None。
+    ///
+    /// compositor 用它把 frame callback 限制到“编码器能吃下”的节奏，
+    /// 避免 APP 在编码饱和时继续渲染会被 latest-wins 丢弃的帧。
+    pub fn encode_frame_time(&self) -> Option<std::time::Duration> {
+        let (prepare, submit) = self.encode_averages();
+        let total = prepare.saturating_add(submit);
+        (total > 0).then(|| std::time::Duration::from_micros(total))
+    }
 }
 
 /// APP 通过 xdg_toplevel 请求的窗口状态变更，由 net writer 转发给 client。
@@ -854,6 +864,17 @@ mod tests {
             .find(|session| session.session == 7)
             .expect("session metrics");
         assert_eq!(session.latency_us, 1234);
+    }
+
+    #[test]
+    fn encode_frame_time_uses_recent_samples() {
+        let metrics = WindowMetricsCounters::default();
+        assert_eq!(metrics.encode_frame_time(), None);
+        metrics.record_encode_timing(2_000, 3_000);
+        assert_eq!(
+            metrics.encode_frame_time(),
+            Some(std::time::Duration::from_micros(5_000))
+        );
     }
 
     #[test]

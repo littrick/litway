@@ -902,6 +902,10 @@ impl WindowView {
         let process = self.state.process_path().unwrap_or_else(|| "-".into());
         lines.push(metadata("process", process));
         lines.push(metadata(
+            "server env",
+            format_server_env(self.state.server_env().as_ref()),
+        ));
+        lines.push(metadata(
             "stream",
             format!("{stream_width}x{stream_height} @ {target_fps}fps"),
         ));
@@ -1920,6 +1924,23 @@ fn window_title(window: WindowId, slot: &WindowSlot) -> SharedString {
     name.into()
 }
 
+/// HUD 的 server 环境行：GPU、编码后端与音频采集能力。
+fn format_server_env(env: Option<&litway_protocol::ServerEnv>) -> String {
+    let Some(env) = env else {
+        return "-".to_string();
+    };
+    let gpu = match (env.gpu, env.gpu_name.as_deref()) {
+        (true, Some(name)) => format!("GPU {name}"),
+        (true, None) => "GPU yes".to_string(),
+        (false, _) => "no GPU".to_string(),
+    };
+    format!(
+        "{gpu} · {} · audio {}",
+        env.video_backend,
+        if env.audio { "on" } else { "off" }
+    )
+}
+
 /// 把已经转换好的 BGRA 像素包装成 GPUI `RenderImage`；像素转换已在
 /// 解码/网络线程完成，这里只做所有权转移和图像对象构造。
 fn frame_image(prepared: PreparedFrame) -> Option<Arc<RenderImage>> {
@@ -1931,6 +1952,32 @@ fn frame_image(prepared: PreparedFrame) -> Option<Arc<RenderImage>> {
 mod tests {
     use super::*;
     use litway_protocol::{AppId, Frame, PixelFormat};
+
+    #[test]
+    fn formats_server_env() {
+        let env = litway_protocol::ServerEnv {
+            gpu: true,
+            gpu_name: Some("Intel".into()),
+            video_backend: "vaapi".into(),
+            audio: true,
+        };
+        assert_eq!(
+            format_server_env(Some(&env)),
+            "GPU Intel · vaapi · audio on"
+        );
+
+        let env = litway_protocol::ServerEnv {
+            gpu: false,
+            gpu_name: None,
+            video_backend: "openh264".into(),
+            audio: false,
+        };
+        assert_eq!(
+            format_server_env(Some(&env)),
+            "no GPU · openh264 · audio off"
+        );
+        assert_eq!(format_server_env(None), "-");
+    }
 
     #[test]
     fn maps_punctuation_keys() {

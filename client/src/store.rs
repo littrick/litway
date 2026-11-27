@@ -12,7 +12,7 @@ use std::time::Instant;
 use arc_swap::{ArcSwap, ArcSwapOption};
 
 use litway_protocol::{
-    AppConfig, AppId, AppMeta, ClientMsg, Frame, Metrics, PixelFormat, Traffic, WindowId,
+    AppConfig, AppId, AppMeta, ClientMsg, Frame, Metrics, PixelFormat, ServerEnv, Traffic, WindowId,
 };
 
 #[derive(Debug)]
@@ -439,6 +439,8 @@ pub struct ClientState {
     trace_started: AtomicBool,
     /// client 指定的 session 帧率上限；0 表示沿用 server 默认。
     fps_cap: AtomicU16,
+    /// server 握手时下发的环境快照（GPU/编码后端/音频能力）。
+    server_env: Mutex<Option<ServerEnv>>,
     traffic: ArcSwap<Traffic>,
     traffic_epoch: AtomicU64,
     metrics: ArcSwap<Metrics>,
@@ -470,6 +472,7 @@ impl Default for ClientState {
             clock_ready: AtomicBool::new(false),
             trace_started: AtomicBool::new(false),
             fps_cap: AtomicU16::new(0),
+            server_env: Mutex::new(None),
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
             metrics: ArcSwap::from_pointee(Metrics::default()),
@@ -821,6 +824,15 @@ impl ClientState {
 
     pub fn traffic_epoch(&self) -> u64 {
         self.traffic_epoch.load(Ordering::Acquire)
+    }
+
+    /// 保存 server 环境快照；HUD 显示 GPU/编码后端/音频能力。
+    pub fn set_server_env(&self, env: ServerEnv) {
+        *self.server_env.lock().expect("server env poisoned") = Some(env);
+    }
+
+    pub fn server_env(&self) -> Option<ServerEnv> {
+        self.server_env.lock().expect("server env poisoned").clone()
     }
 
     pub fn set_metrics(&self, metrics: Metrics) {

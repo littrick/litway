@@ -163,11 +163,15 @@ where
                     ServerMsg::FrameSent { .. }
                         | ServerMsg::Pong { .. }
                         | ServerMsg::TraceChunk { .. }
+                        | ServerMsg::ServerEnv { .. }
                         | ServerMsg::Welcome { .. }
                 ) {
                     state.notify_change();
                 }
                 match msg {
+                    ServerMsg::ServerEnv { env } => {
+                        state.set_server_env(env);
+                    }
                     ServerMsg::AppOpened { app } => {
                         state.open(app);
                     }

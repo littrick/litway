@@ -1,5 +1,10 @@
 [workspace]
 members = ["protocol", "server", "client", "e2e", "demo_app", "trace", "video"]
+# server/video 仅 Linux，e2e/demo_app 依赖 Linux Wayland：默认只构建跨平台
+# crate，避免 Windows 上 `cargo c`/`cargo test` 因 Linux-only 成员失败。
+# Linux 上检查全部用 `cargo c --workspace`，单独构建 server 用
+# `cargo build -p litway-server`。
+default-members = ["protocol", "client", "trace"]
 resolver = "2"
 
 [workspace.package]

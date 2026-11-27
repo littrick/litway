@@ -37,6 +37,8 @@ const TRIM_SAMPLES: usize = ms_samples(240);
 pub struct AudioBuffer {
     samples: Mutex<VecDeque<f32>>,
     playing: AtomicBool,
+    /// server 静音门控：静音时持续输出 0，且不把空档算成 underrun。
+    silent: AtomicBool,
     underruns: AtomicU64,
     /// 当前预缓冲目标（交错 f32 个数）。
     target: AtomicUsize,
@@ -57,6 +59,7 @@ impl AudioBuffer {
         Self {
             samples: Mutex::new(VecDeque::with_capacity(MAX_SAMPLES)),
             playing: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
             target: AtomicUsize::new(MIN_TARGET),
             pushes_since_underrun: AtomicU64::new(0),
@@ -66,6 +69,10 @@ impl AudioBuffer {
     }
 
     pub fn push(&self, values: Vec<f32>) {
+        // 收到真实 PCM 说明声音已经恢复；控制消息迟到也不影响。
+        if self.silent.load(Ordering::Acquire) {
+            self.set_silent(false);
+        }
         self.pushed_frames
             .fetch_add((values.len() / 2) as u64, Ordering::Relaxed);
         {
@@ -89,13 +96,34 @@ impl AudioBuffer {
         self.decay_target();
     }
 
+    /// 进入/退出 server 静音模式。
+    ///
+    /// 静音时 `pop_frame` 输出 0 且不计 underrun；退出时如果缓冲不足
+    /// 目标，重新走一次预缓冲，避免恢复瞬间立刻 underrun。
+    pub fn set_silent(&self, silent: bool) {
+        self.silent.store(silent, Ordering::Release);
+        if !silent && self.depth() < self.target.load(Ordering::Relaxed) {
+            self.playing.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn silent(&self) -> bool {
+        self.silent.load(Ordering::Relaxed)
+    }
+
     pub fn pop_frame(&self) -> Option<(f32, f32)> {
-        if !self.playing.load(Ordering::Acquire) {
+        let silent = self.silent.load(Ordering::Acquire);
+        if !silent && !self.playing.load(Ordering::Acquire) {
             return None;
         }
         let mut queue = self.samples.lock().expect("audio queue poisoned");
         if queue.len() < 2 {
             drop(queue);
+            if silent {
+                // 静音模式按设备节奏持续输出 0；既不暂停，也不加深
+                // 抖动缓冲，恢复时不需要重新预缓冲。
+                return Some((0.0, 0.0));
+            }
             self.playing.store(false, Ordering::Release);
             self.on_underrun();
             return None;
@@ -256,6 +284,36 @@ mod tests {
             buffer.push(vec![0.0; 2]);
         }
         assert_eq!(buffer.target_ms(), 160);
+    }
+
+    #[test]
+    fn silent_mode_outputs_zeros_without_underrun() {
+        let buffer = AudioBuffer::new();
+        buffer.set_silent(true);
+        // 没有音频数据时持续输出静音：不暂停、不计 underrun、不加深目标。
+        for _ in 0..1000 {
+            assert_eq!(buffer.pop_frame(), Some((0.0, 0.0)));
+        }
+        assert_eq!(buffer.underruns(), 0);
+        assert_eq!(buffer.target_ms(), 120);
+
+        // 退出静音后按目标预缓冲，再继续播放。
+        buffer.set_silent(false);
+        buffer.push(ms(130));
+        assert!(buffer.playing());
+        assert_eq!(buffer.underruns(), 0);
+        assert!(buffer.pop_frame().is_some());
+    }
+
+    #[test]
+    fn pcm_push_resumes_from_silent_mode() {
+        let buffer = AudioBuffer::new();
+        buffer.set_silent(true);
+        assert_eq!(buffer.pop_frame(), Some((0.0, 0.0)));
+        buffer.push(ms(130));
+        assert!(!buffer.silent());
+        assert!(buffer.playing());
+        assert_eq!(buffer.underruns(), 0);
     }
 
     #[test]

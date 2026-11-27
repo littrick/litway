@@ -172,6 +172,9 @@ where
                     ServerMsg::ServerEnv { env } => {
                         state.set_server_env(env);
                     }
+                    ServerMsg::AudioActive { active } => {
+                        state.set_audio_active(active);
+                    }
                     ServerMsg::AppOpened { app } => {
                         state.open(app);
                     }

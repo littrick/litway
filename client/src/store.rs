@@ -15,6 +15,8 @@ use litway_protocol::{
     AppConfig, AppId, AppMeta, ClientMsg, Frame, Metrics, PixelFormat, ServerEnv, Traffic, WindowId,
 };
 
+use crate::audio::AudioCommand;
+
 #[derive(Debug)]
 pub struct AppSlot {
     pub meta: Mutex<AppMeta>,
@@ -410,8 +412,8 @@ pub struct ClientState {
     apps: RwLock<BTreeMap<AppId, Arc<AppSlot>>>,
     windows: RwLock<BTreeMap<WindowId, Arc<WindowSlot>>>,
     input_tx: Mutex<Option<tokio::sync::mpsc::Sender<ClientMsg>>>,
-    /// 收到的 APP 音频块，交给本地播放器。
-    audio_tx: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    /// 收到的 APP 音频块/静音状态，交给本地播放器。
+    audio_tx: Mutex<Option<tokio::sync::mpsc::Sender<AudioCommand>>>,
     /// 本地播放队列满而丢弃的音频块数（诊断用）。
     audio_dropped: AtomicU64,
     /// 已经在本地关闭的窗口；GPUI 重启后不能把这些窗口重新打开。
@@ -589,7 +591,7 @@ impl ClientState {
         *self.input_tx.lock().expect("input sender poisoned") = Some(tx);
     }
 
-    pub fn set_audio_sender(&self, tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
+    pub fn set_audio_sender(&self, tx: tokio::sync::mpsc::Sender<AudioCommand>) {
         *self.audio_tx.lock().expect("audio sender poisoned") = Some(tx);
     }
 
@@ -597,7 +599,7 @@ impl ClientState {
     pub fn send_audio(&self, data: Vec<u8>) {
         let guard = self.audio_tx.lock().expect("audio sender poisoned");
         if let Some(tx) = guard.as_ref()
-            && tx.try_send(data).is_err()
+            && tx.try_send(AudioCommand::Pcm(data)).is_err()
         {
             let count = self.audio_dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if count == 1 || count.is_multiple_of(100) {
@@ -606,6 +608,17 @@ impl ClientState {
                     "local audio queue full; chunk dropped"
                 );
             }
+        }
+    }
+
+    /// server 静音门控状态：false 时暂停发送音频，播放器持续输出静音。
+    pub fn set_audio_active(&self, active: bool) {
+        tracing::debug!(active, "server audio state");
+        let guard = self.audio_tx.lock().expect("audio sender poisoned");
+        if let Some(tx) = guard.as_ref()
+            && tx.try_send(AudioCommand::Active(active)).is_err()
+        {
+            tracing::debug!(active, "audio state update dropped");
         }
     }
 

@@ -9,11 +9,12 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tokio::sync::mpsc;
 
+use crate::audio::AudioCommand;
 use crate::audio_buffer::AudioBuffer;
 
 const QUEUE_LEN: usize = 8;
 
-pub async fn spawn_player() -> Option<mpsc::Sender<Vec<u8>>> {
+pub async fn spawn_player() -> Option<mpsc::Sender<AudioCommand>> {
     let queue = Arc::new(AudioBuffer::new());
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
     let stream_queue = queue.clone();
@@ -43,15 +44,20 @@ pub async fn spawn_player() -> Option<mpsc::Sender<Vec<u8>>> {
         return None;
     }
 
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE_LEN);
+    let (tx, mut rx) = mpsc::channel::<AudioCommand>(QUEUE_LEN);
     let push_queue = queue.clone();
     tokio::spawn(async move {
-        while let Some(bytes) = rx.recv().await {
-            let mut samples = Vec::with_capacity(bytes.len() / 2);
-            for sample in bytes.as_chunks::<2>().0 {
-                samples.push(i16::from_le_bytes(*sample) as f32 / 32768.0);
+        while let Some(command) = rx.recv().await {
+            match command {
+                AudioCommand::Pcm(bytes) => {
+                    let mut samples = Vec::with_capacity(bytes.len() / 2);
+                    for sample in bytes.as_chunks::<2>().0 {
+                        samples.push(i16::from_le_bytes(*sample) as f32 / 32768.0);
+                    }
+                    push_queue.push(samples);
+                }
+                AudioCommand::Active(active) => push_queue.set_silent(!active),
             }
-            push_queue.push(samples);
         }
     });
     let stats_queue = queue.clone();
@@ -69,6 +75,7 @@ pub async fn spawn_player() -> Option<mpsc::Sender<Vec<u8>>> {
                 depth = stats_queue.depth(),
                 target_ms = stats_queue.target_ms(),
                 playing = stats_queue.playing(),
+                silent = stats_queue.silent(),
                 underruns = stats_queue.underruns(),
                 "WASAPI audio stats"
             );

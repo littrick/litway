@@ -17,10 +17,18 @@ use litway_protocol::{
     AppId, AppMetrics, FrameCodec, FrameMeta, Metrics, SessionMetrics, WindowId, WindowMetrics,
 };
 use litway_trace::TraceStreamHandle;
-use litway_video::{BackendChoice, EncoderConfig, VideoEncoder, bitrate_for, new_encoder};
+use litway_video::{
+    BackendChoice, EncoderConfig, VideoEncoder, bitrate_for, fit_dimensions, new_encoder,
+};
 
 /// server 内部 client 标识；每个 TCP 连接一个。
 pub type SessionId = u64;
+
+/// 软件编码（OpenH264）的输出分辨率上限。
+///
+/// 无 GPU 时 `auto` 会解析到 OpenH264；超过上限的窗口先由 server 等比
+/// 缩小编码，client 再按窗口尺寸放大显示，避免软编直接吃 4K 像素。
+pub const SOFTWARE_VIDEO_MAX: (u32, u32) = (1920, 1080);
 
 // 兼容旧调用点：共享类型已经下沉到 protocol，但 server 内部与测试仍可从
 // registry 引用。
@@ -483,6 +491,33 @@ impl AppRegistry {
         }
     }
 
+    /// `auto` 按启动探测结果解析后的编码后端。
+    fn resolved_video_backend(&self) -> BackendChoice {
+        let choice = self.video_encoder();
+        if choice == BackendChoice::Auto {
+            litway_video::auto_backend()
+        } else {
+            choice
+        }
+    }
+
+    /// 是否走软件编码（H.264 + OpenH264）。无 GPU 时 auto 会落到这里。
+    pub fn software_video(&self) -> bool {
+        self.video_codec() == FrameCodec::H264
+            && self.resolved_video_backend() == BackendChoice::OpenH264
+    }
+
+    /// 编码输出尺寸：软编限制在 1080p 内，硬件编码保持源尺寸。
+    ///
+    /// client 的窗口尺寸仍来自原始帧，由 client 负责放大显示。
+    pub fn video_output_dimensions(&self, width: u32, height: u32) -> (u32, u32) {
+        if self.software_video() {
+            fit_dimensions(width, height, SOFTWARE_VIDEO_MAX.0, SOFTWARE_VIDEO_MAX.1)
+        } else {
+            (width, height)
+        }
+    }
+
     /// 为窗口创建编码器；尺寸/fps 来自窗口当前配置。
     pub fn new_video_encoder(
         &self,
@@ -490,19 +525,26 @@ impl AppRegistry {
         height: u32,
         fps: u16,
     ) -> Option<Box<dyn VideoEncoder>> {
-        let config = EncoderConfig::new(
+        // 软编按缩放后的尺寸选码率；硬件路径尺寸不变。
+        let (out_width, out_height) = self.video_output_dimensions(width, height);
+        let mut config = EncoderConfig::new(
             width,
             height,
             fps,
-            bitrate_for(width, height),
+            bitrate_for(out_width, out_height),
             self.video_encoder(),
         );
+        if self.software_video() {
+            config = config.with_max_dimensions(SOFTWARE_VIDEO_MAX);
+        }
         let encoder = new_encoder(config);
         if let Some(encoder) = &encoder {
             tracing::info!(
                 backend = %encoder.backend(),
                 width,
                 height,
+                out_width,
+                out_height,
                 fps,
                 "video encoder created"
             );
@@ -744,6 +786,34 @@ impl Default for AppRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_video_caps_output_dimensions() {
+        let registry = AppRegistry::new();
+        registry.set_video_codec(FrameCodec::H264);
+        registry.set_video_encoder(BackendChoice::OpenH264);
+        assert!(registry.software_video());
+        // 超过 1080p 的窗口等比缩小，未超过的保持原尺寸。
+        assert_eq!(
+            registry.video_output_dimensions(3840, 2160),
+            SOFTWARE_VIDEO_MAX
+        );
+        assert_eq!(registry.video_output_dimensions(1280, 720), (1280, 720));
+
+        // 硬件编码不缩放。
+        registry.set_video_encoder(BackendChoice::Vaapi);
+        assert!(!registry.software_video());
+        assert_eq!(registry.video_output_dimensions(3840, 2160), (3840, 2160));
+    }
+
+    #[test]
+    fn raw_codec_is_not_treated_as_software_video() {
+        let registry = AppRegistry::new();
+        registry.set_video_codec(FrameCodec::Raw);
+        registry.set_video_encoder(BackendChoice::OpenH264);
+        assert!(!registry.software_video());
+        assert_eq!(registry.video_output_dimensions(3840, 2160), (3840, 2160));
+    }
 
     #[test]
     fn set_session_fps_only_updates_owned_apps() {

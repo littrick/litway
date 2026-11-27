@@ -37,6 +37,11 @@ pub(super) struct SurfaceState {
     pub last_frame_callback: Option<Instant>,
     pub pending_frame: Option<PendingFrame>,
     pub last_publish: Option<Instant>,
+    /// 自适应节流：最近一次读取编码耗时的时间与结果。
+    pub pacing_sampled_at: Option<Instant>,
+    pub pacing_frame_time: Option<Duration>,
+    /// 最近一次记录的节流间隔（毫秒），避免均值抖动导致重复日志。
+    pub pacing_logged_ms: Option<u128>,
 }
 
 /// 已拷贝（或 dmabuf 直连）但尚未到发布时间的帧；新帧会覆盖旧帧。
@@ -67,6 +72,9 @@ impl SurfaceState {
             last_frame_callback: None,
             pending_frame: None,
             last_publish: None,
+            pacing_sampled_at: None,
+            pacing_frame_time: None,
+            pacing_logged_ms: None,
         }
     }
 }

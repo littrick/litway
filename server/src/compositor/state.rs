@@ -66,6 +66,25 @@ pub(super) struct CompositorState {
     pub keyboard_focus: Mutex<Option<(AppId, litway_protocol::WindowId)>>,
 }
 
+/// 编码耗时的采样间隔；1ms tick 不必每次都加锁读滑动均值。
+const PACING_SAMPLE: Duration = Duration::from_millis(250);
+/// 自适应节流给编码单帧耗时留的余量：耗时 × 11/10。
+const PACING_MARGIN_NUM: u32 = 11;
+const PACING_MARGIN_DEN: u32 = 10;
+
+/// frame callback 间隔：取配置 fps 与“编码单帧耗时 × 余量”的较大者。
+///
+/// 只降速不加速：编码比配置 fps 快或没有编码样本（raw / 尚未出帧）时，
+/// 保持配置 fps 的间隔。节流后 APP 不再产生注定被 latest-wins 丢弃的帧，
+/// 也减少 lavapipe / convert 与编码线程抢 CPU。
+fn callback_interval(configured: Duration, encode_frame: Option<Duration>) -> Duration {
+    let Some(encode_frame) = encode_frame.filter(|frame| !frame.is_zero()) else {
+        return configured;
+    };
+    let paced = encode_frame.saturating_mul(PACING_MARGIN_NUM) / PACING_MARGIN_DEN;
+    paced.max(configured)
+}
+
 impl CompositorState {
     #[cfg(not(target_env = "musl"))]
     pub(super) fn egl_available(&self) -> bool {
@@ -498,13 +517,42 @@ impl CompositorState {
                 .map(|window| window.config.lock().expect("window config poisoned").fps)
                 .unwrap_or_else(|| app.config.lock().expect("app config poisoned").fps)
                 .max(1);
-            let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+            let publish_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
             let now = Instant::now();
+
+            // 每 250ms 采样一次 convert+encode 单帧耗时：APP 若快于编码
+            // 吞吐，就按编码节奏放行 frame callback，避免渲染会被丢弃的帧。
+            let sample_due = state
+                .pacing_sampled_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= PACING_SAMPLE);
+            if sample_due {
+                state.pacing_sampled_at = Some(now);
+                state.pacing_frame_time = state
+                    .window
+                    .and_then(|window| app.window(window))
+                    .and_then(|window| window.metrics.encode_frame_time());
+                let paced = callback_interval(publish_interval, state.pacing_frame_time);
+                // 只在节流间隔按毫秒变化时记录，避免均值抖动刷屏。
+                let paced_ms = (paced > publish_interval).then(|| paced.as_millis());
+                if paced_ms != state.pacing_logged_ms {
+                    if let Some(paced_ms) = paced_ms {
+                        tracing::debug!(
+                            app = state.app_id,
+                            window = state.window,
+                            configured_ms = publish_interval.as_millis(),
+                            encode_us = state.pacing_frame_time.map(|time| time.as_micros() as u64),
+                            paced_ms,
+                            "adaptive frame pacing"
+                        );
+                    }
+                    state.pacing_logged_ms = paced_ms;
+                }
+            }
 
             if let Some(pending) = state.pending_frame.take() {
                 let due = state
                     .last_publish
-                    .map(|last| now.saturating_duration_since(last) >= interval)
+                    .map(|last| now.saturating_duration_since(last) >= publish_interval)
                     .unwrap_or(true);
                 if due {
                     let window = state.window;
@@ -518,9 +566,10 @@ impl CompositorState {
             if state.pending_callbacks.is_empty() {
                 continue;
             }
+            let callback_interval = callback_interval(publish_interval, state.pacing_frame_time);
             let due = state
                 .last_frame_callback
-                .map(|last| now.saturating_duration_since(last) >= interval)
+                .map(|last| now.saturating_duration_since(last) >= callback_interval)
                 .unwrap_or(true);
             if !due {
                 continue;
@@ -563,6 +612,30 @@ impl ClientData for AppClientData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_interval_only_slows_down() {
+        let configured = Duration::from_millis(33);
+        // 没有样本 / 编码更快时保持配置 fps。
+        assert_eq!(callback_interval(configured, None), configured);
+        assert_eq!(
+            callback_interval(configured, Some(Duration::ZERO)),
+            configured
+        );
+        assert_eq!(
+            callback_interval(configured, Some(Duration::from_millis(8))),
+            configured
+        );
+        // 编码慢于配置 fps 时按“单帧耗时 × 1.1”放行。
+        assert_eq!(
+            callback_interval(configured, Some(Duration::from_millis(50))),
+            Duration::from_millis(55)
+        );
+        assert_eq!(
+            callback_interval(configured, Some(Duration::from_micros(60_900))),
+            Duration::from_micros(66_990)
+        );
+    }
 
     #[test]
     fn cleanup_removes_surfaces_and_handles_for_missing_apps() {

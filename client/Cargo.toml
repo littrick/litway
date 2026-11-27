@@ -2,6 +2,8 @@
 name = "litway-client"
 version.workspace = true
 edition.workspace = true
+# 构建期检查 target_os：Windows / Linux（见 build.rs）。
+build = "build.rs"
 
 [dependencies]
 gpui = "0.2.2"

@@ -23,7 +23,7 @@ mod vaapi;
 #[cfg(not(target_env = "musl"))]
 mod vulkan;
 
-pub use convert::bitrate_for;
+pub use convert::{bitrate_for, fit_dimensions};
 #[cfg(unix)]
 pub use dmabuf::{DmaBufFrame, DmaBufPlane};
 
@@ -90,6 +90,8 @@ pub struct EncoderConfig {
     pub fps: u16,
     pub bitrate_bps: u32,
     pub choice: BackendChoice,
+    /// 输出分辨率上限；软编据此在 convert 时下采样。`None` 表示不缩放。
+    pub max_dimensions: Option<(u32, u32)>,
 }
 
 impl EncoderConfig {
@@ -100,7 +102,14 @@ impl EncoderConfig {
             fps,
             bitrate_bps,
             choice,
+            max_dimensions: None,
         }
+    }
+
+    /// 设置输出上限；超过上限的输入帧会被后端等比缩小后编码。
+    pub fn with_max_dimensions(mut self, max_dimensions: (u32, u32)) -> Self {
+        self.max_dimensions = Some(max_dimensions);
+        self
     }
 }
 
@@ -373,6 +382,42 @@ mod tests {
         assert!(packet.keyframe);
         assert!(packet.data.starts_with(&[0, 0, 0, 1]));
         assert!(packet.data.len() < 64 * 64 * 4);
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn openh264_scales_down_to_max_dimensions() {
+        let mut encoder = new_encoder(
+            EncoderConfig::new(640, 360, 30, 1_000_000, BackendChoice::OpenH264)
+                .with_max_dimensions((320, 180)),
+        )
+        .expect("OpenH264 encoder");
+        let pixels = vec![32u8; 640 * 360 * 4];
+        let packet = encode_one(
+            encoder.as_mut(),
+            EncodeFrame::cpu(640, 360, &pixels, PixelFormat::Argb8888, 0, 0),
+        )
+        .expect("encoded packet");
+        assert_eq!((packet.width, packet.height), (320, 180));
+        // dimensions() 仍报告输入尺寸，server 的尺寸变化判断不受缩放影响。
+        assert_eq!(encoder.dimensions(), (640, 360));
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn openh264_keeps_frames_below_max_dimensions() {
+        let mut encoder = new_encoder(
+            EncoderConfig::new(320, 180, 30, 1_000_000, BackendChoice::OpenH264)
+                .with_max_dimensions((1920, 1080)),
+        )
+        .expect("OpenH264 encoder");
+        let pixels = vec![32u8; 320 * 180 * 4];
+        let packet = encode_one(
+            encoder.as_mut(),
+            EncodeFrame::cpu(320, 180, &pixels, PixelFormat::Argb8888, 0, 0),
+        )
+        .expect("encoded packet");
+        assert_eq!((packet.width, packet.height), (320, 180));
     }
 
     #[cfg(not(target_env = "musl"))]

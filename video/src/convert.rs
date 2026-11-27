@@ -11,6 +11,28 @@ pub(crate) fn even_dimensions(width: u32, height: u32) -> (u32, u32) {
     (width & !1, height & !1)
 }
 
+/// 把尺寸等比缩进 `max_width × max_height` 内，宽高向下取偶。
+///
+/// 无 GPU 时软编以 1920x1080 为上限：超过上限的窗口先由 server 缩小
+/// 编码，client 再按窗口尺寸放大显示；未超过上限时只做偶数对齐。
+pub fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    let (width, height) = (width.max(2), height.max(2));
+    let (max_width, max_height) = (max_width.max(2), max_height.max(2));
+    if width <= max_width && height <= max_height {
+        return even_dimensions(width, height);
+    }
+    let scale = f64::min(
+        f64::from(max_width) / f64::from(width),
+        f64::from(max_height) / f64::from(height),
+    );
+    let scaled_width = (f64::from(width) * scale).round() as u32;
+    let scaled_height = (f64::from(height) * scale).round() as u32;
+    (
+        scaled_width.clamp(2, max_width) & !1,
+        scaled_height.clamp(2, max_height) & !1,
+    )
+}
+
 /// 把 RGBA 裁到偶数尺寸；奇数行/列直接丢掉。
 pub(crate) fn crop_to_even(
     rgba: &[u8],
@@ -250,6 +272,137 @@ pub(crate) fn frame_to_nv12_padded_into(
             }
         });
     true
+}
+
+/// 源像素 → 目标 I420（双线性缩小），软编分辨率上限专用。
+///
+/// - 目标宽高必须为偶数且不大于源尺寸，否则返回 `None`；
+/// - 通道顺序与 `frame_to_nv12_padded_into` 一致（Xbgr/Abgr 交换 R/B）；
+/// - 以两行目标像素为单位按行对并行，色度取对应 2x2 目标块的平均。
+pub(crate) fn frame_to_i420_scaled(
+    pixels: &[u8],
+    format: PixelFormat,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+) -> Option<Vec<u8>> {
+    let (sw, sh) = (src_width as usize, src_height as usize);
+    let (dw, dh) = (dst_width as usize, dst_height as usize);
+    if sw == 0
+        || sh == 0
+        || dw < 2
+        || dh < 2
+        || !dw.is_multiple_of(2)
+        || !dh.is_multiple_of(2)
+        || dw > sw
+        || dh > sh
+        || pixels.len() != sw * sh * 4
+    {
+        return None;
+    }
+
+    let (r_off, g_off, b_off) = match format {
+        PixelFormat::Xrgb8888 | PixelFormat::Argb8888 => (0, 1, 2),
+        PixelFormat::Xbgr8888 | PixelFormat::Abgr8888 => (2, 1, 0),
+    };
+
+    // 目标列 → 源坐标与权重；同一列在每一行复用，预先算好。
+    let columns: Vec<(usize, usize, u32)> = (0..dw).map(|x| source_axis(x, dw, sw)).collect();
+
+    let y_size = dw * dh;
+    let chroma_size = (dw / 2) * (dh / 2);
+    let mut out = vec![0u8; y_size + chroma_size * 2];
+    let (y_plane, chroma) = out.split_at_mut(y_size);
+    let (u_plane, v_plane) = chroma.split_at_mut(chroma_size);
+
+    use rayon::prelude::*;
+    y_plane
+        .par_chunks_mut(dw * 2)
+        .zip(u_plane.par_chunks_mut(dw / 2))
+        .zip(v_plane.par_chunks_mut(dw / 2))
+        .enumerate()
+        .for_each(|(pair, ((rows, u_row), v_row))| {
+            let row0 = pair * 2;
+            let (sy0, sy1, wy) = source_axis(row0, dh, sh);
+            let (sy0_next, sy1_next, wy_next) = source_axis(row0 + 1, dh, sh);
+            let (top, bottom) = rows.split_at_mut(dw);
+
+            for column in 0..dw / 2 {
+                let mut r_sum = 0u32;
+                let mut g_sum = 0u32;
+                let mut b_sum = 0u32;
+                for dx in [column * 2, column * 2 + 1] {
+                    let (x0, x1, wx) = columns[dx];
+                    let (r, g, b) =
+                        sample_bilinear(pixels, sw, x0, x1, wx, sy0, sy1, wy, r_off, g_off, b_off);
+                    top[dx] = y_from_rgb(r, g, b);
+                    r_sum += r;
+                    g_sum += g;
+                    b_sum += b;
+
+                    let (r, g, b) = sample_bilinear(
+                        pixels, sw, x0, x1, wx, sy0_next, sy1_next, wy_next, r_off, g_off, b_off,
+                    );
+                    bottom[dx] = y_from_rgb(r, g, b);
+                    r_sum += r;
+                    g_sum += g;
+                    b_sum += b;
+                }
+                let r = (r_sum + 2) / 4;
+                let g = (g_sum + 2) / 4;
+                let b = (b_sum + 2) / 4;
+                let u = ((-26 * r as i32 - 86 * g as i32 + 112 * b as i32 + 128) >> 8) + 128;
+                let v = ((112 * r as i32 - 102 * g as i32 - 10 * b as i32 + 128) >> 8) + 128;
+                u_row[column] = u.clamp(16, 240) as u8;
+                v_row[column] = v.clamp(16, 240) as u8;
+            }
+        });
+    Some(out)
+}
+
+/// 目标轴上的第 `index` 个采样点：源坐标 `x0`、下一像素 `x1` 和
+/// 8 位定点权重 `weight`（0..=255）。
+#[inline]
+fn source_axis(index: usize, dst: usize, src: usize) -> (usize, usize, u32) {
+    // 目标像素中心映射回源坐标：s = (i + 0.5) * src / dst - 0.5
+    let numerator = (2 * index as i64 + 1) * src as i64 - dst as i64;
+    let denominator = 2 * dst as i64;
+    let base = numerator.div_euclid(denominator);
+    let fraction = numerator - base * denominator;
+    let weight = (fraction * 256 / denominator) as u32;
+    let base = base.clamp(0, src as i64 - 1) as usize;
+    (base, (base + 1).min(src - 1), weight)
+}
+
+/// 对四个邻接源像素做双线性插值；返回 (r, g, b)。
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sample_bilinear(
+    pixels: &[u8],
+    src_width: usize,
+    x0: usize,
+    x1: usize,
+    wx: u32,
+    y0: usize,
+    y1: usize,
+    wy: u32,
+    r_off: usize,
+    g_off: usize,
+    b_off: usize,
+) -> (u32, u32, u32) {
+    let p00 = (y0 * src_width + x0) * 4;
+    let p01 = (y0 * src_width + x1) * 4;
+    let p10 = (y1 * src_width + x0) * 4;
+    let p11 = (y1 * src_width + x1) * 4;
+    let lerp = |offset: usize| {
+        let top =
+            u32::from(pixels[p00 + offset]) * (256 - wx) + u32::from(pixels[p01 + offset]) * wx;
+        let bottom =
+            u32::from(pixels[p10 + offset]) * (256 - wx) + u32::from(pixels[p11 + offset]) * wx;
+        (top * (256 - wy) + bottom * wy) >> 16
+    };
+    (lerp(r_off), lerp(g_off), lerp(b_off))
 }
 
 #[inline]
@@ -524,5 +677,69 @@ mod tests {
         let yuv = rgba_to_i420(&rgba, 2, 2);
         assert!(yuv[4] < 128, "red Cb should be below neutral");
         assert!(yuv[5] > 128, "red Cr should be above neutral");
+    }
+
+    #[test]
+    fn fit_dimensions_caps_to_1080p() {
+        // 常见 16:9 分辨率等比缩到 1080p；未超上限时只取偶。
+        assert_eq!(fit_dimensions(3840, 2160, 1920, 1080), (1920, 1080));
+        assert_eq!(fit_dimensions(2880, 1620, 1920, 1080), (1920, 1080));
+        assert_eq!(fit_dimensions(2560, 1440, 1920, 1080), (1920, 1080));
+        assert_eq!(fit_dimensions(3840, 1600, 1920, 1080), (1920, 800));
+        assert_eq!(fit_dimensions(1080, 1920, 1920, 1080), (608, 1080));
+        // 只超出 1 像素时按高度比例缩放，宽度取偶后略小于上限。
+        assert_eq!(fit_dimensions(1921, 1081, 1920, 1080), (1918, 1080));
+        assert_eq!(fit_dimensions(1280, 720, 1920, 1080), (1280, 720));
+        assert_eq!(fit_dimensions(1367, 769, 1920, 1080), (1366, 768));
+        assert_eq!(fit_dimensions(3841, 2161, 1920, 1080), (1920, 1080));
+    }
+
+    #[test]
+    fn scaled_i420_matches_direct_conversion_at_same_size() {
+        let (width, height) = (18u32, 10u32);
+        let pixels = pattern(width, height);
+        for format in [
+            PixelFormat::Xrgb8888,
+            PixelFormat::Argb8888,
+            PixelFormat::Xbgr8888,
+            PixelFormat::Abgr8888,
+        ] {
+            let rgba = frame_to_rgba(width, height, &pixels, format).unwrap();
+            let direct = rgba_to_i420(&rgba, width, height);
+            let scaled = frame_to_i420_scaled(&pixels, format, width, height, width, height)
+                .expect("scaled i420");
+            assert_eq!(scaled, direct, "format {format:?}");
+        }
+    }
+
+    #[test]
+    fn scaled_i420_downscales_constant_color() {
+        let (src_w, src_h) = (8u32, 8u32);
+        let (dst_w, dst_h) = (4u32, 4u32);
+        // Xrgb8888：内存里 R/G/B 依次在低三字节。
+        let pixels = [255u8, 0, 0, 255].repeat((src_w * src_h) as usize);
+        let yuv = frame_to_i420_scaled(&pixels, PixelFormat::Xrgb8888, src_w, src_h, dst_w, dst_h)
+            .expect("scaled i420");
+        assert_eq!(yuv.len(), (dst_w * dst_h * 3 / 2) as usize);
+        let y_size = (dst_w * dst_h) as usize;
+        let chroma_size = y_size / 4;
+        let (u_plane, v_plane) = yuv[y_size..].split_at(chroma_size);
+        assert!(yuv[..y_size].iter().all(|&y| y == yuv[0]));
+        assert!(u_plane.iter().all(|&c| c == u_plane[0]));
+        assert!(v_plane.iter().all(|&c| c == v_plane[0]));
+        assert!(yuv[0] < 80, "红色亮度应偏低");
+        assert!(u_plane[0] < 128, "红色 Cb 应低于中性");
+        assert!(v_plane[0] > 128, "红色 Cr 应高于中性");
+    }
+
+    #[test]
+    fn scaled_i420_rejects_invalid_sizes() {
+        let pixels = pattern(8, 8);
+        // 不允许放大。
+        assert!(frame_to_i420_scaled(&pixels, PixelFormat::Xrgb8888, 8, 8, 16, 16).is_none());
+        // 目标必须是偶数。
+        assert!(frame_to_i420_scaled(&pixels, PixelFormat::Xrgb8888, 8, 8, 3, 4).is_none());
+        // 源像素长度不匹配。
+        assert!(frame_to_i420_scaled(&pixels[..32], PixelFormat::Xrgb8888, 8, 8, 4, 4).is_none());
     }
 }

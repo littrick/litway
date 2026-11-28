@@ -240,6 +240,8 @@ pub struct WindowState {
     pub kind: WindowKind,
     /// xdg_surface.set_window_geometry：可见区域在 surface buffer 内的偏移与尺寸。
     pub geometry: Mutex<(i32, i32, u32, u32)>,
+    /// 最近发布帧左上角对应的 surface 坐标；client 输入要加回该偏移。
+    frame_origin: Mutex<(i32, i32)>,
     /// xdg_toplevel.set_min_size；0 表示无约束。
     min_size: Mutex<(u32, u32)>,
     /// xdg_toplevel.set_max_size；0 表示无约束。
@@ -279,6 +281,7 @@ impl WindowState {
             position,
             kind,
             geometry: Mutex::new((0, 0, config.width, config.height)),
+            frame_origin: Mutex::new((0, 0)),
             min_size: Mutex::new((0, 0)),
             max_size: Mutex::new((0, 0)),
             toplevel_parent: Mutex::new(None),
@@ -297,6 +300,21 @@ impl WindowState {
 
     pub fn set_geometry(&self, geometry: (i32, i32, u32, u32)) {
         *self.geometry.lock().expect("window geometry poisoned") = geometry;
+    }
+
+    /// 已发布帧左上角在 surface 坐标中的位置。
+    pub fn frame_origin(&self) -> (i32, i32) {
+        *self
+            .frame_origin
+            .lock()
+            .expect("window frame origin poisoned")
+    }
+
+    pub fn set_frame_origin(&self, origin: (i32, i32)) {
+        *self
+            .frame_origin
+            .lock()
+            .expect("window frame origin poisoned") = origin;
     }
 
     pub fn set_min_size(&self, width: u32, height: u32) {
@@ -1363,6 +1381,9 @@ mod tests {
 
         window.set_toplevel_parent(Some(7));
         assert_eq!(window.toplevel_parent(), Some(7));
+
+        window.set_frame_origin((12, 34));
+        assert_eq!(window.frame_origin(), (12, 34));
     }
 
     #[test]

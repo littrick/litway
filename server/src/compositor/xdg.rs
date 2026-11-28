@@ -459,6 +459,11 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                             && let Some(window) = app.window(window_id)
                         {
                             window.set_geometry(geometry);
+                            tracing::debug!(
+                                window = window_id,
+                                ?geometry,
+                                "xdg_surface.set_window_geometry"
+                            );
                         }
                     }
                     _ => {}

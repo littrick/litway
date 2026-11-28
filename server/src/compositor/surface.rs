@@ -381,7 +381,7 @@ fn commit_popup_surface(
         tracing::debug!(app = state.app_id, popup_window, "popup buffer 读回失败");
         return;
     };
-    let (width, height, pixels) =
+    let (width, height, pixels, _) =
         crop_to_window_geometry(layout.width, layout.height, pixels, geometry);
     parent.set_popup_overlay(
         popup_window,
@@ -540,8 +540,11 @@ pub(super) fn publish_pending(
     } = pending;
     // xdg_surface.set_window_geometry 定义可见区域；surface buffer 可能带
     // 阴影/边距，client 只应显示 geometry 部分。
-    let (width, height, pixels) =
+    let (width, height, pixels, frame_origin) =
         crop_to_window_geometry(buffer_width, buffer_height, pixels, window.geometry());
+    // client 显示的是裁剪后的帧，输入坐标要加回裁剪偏移才能得到
+    // surface 本地坐标。
+    window.set_frame_origin(frame_origin);
     let meta = FrameMeta {
         app: state.app_id,
         window: window_id,
@@ -561,6 +564,7 @@ pub(super) fn publish_pending(
         width = meta.width,
         height = meta.height,
         bytes = meta.pixel_len,
+        origin = ?frame_origin,
         "frame published"
     );
     // HUD 的 APP publish 阶段；与 encode/network/decode 共享 flow id。
@@ -590,12 +594,14 @@ pub(super) fn publish_pending(
 }
 
 /// 按 window geometry 裁剪 32 位像素；geometry 越界时保持原图。
+///
+/// 返回裁剪后帧左上角对应的 surface 坐标（未裁剪时为 `(0, 0)`）。
 fn crop_to_window_geometry(
     width: usize,
     height: usize,
     pixels: Vec<u8>,
     geometry: (i32, i32, u32, u32),
-) -> (usize, usize, Vec<u8>) {
+) -> (usize, usize, Vec<u8>, (i32, i32)) {
     let (x, y, crop_w, crop_h) = (
         geometry.0.max(0) as usize,
         geometry.1.max(0) as usize,
@@ -608,10 +614,10 @@ fn crop_to_window_geometry(
         || y + crop_h > height
         || pixels.len() != width * height * 4
     {
-        return (width, height, pixels);
+        return (width, height, pixels, (0, 0));
     }
     if (x, y, crop_w, crop_h) == (0, 0, width, height) {
-        return (width, height, pixels);
+        return (width, height, pixels, (0, 0));
     }
     let mut out = vec![0u8; crop_w * crop_h * 4];
     for row in 0..crop_h {
@@ -619,7 +625,7 @@ fn crop_to_window_geometry(
         let dst = row * crop_w * 4;
         out[dst..dst + crop_w * 4].copy_from_slice(&pixels[src..src + crop_w * 4]);
     }
-    (crop_w, crop_h, out)
+    (crop_w, crop_h, out, (x as i32, y as i32))
 }
 
 fn release_buffer(buffer: &wl_buffer::WlBuffer) {
@@ -636,8 +642,9 @@ mod tests {
     fn crops_pixels_to_window_geometry() {
         // 4x4 像素，每像素 4 字节，按 (1,1,2,2) 裁剪。
         let pixels: Vec<u8> = (0..4 * 4 * 4).map(|n| n as u8).collect();
-        let (width, height, cropped) = crop_to_window_geometry(4, 4, pixels, (1, 1, 2, 2));
+        let (width, height, cropped, origin) = crop_to_window_geometry(4, 4, pixels, (1, 1, 2, 2));
         assert_eq!((width, height), (2, 2));
+        assert_eq!(origin, (1, 1));
         assert_eq!(cropped.len(), 2 * 2 * 4);
         // 原 (1,1) 像素 → 裁剪后 (0,0)。
         assert_eq!(&cropped[0..4], &[20, 21, 22, 23]);
@@ -647,8 +654,9 @@ mod tests {
     #[test]
     fn invalid_geometry_keeps_frame() {
         let pixels = vec![7u8; 4 * 4 * 4];
-        let (width, height, kept) = crop_to_window_geometry(4, 4, pixels, (3, 3, 2, 2));
+        let (width, height, kept, origin) = crop_to_window_geometry(4, 4, pixels, (3, 3, 2, 2));
         assert_eq!((width, height), (4, 4));
+        assert_eq!(origin, (0, 0));
         assert_eq!(kept.len(), 4 * 4 * 4);
     }
 }

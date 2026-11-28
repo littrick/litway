@@ -112,6 +112,11 @@ fn callback_interval(configured: Duration, encode_frame: Option<Duration>) -> Du
     paced.max(configured)
 }
 
+/// 把 client 帧坐标换算成父 surface 本地坐标。
+fn surface_pointer_coords(origin: (i32, i32), x: f32, y: f32) -> (f32, f32) {
+    (x + origin.0 as f32, y + origin.1 as f32)
+}
+
 /// 把 root 坐标换算成 popup surface 本地坐标；点不在 popup 内时返回 None。
 fn popup_local_coords(popup: &super::xdg::PopupRecord, x: f32, y: f32) -> Option<(f32, f32)> {
     let (geometry_x, geometry_y, width, height) = popup.geometry;
@@ -490,7 +495,15 @@ impl CompositorState {
             if button.is_some_and(|(_, pressed)| pressed) {
                 self.dismiss_popups_for_parent(window);
             }
-            (window, x, y)
+            // client 看到的是按 window geometry 裁剪后的帧；转发给父
+            // surface 时必须加回裁剪偏移，否则鼠标会偏左上。
+            let origin = self
+                .registry
+                .find_window(window)
+                .map(|(_, window)| window.frame_origin())
+                .unwrap_or((0, 0));
+            let (surface_x, surface_y) = surface_pointer_coords(origin, x, y);
+            (window, surface_x, surface_y)
         };
         let Some((app_id, pointer)) = self.ensure_pointer_focus(target, target_x, target_y) else {
             return;
@@ -921,6 +934,12 @@ mod tests {
             callback_interval(configured, Some(Duration::from_micros(60_900))),
             Duration::from_micros(66_990)
         );
+    }
+
+    #[test]
+    fn surface_pointer_coords_add_frame_origin() {
+        assert_eq!(surface_pointer_coords((0, 0), 100.0, 50.0), (100.0, 50.0));
+        assert_eq!(surface_pointer_coords((12, 34), 100.0, 50.0), (112.0, 84.0));
     }
 
     #[test]

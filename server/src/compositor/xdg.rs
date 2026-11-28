@@ -808,6 +808,11 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
                         .lock()
                         .expect("keyboard focus poisoned") = None;
                 }
+                if let Some(window) = app.window(data.window)
+                    && let Some(parent) = window.aux_parent().and_then(|parent| app.window(parent))
+                {
+                    parent.remove_popup_overlay(data.window);
+                }
                 app.remove_window(data.window);
                 if let Some(registry) = &data.registry {
                     registry.bump();

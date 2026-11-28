@@ -117,6 +117,24 @@ enum Command {
         modifiers: u32,
     },
 
+    /// Set a window's maximized/fullscreen state (testing/remote control).
+    WindowState {
+        window: u64,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        maximized: bool,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        fullscreen: bool,
+    },
+
+    /// Inject a pointer move into a window (testing/remote control, e.g. hover).
+    PointerMove {
+        window: u64,
+        #[arg(long)]
+        x: f32,
+        #[arg(long)]
+        y: f32,
+    },
+
     /// Inject a pointer press/release into a window (testing/remote control).
     Pointer {
         window: u64,
@@ -1267,6 +1285,34 @@ async fn async_main() -> anyhow::Result<()> {
                     keycode: *keycode,
                     pressed: *pressed,
                     modifiers: *modifiers,
+                },
+            )
+            .await?;
+            print_res(res)?;
+        }
+        Command::WindowState {
+            window,
+            maximized,
+            fullscreen,
+        } => {
+            let res = control::request(
+                &query_control,
+                CtlReq::SetWindowState {
+                    window: *window,
+                    maximized: *maximized,
+                    fullscreen: *fullscreen,
+                },
+            )
+            .await?;
+            print_res(res)?;
+        }
+        Command::PointerMove { window, x, y } => {
+            let res = control::request(
+                &query_control,
+                CtlReq::PointerMotion {
+                    window: *window,
+                    x: *x,
+                    y: *y,
                 },
             )
             .await?;

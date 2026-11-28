@@ -3,13 +3,14 @@
 //! SF-2.2.4 在 `commit` 时拷贝当前 buffer、发布到 `AppRegistry` 并发送
 //! `wl_buffer.release`。主 toplevel 判定与 frame callback 定时在后续 MF 完善。
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use wayland_server::protocol::{wl_buffer, wl_callback, wl_compositor, wl_region, wl_surface};
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
-use crate::registry::{AppRegistry, AppState, Frame, FrameRelease, PopupOverlay};
+use crate::registry::{AppRegistry, AppState, Frame, FrameRelease, PopupOverlay, WindowState};
 use litway_protocol::{AppId, FrameMeta, PixelFormat, WindowId};
 
 use super::dmabuf::DmabufData;
@@ -211,6 +212,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for CompositorState {
 fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState) {
     let mut state = data.lock().expect("surface poisoned");
 
+    let unmapped = matches!(state.pending_attach, Some(None));
     if let Some(attach) = state.pending_attach.take() {
         state.current_buffer = attach;
     }
@@ -218,6 +220,20 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
     // 取出后清空：buffer 在本轮拷贝完成后会立即 release，避免后续无 attach 的
     // commit 再次读取一个客户端可能已经复用的 buffer。
     let Some(buffer) = state.current_buffer.take() else {
+        // 辅助 tooltip 通过 attach(null) 隐藏时，父窗口上的叠加层也要撤掉。
+        if unmapped
+            && state.role == SurfaceRole::Toplevel
+            && let Some(window_id) = state.window
+            && let Some(app) = state
+                .registry
+                .as_ref()
+                .and_then(|registry| registry.get(state.app_id))
+            && app
+                .window(window_id)
+                .is_some_and(|window| window.is_auxiliary_candidate())
+        {
+            clear_auxiliary_overlay(&state, &app, window_id);
+        }
         return;
     };
 
@@ -557,6 +573,12 @@ pub(super) fn publish_pending(
         pixel_len: pixels.len() as u32,
         codec: litway_protocol::FrameCodec::Raw,
     };
+    if window.is_auxiliary_candidate() {
+        publish_auxiliary(
+            state, app, &window, window_id, format, width, height, &pixels,
+        );
+        return;
+    }
     tracing::debug!(
         app = state.app_id,
         window = window_id,
@@ -591,6 +613,171 @@ pub(super) fn publish_pending(
         app.latest.store(Some(latest));
     }
     state.last_publish = Some(Instant::now());
+}
+
+/// tooltip 相对指针的垂直偏移（像素）。
+const TOOLTIP_OFFSET_Y: u32 = 20;
+/// 从整屏辅助 surface 裁 tooltip 时保留的横向内边距。
+const TOOLTIP_PADDING_X: usize = 9;
+/// 从整屏辅助 surface 裁 tooltip 时保留的纵向内边距。
+const TOOLTIP_PADDING_Y: usize = 6;
+
+/// 发布辅助 toplevel（Chromium 的 tooltip 窗口）。
+///
+/// 这类窗口不创建独立本地窗口：把内容叠加到父窗口的指针位置。
+/// Chromium 把 tooltip 画在一整块统一背景的 surface 上（最外圈还有 1px
+/// 窗口描边），文本位置由 Chromium 自己决定；这里按内容包围盒裁出
+/// tooltip 区域，尺寸与父窗口大小无关（最大化/全屏时同样适用）。
+fn publish_auxiliary(
+    state: &SurfaceState,
+    app: &AppState,
+    window: &WindowState,
+    window_id: WindowId,
+    format: PixelFormat,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+) {
+    let Some(parent) = app
+        .windows()
+        .into_iter()
+        .filter(|candidate| candidate.id != window_id && !candidate.is_auxiliary_candidate())
+        .max_by_key(|candidate| {
+            let (width, height) = candidate.frame_size();
+            u64::from(width) * u64::from(height)
+        })
+    else {
+        return;
+    };
+    if let Some(old_parent) = window.aux_parent()
+        && old_parent != parent.id
+        && let Some(old_parent) = app.window(old_parent)
+    {
+        old_parent.remove_popup_overlay(window_id);
+    }
+    window.set_aux_parent(Some(parent.id));
+
+    let (parent_width, parent_height) = parent.frame_size();
+    let tooltip = extract_tooltip(format, width, height, pixels);
+
+    // 没有指针位置时不猜测位置，宁可不显示。
+    let pointer = app
+        .last_pointer()
+        .filter(|(pointer_window, _, _)| *pointer_window == parent.id);
+
+    let overlay = pointer.zip(tooltip).map(
+        |((_, pointer_x, pointer_y), (tip_width, tip_height, tip_pixels))| {
+            let x = (pointer_x.max(0.0) as u32).min(parent_width.saturating_sub(tip_width));
+            let y = ((pointer_y.max(0.0) as u32) + TOOLTIP_OFFSET_Y)
+                .min(parent_height.saturating_sub(tip_height));
+            (x as i32, y as i32, tip_width, tip_height, tip_pixels)
+        },
+    );
+
+    if let Some((x, y, tip_width, tip_height, tip_pixels)) = overlay {
+        parent.set_popup_overlay(
+            window_id,
+            PopupOverlay {
+                position: (x, y),
+                width: tip_width,
+                height: tip_height,
+                format,
+                pixels: tip_pixels.into(),
+            },
+        );
+        tracing::debug!(
+            window = window_id,
+            parent = parent.id,
+            x,
+            y,
+            width = tip_width,
+            height = tip_height,
+            "tooltip 已叠加到父窗口"
+        );
+    } else {
+        parent.remove_popup_overlay(window_id);
+    }
+    if let Some(registry) = &state.registry {
+        registry.bump();
+    }
+}
+
+/// 辅助 tooltip 通过 `attach(null)` 隐藏时清掉父窗口上的叠加层。
+fn clear_auxiliary_overlay(state: &SurfaceState, app: &AppState, window_id: WindowId) {
+    let Some(window) = app.window(window_id) else {
+        return;
+    };
+    let Some(parent) = window.aux_parent().and_then(|parent| app.window(parent)) else {
+        return;
+    };
+    if parent.remove_popup_overlay(window_id)
+        && let Some(registry) = &state.registry
+    {
+        registry.bump();
+    }
+}
+
+/// 从辅助 surface 中裁出 tooltip 区域。
+///
+/// 取采样众数作为背景色，忽略最外圈 1px 描边，剩下的差异像素就是
+/// tooltip 内容；按内容包围盒加内边距裁剪。没有内容时返回 `None`
+/// （tooltip 已隐藏）。判断完全不依赖 surface/父窗口尺寸，最大化或
+/// 全屏时行为一致。
+fn extract_tooltip(
+    format: PixelFormat,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+) -> Option<(u32, u32, Vec<u8>)> {
+    if !matches!(format, PixelFormat::Argb8888 | PixelFormat::Abgr8888)
+        || width < 3
+        || height < 3
+        || pixels.len() != width.checked_mul(height)?.checked_mul(4)?
+    {
+        return None;
+    }
+    let stride = (width.min(height) / 32).max(1);
+    let mut counts: HashMap<[u8; 4], usize> = HashMap::new();
+    for y in (0..height).step_by(stride) {
+        for x in (0..width).step_by(stride) {
+            let index = (y * width + x) * 4;
+            let mut pixel = [0u8; 4];
+            pixel.copy_from_slice(&pixels[index..index + 4]);
+            *counts.entry(pixel).or_default() += 1;
+        }
+    }
+    let background = *counts.iter().max_by_key(|(_, count)| **count)?.0;
+
+    let (mut min_x, mut min_y) = (usize::MAX, usize::MAX);
+    let (mut max_x, mut max_y) = (0usize, 0usize);
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let index = (y * width + x) * 4;
+            if pixels[index..index + 4] == background {
+                continue;
+            }
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+
+    let left = min_x.saturating_sub(TOOLTIP_PADDING_X);
+    let top = min_y.saturating_sub(TOOLTIP_PADDING_Y);
+    let right = (max_x + TOOLTIP_PADDING_X).min(width - 1);
+    let bottom = (max_y + TOOLTIP_PADDING_Y).min(height - 1);
+    let tip_width = right - left + 1;
+    let tip_height = bottom - top + 1;
+    let mut cropped = Vec::with_capacity(tip_width * tip_height * 4);
+    for row in top..=bottom {
+        let start = (row * width + left) * 4;
+        cropped.extend_from_slice(&pixels[start..start + tip_width * 4]);
+    }
+    Some((tip_width as u32, tip_height as u32, cropped))
 }
 
 /// 按 window geometry 裁剪 32 位像素；geometry 越界时保持原图。
@@ -658,5 +845,79 @@ mod tests {
         assert_eq!((width, height), (4, 4));
         assert_eq!(origin, (0, 0));
         assert_eq!(kept.len(), 4 * 4 * 4);
+    }
+
+    /// 构造整屏辅助 tooltip 的 buffer：统一半透明黑背景 + 1px 白描边。
+    fn fullscreen_tooltip_buffer(width: usize, height: usize) -> Vec<u8> {
+        let mut pixels = vec![0u8; width * height * 4];
+        for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (index % width, index / width);
+            let border = x == 0 || y == 0 || x == width - 1 || y == height - 1;
+            pixel.copy_from_slice(if border {
+                &[255, 255, 255, 255]
+            } else {
+                &[0, 0, 0, 204]
+            });
+        }
+        pixels
+    }
+
+    fn paint_text(
+        pixels: &mut [u8],
+        width: usize,
+        x: usize,
+        y: usize,
+        text_width: usize,
+        text_height: usize,
+    ) {
+        for row in y..y + text_height {
+            for column in x..x + text_width {
+                let index = (row * width + column) * 4;
+                pixels[index..index + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn crops_text_from_auxiliary_surface() {
+        let (width, height) = (60, 40);
+        let mut pixels = fullscreen_tooltip_buffer(width, height);
+        // 文本 3x2，位于 (10..12, 12..13)。
+        paint_text(&mut pixels, width, 10, 12, 3, 2);
+        let (tip_width, tip_height, cropped) =
+            extract_tooltip(PixelFormat::Abgr8888, width, height, &pixels).expect("tooltip");
+
+        // 文本包围盒 + 内边距（横 9、纵 6）；最外圈描边不参与。
+        assert_eq!((tip_width, tip_height), (21, 14));
+        assert_eq!(cropped.len(), 21 * 14 * 4);
+        // 裁剪区域左上角对应原 (1, 6)；文本像素在裁剪后的 (9, 6) 开始。
+        let index = (6 * 21 + 9) * 4;
+        assert_eq!(&cropped[index..index + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn empty_auxiliary_surface_is_none() {
+        let (width, height) = (60, 40);
+        let pixels = fullscreen_tooltip_buffer(width, height);
+        // 只有背景和 1px 描边时视为隐藏。
+        assert!(extract_tooltip(PixelFormat::Abgr8888, width, height, &pixels).is_none());
+        // 全透明 buffer 同样视为隐藏。
+        let transparent = vec![0u8; width * height * 4];
+        assert!(extract_tooltip(PixelFormat::Abgr8888, width, height, &transparent).is_none());
+    }
+
+    #[test]
+    fn crops_small_auxiliary_surface() {
+        // 小 surface（32x20）只有一段文本，结果按文本 + 内边距裁剪。
+        let (width, height) = (32, 20);
+        let mut pixels = vec![0u8; width * height * 4];
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0, 0, 0, 204]);
+        }
+        paint_text(&mut pixels, width, 5, 8, 2, 1);
+        let (tip_width, tip_height, _) =
+            extract_tooltip(PixelFormat::Argb8888, width, height, &pixels).expect("tooltip");
+        // 文本 2x1 → 横向被左边界夹紧后 16px，纵向 1+12=13px。
+        assert_eq!((tip_width, tip_height), (16, 13));
     }
 }

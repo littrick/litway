@@ -121,6 +121,17 @@ fn surface_pointer_coords(origin: (i32, i32), x: f32, y: f32) -> (f32, f32) {
     (x + origin.0 as f32, y + origin.1 as f32)
 }
 
+/// 输入事件时间戳（毫秒，自进程启动）。
+///
+/// Chromium 用 wl_pointer 的时间戳判断双击、以及“点击是否就是打开菜单的
+/// 那一下”；时间戳恒为 0 时这些判断会出错（菜单一点就关）。
+fn input_time() -> u32 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u32
+}
+
 /// 把 root 坐标换算成 popup surface 本地坐标；点不在 popup 内时返回 None。
 fn popup_local_coords(popup: &super::xdg::PopupRecord, x: f32, y: f32) -> Option<(f32, f32)> {
     let (geometry_x, geometry_y, width, height) = popup.geometry;
@@ -556,6 +567,10 @@ impl CompositorState {
         y: f32,
         button: Option<(u32, bool)>,
     ) {
+        // 记录指针位置：Chromium tooltip 不提供位置，由 server 按指针摆放。
+        if let Some((app, _)) = self.registry.find_window(window) {
+            app.set_last_pointer(window, x, y);
+        }
         // popup 已合成进父窗口；点在 popup 上时把事件转发给 popup
         // surface，点在 popup 外则按 grab 语义关闭 popup 后再交给父窗口。
         let (target, target_x, target_y) = if let Some(target) = self.popup_target(window, x, y) {
@@ -575,21 +590,31 @@ impl CompositorState {
             (window, surface_x, surface_y)
         };
         if button.is_some_and(|(_, pressed)| pressed) {
-            // 点击窗口同时给它键盘焦点；text_input_v3 的 enter 依赖这个。
-            self.ensure_keyboard_focus(target);
+            // 点击 popup 时不能把键盘焦点从父窗口移走：Chromium 的菜单在
+            // 父 toplevel 收到 keyboard leave 时会关闭，导致点击菜单项无效。
+            let target_is_popup = self
+                .popups
+                .lock()
+                .expect("popups poisoned")
+                .contains_key(&target);
+            if !target_is_popup {
+                // 点击窗口同时给它键盘焦点；text_input_v3 的 enter 依赖这个。
+                self.ensure_keyboard_focus(target);
+            }
         }
         let Some((app_id, pointer)) = self.ensure_pointer_focus(target, target_x, target_y) else {
             return;
         };
         let serial = self.next_configure_serial();
-        pointer.motion(0, target_x as f64, target_y as f64);
+        let now = input_time();
+        pointer.motion(now, target_x as f64, target_y as f64);
         if let Some((button, pressed)) = button {
             let state = if pressed {
                 wl_pointer::ButtonState::Pressed
             } else {
                 wl_pointer::ButtonState::Released
             };
-            pointer.button(serial, 0, button, state);
+            pointer.button(serial, now, button, state);
         }
         pointer.frame();
         tracing::debug!(
@@ -627,7 +652,7 @@ impl CompositorState {
             notches
         };
         pointer.axis_discrete(axis, notches);
-        pointer.axis(0, axis, value as f64);
+        pointer.axis(input_time(), axis, value as f64);
         pointer.frame();
         tracing::debug!(window, app = app_id, ?axis, value, "injected pointer axis");
     }

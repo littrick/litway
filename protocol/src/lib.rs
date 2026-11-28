@@ -682,6 +682,18 @@ pub enum CtlReq {
         height: u32,
         fps: u16,
     },
+    /// 设置远端窗口的最大化/全屏状态（仅测试/远程控制）。
+    SetWindowState {
+        window: WindowId,
+        maximized: bool,
+        fullscreen: bool,
+    },
+    /// 向某个窗口注入一次鼠标移动（仅测试/远程控制，用于 hover 行为验证）。
+    PointerMotion {
+        window: WindowId,
+        x: f32,
+        y: f32,
+    },
     /// 向某个窗口注入一次鼠标按键（主要用于测试/远程控制）。
     Pointer {
         window: WindowId,

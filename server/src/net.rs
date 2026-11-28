@@ -1348,6 +1348,14 @@ struct WindowSent {
     ime_state: ImeState,
 }
 
+/// 是否隐藏 Chromium tooltip/overlay 创建的辅助 toplevel。
+///
+/// 这类窗口 min size 为 1×1、无 title/parent；server 已把内容叠加到父窗口
+/// 的指针位置，client 不能再按普通窗口显示（否则会出现黑底+HUD）。
+fn should_hide_auxiliary(window: &WindowState) -> bool {
+    window.is_auxiliary_candidate()
+}
+
 /// 生成用于发送的 H264 FrameMeta。
 #[cfg(not(target_env = "musl"))]
 fn encoded_meta(raw: &FrameMeta, width: u32, height: u32, len: usize) -> FrameMeta {
@@ -2112,6 +2120,10 @@ where
         }
 
         for window in windows {
+            if should_hide_auxiliary(&window) {
+                tracing::debug!(window = window.id, "过滤无标题辅助 toplevel");
+                continue;
+            }
             let window_latest = window.latest.load_full();
             let title = window
                 .title
@@ -2321,6 +2333,29 @@ mod tests {
     use super::*;
     use litway_protocol::{FrameMeta, PixelFormat};
     use litway_video::{BackendChoice, EncoderConfig, VideoEncoder, bitrate_for, new_encoder};
+
+    #[test]
+    fn hides_untitled_auxiliary_toplevel() {
+        let registry = AppRegistry::new();
+        let app = registry.add(
+            1,
+            AppConfig {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            },
+        );
+        let aux = app.add_window(10);
+        aux.set_min_size(1, 1);
+        assert!(should_hide_auxiliary(&aux));
+
+        // 有标题或 transient parent 的不隐藏。
+        *aux.title.lock().expect("title") = Some("tooltip".into());
+        assert!(!should_hide_auxiliary(&aux));
+        *aux.title.lock().expect("title") = None;
+        aux.set_toplevel_parent(Some(1));
+        assert!(!should_hide_auxiliary(&aux));
+    }
 
     fn test_encoder(width: u32, height: u32) -> Option<Box<dyn VideoEncoder>> {
         new_encoder(EncoderConfig::new(

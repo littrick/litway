@@ -246,6 +246,8 @@ pub struct WindowState {
     cursor_shape: Mutex<CursorShape>,
     /// 当前文本输入状态（zwp_text_input_v3）。
     ime_state: Mutex<ImeState>,
+    /// 辅助 toplevel 叠加到哪个父窗口。
+    aux_parent: Mutex<Option<WindowId>>,
     /// xdg_toplevel.set_min_size；0 表示无约束。
     min_size: Mutex<(u32, u32)>,
     /// xdg_toplevel.set_max_size；0 表示无约束。
@@ -288,6 +290,7 @@ impl WindowState {
             frame_origin: Mutex::new((0, 0)),
             cursor_shape: Mutex::new(CursorShape::Default),
             ime_state: Mutex::new(ImeState::default()),
+            aux_parent: Mutex::new(None),
             min_size: Mutex::new((0, 0)),
             max_size: Mutex::new((0, 0)),
             toplevel_parent: Mutex::new(None),
@@ -366,6 +369,41 @@ impl WindowState {
 
     pub fn set_max_size(&self, width: u32, height: u32) {
         *self.max_size.lock().expect("window max size poisoned") = (width, height);
+    }
+
+    /// 无标题、min size 1×1、没有 transient parent 的 toplevel，很像
+    /// Chromium 为 tooltip/overlay 创建的辅助窗口。
+    pub fn is_auxiliary_candidate(&self) -> bool {
+        let (min_width, min_height) = *self.min_size.lock().expect("window min size poisoned");
+        let no_title = self
+            .title
+            .lock()
+            .expect("window title poisoned")
+            .as_deref()
+            .is_none_or(str::is_empty);
+        no_title
+            && min_width <= 1
+            && min_height <= 1
+            && self.toplevel_parent().is_none()
+    }
+
+    /// 当前帧（没有帧时用 config）的宽高，用于判断是否全屏辅助窗口。
+    pub fn aux_parent(&self) -> Option<WindowId> {
+        *self.aux_parent.lock().expect("window aux parent poisoned")
+    }
+
+    pub fn set_aux_parent(&self, parent: Option<WindowId>) {
+        *self.aux_parent.lock().expect("window aux parent poisoned") = parent;
+    }
+
+    pub fn frame_size(&self) -> (u32, u32) {
+        self.latest
+            .load_full()
+            .map(|frame| (frame.meta.width, frame.meta.height))
+            .unwrap_or_else(|| {
+                let config = *self.config.lock().expect("window config poisoned");
+                (config.width, config.height)
+            })
     }
 
     pub fn set_toplevel_parent(&self, parent: Option<WindowId>) {
@@ -684,6 +722,8 @@ pub struct AppState {
     pub app_to_server: AtomicU64,
     pub server_to_app: AtomicU64,
     pub windows: Mutex<BTreeMap<WindowId, Arc<WindowState>>>,
+    /// 最近一次 pointer 在 app 某个窗口内的位置（root 可见区域坐标）。
+    last_pointer: Mutex<Option<(WindowId, f32, f32)>>,
 }
 
 impl AppState {
@@ -704,11 +744,20 @@ impl AppState {
             app_to_server: AtomicU64::new(0),
             server_to_app: AtomicU64::new(0),
             windows: Mutex::new(BTreeMap::new()),
+            last_pointer: Mutex::new(None),
         }
     }
 
     pub fn next_serial(&self) -> u64 {
         self.serial.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn set_last_pointer(&self, window: WindowId, x: f32, y: f32) {
+        *self.last_pointer.lock().expect("last pointer poisoned") = Some((window, x, y));
+    }
+
+    pub fn last_pointer(&self) -> Option<(WindowId, f32, f32)> {
+        *self.last_pointer.lock().expect("last pointer poisoned")
     }
 
     pub fn add_window(&self, id: WindowId) -> Arc<WindowState> {

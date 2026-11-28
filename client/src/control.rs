@@ -317,6 +317,35 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
                 Err(error) => CtlRes::Err(format!("failed to forward pointer: {error}")),
             }
         }
+        CtlReq::SetWindowState {
+            window,
+            maximized,
+            fullscreen,
+        } => {
+            match ctx
+                .server_tx
+                .send(ClientMsg::WindowAction {
+                    window,
+                    maximized,
+                    fullscreen,
+                    minimized: false,
+                })
+                .await
+            {
+                Ok(()) => CtlRes::Ok,
+                Err(error) => CtlRes::Err(format!("failed to forward window state: {error}")),
+            }
+        }
+        CtlReq::PointerMotion { window, x, y } => {
+            match ctx
+                .server_tx
+                .send(ClientMsg::PointerMotion { window, x, y })
+                .await
+            {
+                Ok(()) => CtlRes::Ok,
+                Err(error) => CtlRes::Err(format!("failed to forward pointer: {error}")),
+            }
+        }
         CtlReq::Key {
             window,
             keycode,

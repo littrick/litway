@@ -3,7 +3,7 @@
 //! 每个 toplevel 窗口一个 GPUI window；窗口内容来自 `ClientState` 中该
 //! window 的最新帧，不做合成，也不依赖 Wayland。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -662,6 +662,8 @@ struct WindowView {
     cursor_shape: CursorShape,
     /// 本地 IME 组词状态；InputHandler 与键盘转发共用。
     ime_local: Arc<Mutex<ImeLocal>>,
+    /// 已经转发过 keydown 的键；对应 keyup 必须送达，避免远端误判为长按。
+    forwarded_keys: Mutex<HashSet<u32>>,
 }
 
 impl WindowView {
@@ -706,6 +708,7 @@ impl WindowView {
             last_hud_at: Instant::now(),
             cursor_shape,
             ime_local: Arc::new(Mutex::new(ImeLocal::default())),
+            forwarded_keys: Mutex::new(HashSet::new()),
         };
         // 首帧不受预算限制；否则窗口打开后会先空白 100ms。
         view.refresh(None, Duration::ZERO);
@@ -1245,25 +1248,49 @@ impl WindowView {
     }
 
     fn key(&self, key: &str, pressed: bool, modifiers: Modifiers) {
-        // IME 组词期间的按键由本地输入法处理，不能同时转给远端。
-        // Ctrl/Alt/Win 快捷键仍放行。
-        if !modifiers.control
-            && !modifiers.alt
-            && !modifiers.platform
-            && !self
-                .ime_local
-                .lock()
-                .expect("ime local poisoned")
-                .preedit
-                .is_empty()
-        {
-            tracing::trace!(key, "ime composing; suppress key");
-            return;
-        }
         let Some(keycode) = keycode_for_key(key) else {
             tracing::debug!(key, "unmapped key");
             return;
         };
+        let ime = self
+            .state
+            .window(self.window)
+            .map(|slot| slot.ime_state())
+            .unwrap_or_default();
+        let composing = !self
+            .ime_local
+            .lock()
+            .expect("ime local poisoned")
+            .preedit
+            .is_empty();
+        let shortcut = modifiers.control || modifiers.alt || modifiers.platform;
+        if ime.enabled && !shortcut {
+            // 组词期间所有普通按键交给本地 IME；非组词时字母/数字也可能
+            // 是组词的第一个键，同样不能先转给远端，否则远端会收到
+            // keydown 而 keyup 被 IME 吃掉，表现为一直 ssssss。
+            let first_composition_key = !composing && is_ime_composition_key(key);
+            let already_forwarded = self
+                .forwarded_keys
+                .lock()
+                .expect("forwarded keys poisoned")
+                .contains(&keycode);
+            // 已经转发过 keydown 的键，keyup 必须补发，避免远端卡键重复。
+            if (composing || first_composition_key) && !(!pressed && already_forwarded) {
+                tracing::trace!(key, composing, pressed, "ime owns key");
+                return;
+            }
+        }
+        {
+            let mut forwarded = self
+                .forwarded_keys
+                .lock()
+                .expect("forwarded keys poisoned");
+            if pressed {
+                forwarded.insert(keycode);
+            } else {
+                forwarded.remove(&keycode);
+            }
+        }
         tracing::trace!(key, keycode, pressed, "forward key");
         let mut mask = 0;
         // 部分平台把 shift 符号直接作为 key 返回，且不一定带 shift 修饰；
@@ -2317,6 +2344,11 @@ impl InputHandler for RemoteImeHandler {
     }
 }
 
+/// 字母/数字键可能是 IME 组词的第一个键。
+fn is_ime_composition_key(key: &str) -> bool {
+    key.chars().count() == 1 && key.chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+}
+
 fn is_shifted_symbol(key: &str) -> bool {
     matches!(
         key,
@@ -2528,6 +2560,17 @@ fn frame_image(prepared: PreparedFrame) -> Option<Arc<RenderImage>> {
 mod tests {
     use super::*;
     use litway_protocol::{AppId, Frame, PixelFormat};
+
+    #[test]
+    fn ime_composition_keys_are_letters_and_digits() {
+        assert!(is_ime_composition_key("s"));
+        assert!(is_ime_composition_key("S"));
+        assert!(is_ime_composition_key("1"));
+        assert!(!is_ime_composition_key("space"));
+        assert!(!is_ime_composition_key("return"));
+        assert!(!is_ime_composition_key("."));
+        assert!(!is_ime_composition_key("F1"));
+    }
 
     #[test]
     fn ime_utf16_offsets_roundtrip() {

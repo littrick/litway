@@ -19,7 +19,9 @@ use litway_server::{AppConfig, AppRegistry, SOFTWARE_VIDEO_MAX, WaylandHandle, s
     about = "Headless Wayland compositor endpoint + frame server"
 )]
 struct Cli {
-    /// TCP listen address.
+    /// 监听地址：`IP:PORT`，或 `unix:/path/to/client.sock`（本地 unix socket）。
+    ///
+    /// 本地 unix socket 连接会跳过视频/音频编码，直接发送原始帧。
     #[arg(long, default_value = "127.0.0.1:7878")]
     listen: String,
 
@@ -126,6 +128,24 @@ fn bind_wayland(runtime_dir: &Path, name: &str) -> Result<(UnixListener, PathBuf
     std::fs::set_permissions(&path, Permissions::from_mode(0o600))
         .with_context(|| format!("failed to chmod {}", path.display()))?;
     Ok((listener, path))
+}
+
+/// 绑定 client 连接的本地 unix socket；已有服务在用时报错，陈旧文件会被清理。
+fn bind_client_unix(path: &Path) -> Result<tokio::net::UnixListener> {
+    if path.exists() {
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => anyhow::bail!("unix socket {} is already in use", path.display()),
+            Err(_) => {
+                std::fs::remove_file(path)
+                    .with_context(|| format!("failed to remove stale {}", path.display()))?;
+            }
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("failed to bind {}", path.display()))?;
+    std::fs::set_permissions(path, Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to chmod {}", path.display()))?;
+    Ok(listener)
 }
 
 fn start_wayland(
@@ -315,22 +335,43 @@ async fn main() -> Result<()> {
         vec![cli.default_command.clone().unwrap_or_else(default_shell)],
     ));
 
-    let tcp = TcpListener::bind(&cli.listen)
-        .await
-        .with_context(|| format!("failed to bind {}", cli.listen))?;
-    tracing::info!(listen = %cli.listen, "tcp listening");
-
-    let server =
-        litway_server::net::serve(tcp, registry, cli.token.clone(), cmd_tx, Some(sessions));
-    tokio::pin!(server);
+    // `--listen` 支持 TCP 或本地 unix socket（`unix:/path`）。
+    let listen_target = litway_server::net::parse_listen(&cli.listen);
+    let unix_path = match &listen_target {
+        litway_server::net::ListenTarget::Unix(path) => Some(path.clone()),
+        litway_server::net::ListenTarget::Tcp(_) => None,
+    };
+    let token = cli.token.clone();
+    let server = tokio::spawn(async move {
+        match listen_target {
+            litway_server::net::ListenTarget::Tcp(addr) => {
+                let tcp = TcpListener::bind(&addr)
+                    .await
+                    .with_context(|| format!("failed to bind {addr}"))?;
+                tracing::info!(listen = %addr, "tcp listening");
+                litway_server::net::serve(tcp, registry, token, cmd_tx, Some(sessions)).await?;
+            }
+            litway_server::net::ListenTarget::Unix(path) => {
+                let listener = bind_client_unix(&path)?;
+                tracing::info!(socket = %path.display(), "unix socket listening");
+                litway_server::net::serve_unix(listener, registry, token, cmd_tx, Some(sessions))
+                    .await?;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    });
 
     tracing::info!("serving; press Ctrl-C to stop");
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
-        result = &mut server => { result?; }
+        result = server => { result??; }
     }
 
     handle.stop();
     let _ = std::fs::remove_file(&socket_path);
+    // 退出时清掉自己绑定的 client unix socket，避免留下陈旧文件。
+    if let Some(path) = unix_path {
+        let _ = std::fs::remove_file(path);
+    }
     Ok(())
 }

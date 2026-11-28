@@ -4,11 +4,14 @@
 use std::collections::HashMap;
 #[cfg(not(target_env = "musl"))]
 use std::collections::hash_map::Entry;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -26,13 +29,91 @@ use litway_protocol::{
     ServerMsg,
 };
 
-/// 连接 server 并完成 Hello/Welcome；返回已握手的 TCP 流。
-pub async fn connect(addr: &str, token: Option<String>) -> anyhow::Result<TcpStream> {
-    let mut stream = timeout(Duration::from_secs(10), TcpStream::connect(addr))
-        .await
-        .context("connect timed out")?
-        .with_context(|| format!("failed to connect {addr}"))?;
-    stream.set_nodelay(true)?;
+/// client ↔ server 传输：TCP，或本地 unix socket（`unix:/path`）。
+///
+/// 本地 unix socket 不经过网络，server 会跳过视频/音频编码。
+pub enum Transport {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+impl Transport {
+    /// 拆分读写半边，交给 read/write loop。
+    pub fn split(self) -> (tokio::io::ReadHalf<Self>, tokio::io::WriteHalf<Self>) {
+        tokio::io::split(self)
+    }
+}
+
+impl AsyncRead for Transport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Transport::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(unix)]
+            Transport::Unix(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Transport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Transport::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(unix)]
+            Transport::Unix(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Transport::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(unix)]
+            Transport::Unix(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Transport::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(unix)]
+            Transport::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+/// 连接 server 并完成 Hello/Welcome；返回已握手的传输。
+pub async fn connect(addr: &str, token: Option<String>) -> anyhow::Result<Transport> {
+    let mut stream = if let Some(path) = addr.strip_prefix("unix:") {
+        #[cfg(unix)]
+        {
+            Transport::Unix(
+                timeout(Duration::from_secs(10), tokio::net::UnixStream::connect(path))
+                    .await
+                    .context("connect timed out")?
+                    .with_context(|| format!("failed to connect unix:{path}"))?,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            bail!("unix sockets are not supported on this platform");
+        }
+    } else {
+        let tcp = timeout(Duration::from_secs(10), TcpStream::connect(addr))
+            .await
+            .context("connect timed out")?
+            .with_context(|| format!("failed to connect {addr}"))?;
+        tcp.set_nodelay(true)?;
+        Transport::Tcp(tcp)
+    };
 
     write_control(
         &mut stream,

@@ -19,7 +19,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use tracing::Instrument;
@@ -144,6 +144,21 @@ impl AppInput {
     }
 }
 
+/// `--listen` 的目标：TCP 地址或本地 unix socket 路径（`unix:/path`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenTarget {
+    Tcp(String),
+    Unix(std::path::PathBuf),
+}
+
+/// 解析 `--listen`；`unix:` 前缀表示本地 unix socket。
+pub fn parse_listen(value: &str) -> ListenTarget {
+    match value.strip_prefix("unix:") {
+        Some(path) => ListenTarget::Unix(std::path::PathBuf::from(path)),
+        None => ListenTarget::Tcp(value.to_string()),
+    }
+}
+
 /// 启动 TCP accept 循环。
 pub async fn serve(
     listener: TcpListener,
@@ -154,35 +169,88 @@ pub async fn serve(
 ) -> io::Result<()> {
     loop {
         let (stream, addr) = listener.accept().await?;
-        let registry = registry.clone();
-        let token = token.clone();
-        let cmd_tx = cmd_tx.clone();
-        let sessions = sessions.clone();
-        let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-        tokio::spawn(async move {
-            let result =
-                handle_connection(stream, client_id, registry.clone(), token, cmd_tx, sessions)
-                    .await;
-            if let Some(stream) = registry.trace_stream() {
-                stream.stop_if_owner(client_id);
-            }
-            if let Err(error) = result {
-                tracing::info!(%addr, %error, "tcp 连接结束");
-            }
-        });
+        stream.set_nodelay(true)?;
+        spawn_session(
+            stream,
+            format!("tcp {addr}"),
+            false,
+            registry.clone(),
+            token.clone(),
+            cmd_tx.clone(),
+            sessions.clone(),
+        );
     }
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
-    client_id: SessionId,
+/// 启动本地 unix socket accept 循环。
+///
+/// 本地连接不经过网络，后续会走“不编码”路径（见 writer 的 `local` 参数）。
+pub async fn serve_unix(
+    listener: UnixListener,
     registry: Arc<AppRegistry>,
     token: Option<String>,
     cmd_tx: Sender<CompositorCmd>,
     sessions: Option<Arc<SessionManager>>,
 ) -> io::Result<()> {
-    stream.set_nodelay(true)?;
+    loop {
+        let (stream, _addr) = listener.accept().await?;
+        spawn_session(
+            stream,
+            "unix".to_string(),
+            true,
+            registry.clone(),
+            token.clone(),
+            cmd_tx.clone(),
+            sessions.clone(),
+        );
+    }
+}
 
+/// 为一条连接起任务；`local` 表示本地 unix socket。
+fn spawn_session<S>(
+    stream: S,
+    peer: String,
+    local: bool,
+    registry: Arc<AppRegistry>,
+    token: Option<String>,
+    cmd_tx: Sender<CompositorCmd>,
+    sessions: Option<Arc<SessionManager>>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+    tokio::spawn(async move {
+        let result = handle_connection(
+            stream,
+            client_id,
+            registry.clone(),
+            token,
+            cmd_tx,
+            sessions,
+            local,
+        )
+        .await;
+        if let Some(stream) = registry.trace_stream() {
+            stream.stop_if_owner(client_id);
+        }
+        if let Err(error) = result {
+            tracing::info!(%peer, %error, "客户端连接结束");
+        }
+    });
+}
+
+async fn handle_connection<S>(
+    mut stream: S,
+    client_id: SessionId,
+    registry: Arc<AppRegistry>,
+    token: Option<String>,
+    cmd_tx: Sender<CompositorCmd>,
+    sessions: Option<Arc<SessionManager>>,
+    local: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let hello = timeout(
         Duration::from_secs(10),
         read_framed(&mut stream, MAX_FRAME_BYTES),
@@ -257,10 +325,10 @@ async fn handle_connection(
             .map_err(io_err)?;
     }
 
-    tracing::info!(apps = registry.len(), "tcp client handshake accepted");
+    tracing::info!(apps = registry.len(), local, "客户端握手成功");
     let epoch_rx = registry.subscribe();
 
-    let (read_half, write_half) = stream.into_split();
+    let (read_half, write_half) = tokio::io::split(stream);
     let (control_tx, control_rx) = mpsc::channel(64);
     // stdio 数据与帧共用 writer，避免并发写导致 framing 交错。
     let (stdio_tx, stdio_rx) = mpsc::channel(64);
@@ -286,6 +354,7 @@ async fn handle_connection(
         epoch_rx,
         control_rx,
         stdio_rx,
+        local,
     ));
 
     // APP 音频从 server 的默认 sink monitor 采集，经独立 audio writer 推给
@@ -311,6 +380,7 @@ async fn handle_connection(
         audio_start_tx,
         cmd_tx,
         sessions.clone(),
+        local,
     )
     .await;
     writer.abort();
@@ -341,6 +411,7 @@ async fn reader_loop<R>(
     audio_start_tx: mpsc::Sender<bool>,
     cmd_tx: Sender<CompositorCmd>,
     sessions: Option<Arc<SessionManager>>,
+    local: bool,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -886,9 +957,11 @@ where
                 let _ = control_tx.send(ServerMsg::Apps { apps }).await;
             }
             ClientMsg::SetAudio { enabled, opus } => {
-                tracing::info!(enabled, opus, "client audio request");
+                // 本地 unix socket 不走网络，音频强制 raw，省掉 Opus 编码。
+                let use_opus = opus && !local;
+                tracing::info!(enabled, opus, local, use_opus, "client audio request");
                 if enabled {
-                    let _ = audio_start_tx.try_send(opus);
+                    let _ = audio_start_tx.try_send(use_opus);
                 }
             }
             ClientMsg::GetTraffic => {
@@ -1386,9 +1459,10 @@ fn queue_video_frame(
     window: Option<Arc<WindowState>>,
     pending_metas: &mut HashMap<(WindowId, u64), FrameMeta>,
     jobs: &mut Vec<PendingVideo>,
+    raw_only: bool,
 ) {
     #[cfg(not(target_env = "musl"))]
-    if registry.video_codec() == FrameCodec::H264 && frame.meta.window != 0 {
+    if !raw_only && registry.video_codec() == FrameCodec::H264 && frame.meta.window != 0 {
         let width = frame.meta.width;
         let height = frame.meta.height;
         let slot = encoders.entry(frame.meta.window).or_insert(None);
@@ -1472,9 +1546,13 @@ fn queue_video_frame(
         }
     }
     #[cfg(target_env = "musl")]
-    let _ = (registry, encoders);
+    let _ = (registry, encoders, raw_only);
     if frame.pixels.is_empty() {
-        // dmabuf 帧在 raw 模式下无法发送。
+        // dmabuf 帧在 raw 模式下无法发送；关闭零拷贝让 compositor 重新
+        // 发布 CPU 像素（与编码器不支持 dmabuf 时的处理一致）。
+        if raw_only {
+            registry.disable_zero_copy();
+        }
         return;
     }
     jobs.push(PendingVideo::Raw {
@@ -1651,6 +1729,21 @@ async fn send_video_frame<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    send_video_frame_with(writer, registry, encoders, frame, false).await
+}
+
+/// 同 `send_video_frame`，但可指定是否强制走 raw（本地 unix socket 路径）。
+#[cfg(test)]
+async fn send_video_frame_with<W>(
+    writer: &Arc<Mutex<W>>,
+    registry: &AppRegistry,
+    encoders: &mut EncoderMap,
+    frame: &Frame,
+    raw_only: bool,
+) -> io::Result<bool>
+where
+    W: AsyncWrite + Unpin,
+{
     let mut pending_metas = HashMap::new();
     let mut jobs = Vec::new();
     queue_video_frame(
@@ -1660,6 +1753,7 @@ where
         None,
         &mut pending_metas,
         &mut jobs,
+        raw_only,
     );
     let all_sent =
         flush_video_jobs(writer, registry, encoders, &mut pending_metas, jobs).await?;
@@ -1693,11 +1787,12 @@ async fn writer_loop<W>(
     mut epoch_rx: watch::Receiver<u64>,
     mut control_rx: mpsc::Receiver<ServerMsg>,
     mut stdio_rx: mpsc::Receiver<WriterEvent>,
+    local: bool,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin + Send,
 {
-    tracing::info!("tcp writer started");
+    tracing::info!(local, "client writer started");
     let mut known: HashMap<AppId, SentState> = HashMap::new();
     // 每个窗口一个 H.264 编码器；按 client 连接独立保存。
     let mut encoders: EncoderMap = Default::default();
@@ -1723,6 +1818,7 @@ where
         &mut encoders,
         &mut pending_metas,
         &mut sent_clipboard_serial,
+        local,
     )
     .await?;
 
@@ -1800,6 +1896,7 @@ where
                     &mut encoders,
                     &mut pending_metas,
                     &mut sent_clipboard_serial,
+                    local,
                 )
                 .await?;
             }
@@ -2028,6 +2125,7 @@ async fn scan_and_send<W>(
     encoders: &mut EncoderMap,
     pending_metas: &mut HashMap<(WindowId, u64), FrameMeta>,
     sent_clipboard_serial: &mut u64,
+    local: bool,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -2098,6 +2196,7 @@ where
                         None,
                         pending_metas,
                         &mut video_jobs,
+                        local,
                     );
                 }
             }
@@ -2135,6 +2234,7 @@ where
                         None,
                         pending_metas,
                         &mut video_jobs,
+                        local,
                     );
                 }
                 for window_id in sent.windows.keys() {
@@ -2241,6 +2341,7 @@ where
                             Some(window.clone()),
                             pending_metas,
                             &mut video_jobs,
+                            local,
                         );
                     }
                 }
@@ -2296,6 +2397,7 @@ where
                             Some(window.clone()),
                             pending_metas,
                             &mut video_jobs,
+                            local,
                         );
                     }
                 }
@@ -2363,6 +2465,18 @@ mod tests {
     use super::*;
     use litway_protocol::{FrameMeta, PixelFormat};
     use litway_video::{BackendChoice, EncoderConfig, VideoEncoder, bitrate_for, new_encoder};
+
+    #[test]
+    fn parses_tcp_and_unix_listen_targets() {
+        assert_eq!(
+            parse_listen("127.0.0.1:7878"),
+            ListenTarget::Tcp("127.0.0.1:7878".to_string())
+        );
+        assert_eq!(
+            parse_listen("unix:/tmp/litway-client.sock"),
+            ListenTarget::Unix(std::path::PathBuf::from("/tmp/litway-client.sock"))
+        );
+    }
 
     #[test]
     fn hides_untitled_auxiliary_toplevel() {
@@ -2502,6 +2616,65 @@ mod tests {
         );
     }
 
+    /// 本地 raw 路径遇到 dmabuf 帧只能丢弃并关闭零拷贝，避免画面卡死。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dmabuf_frame_on_local_raw_path_disables_zero_copy() {
+        use litway_video::{DmaBufFrame, DmaBufPlane};
+
+        let registry = AppRegistry::new();
+        registry.set_video_codec(FrameCodec::H264);
+        let (width, height) = (64u32, 64u32);
+        let meta = FrameMeta {
+            app: 1,
+            window: 1,
+            serial: 1,
+            width,
+            height,
+            format: PixelFormat::Argb8888,
+            transform: 0,
+            scale: 1,
+            pixel_len: 0,
+            codec: FrameCodec::Raw,
+        };
+        let path = std::env::temp_dir().join(format!("litway-dmabuf-raw-{}", std::process::id()));
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("temp file");
+        let _ = std::fs::remove_file(&path);
+        let dmabuf = Arc::new(DmaBufFrame {
+            width,
+            height,
+            format: PixelFormat::Argb8888,
+            fourcc: 0x3432_5241,
+            planes: vec![DmaBufPlane {
+                fd: file.into(),
+                offset: 0,
+                stride: width * 4,
+                modifier: 0,
+            }],
+        });
+        let frame = Frame::dmabuf(meta, dmabuf, None);
+        let mut encoders: EncoderMap = Default::default();
+
+        let wire = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let _ = send_video_frame_with(&wire, &registry, &mut encoders, &frame, true)
+            .await
+            .expect("send");
+        assert!(
+            wire.lock().await.is_empty(),
+            "dmabuf frame cannot be sent raw"
+        );
+        assert!(
+            !registry.zero_copy(),
+            "zero-copy must be disabled so the compositor republishes CPU pixels"
+        );
+    }
+
     /// 正常帧必须走 H.264，线上字节数远小于 raw 像素。
     #[tokio::test]
     async fn h264_with_output_sends_encoded_frame() {
@@ -2540,6 +2713,47 @@ mod tests {
         assert!(
             written < (width * height * 4) as usize,
             "encoded frame ({written} B) should be much smaller than raw"
+        );
+    }
+
+    /// 本地 unix socket（`raw_only`）即使 server 配了 H.264 也直接发原始像素，
+    /// 跳过编码器创建与编码开销。
+    #[tokio::test]
+    async fn local_session_skips_h264_encoding() {
+        let registry = AppRegistry::new();
+        registry.set_video_codec(FrameCodec::H264);
+        let (width, height) = (64u32, 64u32);
+        let meta = FrameMeta {
+            app: 1,
+            window: 1,
+            serial: 1,
+            width,
+            height,
+            format: PixelFormat::Argb8888,
+            transform: 0,
+            scale: 1,
+            pixel_len: width * height * 4,
+            codec: FrameCodec::Raw,
+        };
+        let frame = Frame::cpu(
+            meta,
+            Arc::from(vec![0u8; (width * height * 4) as usize]),
+        );
+        let mut encoders: EncoderMap = Default::default();
+
+        let wire = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sent = send_video_frame_with(&wire, &registry, &mut encoders, &frame, true)
+            .await
+            .expect("send");
+        assert!(sent, "raw frame should be sent on local session");
+        let written = wire.lock().await.len();
+        assert!(
+            written >= (width * height * 4) as usize,
+            "raw frame ({written} B) must carry full pixels"
+        );
+        assert!(
+            encoders.values().all(Option::is_none),
+            "local session must not create an encoder"
         );
     }
 

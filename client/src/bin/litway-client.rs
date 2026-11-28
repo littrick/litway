@@ -55,6 +55,7 @@ enum AudioMode {
 enum Command {
     /// Connect to a litway-server and keep the latest frame per app.
     Run {
+        /// 连接地址：`IP:PORT`，或 `unix:/path/to/client.sock`（同机连接）。
         #[arg(long)]
         connect: String,
 
@@ -532,7 +533,7 @@ async fn run_network_loop(
         .and_then(|_| std::env::var("TERM").ok())
         .filter(|term| !term.is_empty());
 
-    let (reader_half, writer_half) = stream.into_split();
+    let (reader_half, writer_half) = stream.split();
     let (server_tx, server_rx) = tokio::sync::mpsc::channel(16);
     let launch_tx = server_tx.clone();
     let resize_tx = server_tx.clone();
@@ -1147,6 +1148,10 @@ fn spawn_network_thread(
 
 /// server 在 localhost 时声音本来就在同一台机器，不需要推流。
 fn is_loopback_connect(addr: &str) -> bool {
+    // 本地 unix socket 一定同机。
+    if addr.starts_with("unix:") {
+        return true;
+    }
     let host = if let Some(rest) = addr.strip_prefix('[') {
         rest.split(']').next().unwrap_or(rest)
     } else {
@@ -1432,6 +1437,8 @@ mod tests {
         assert!(is_loopback_connect("[::1]:7878"));
         assert!(!is_loopback_connect("192.168.1.10:7878"));
         assert!(!is_loopback_connect("example.com:7878"));
+        // 本地 unix socket 视作同机连接。
+        assert!(is_loopback_connect("unix:/tmp/litway.sock"));
     }
 
     #[test]

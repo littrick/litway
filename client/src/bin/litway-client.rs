@@ -577,6 +577,9 @@ async fn run_network_loop(
         stdin_rx,
     ));
 
+    // 剪贴板同步：本地变化发给 server，server 的 selection 写回本地。
+    litway_client::clipboard::spawn_watcher(state.clone());
+
     // 每秒发一次 Ping，用于标题栏显示 TCP 往返延迟。
     let ping_state = state.clone();
     tokio::spawn(async move {

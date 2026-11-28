@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 /// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent；
 /// v28：新增 CursorShape（wp_cursor_shape_v1 的标准化光标形状）；
 /// v29：新增 IME 状态与 preedit/commit/delete 消息。
-pub const PROTOCOL_VERSION: u16 = 29;
+pub const PROTOCOL_VERSION: u16 = 30;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -213,6 +213,8 @@ pub enum ClientMsg {
         before: u32,
         after: u32,
     },
+    /// client 本地系统剪贴板变化（当前只同步文本）。
+    ClipboardSet { mime: String, data: Vec<u8> },
     /// Suggest a size/fps for an app. The app may ignore it.
     Configure {
         app: AppId,
@@ -349,6 +351,10 @@ pub enum ServerMsg {
         window: WindowId,
         state: ImeState,
     },
+    /// 远端剪贴板内容（当前只同步文本）。
+    ClipboardData { mime: String, data: Vec<u8> },
+    /// 远端剪贴板 selection 被清空。
+    ClipboardCleared,
     WindowMeta {
         window: WindowId,
         title: Option<String>,

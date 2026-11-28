@@ -165,6 +165,8 @@ where
                         | ServerMsg::TraceChunk { .. }
                         | ServerMsg::ServerEnv { .. }
                         | ServerMsg::Welcome { .. }
+                        | ServerMsg::ClipboardData { .. }
+                        | ServerMsg::ClipboardCleared
                 ) {
                     state.notify_change();
                 }
@@ -224,6 +226,12 @@ where
                         if let Some(slot) = state.window(window) {
                             slot.set_cursor_shape(shape);
                         }
+                    }
+                    ServerMsg::ClipboardData { mime, data } => {
+                        crate::clipboard::apply_remote(&mime, &data);
+                    }
+                    ServerMsg::ClipboardCleared => {
+                        crate::clipboard::remote_cleared();
                     }
                     ServerMsg::ImeState { window, state: ime } => {
                         tracing::debug!(window, enabled = ime.enabled, "ime state received");

@@ -8,6 +8,7 @@ pub mod audio;
 mod audio_buffer;
 #[cfg(windows)]
 mod audio_windows;
+pub mod clipboard;
 pub mod control;
 #[cfg(not(target_env = "musl"))]
 pub mod h264;

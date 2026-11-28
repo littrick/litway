@@ -168,11 +168,14 @@ impl Dispatch<wl_data_offer::WlDataOffer, OfferData> for CompositorState {
                     tracing::debug!(requested = mime_type, cached = content.mime, "忽略不兼容的剪贴板请求");
                     return;
                 }
+                tracing::debug!(mime = %mime_type, bytes = content.data.len(), "app 请求剪贴板数据");
                 let data = content.data;
                 std::thread::Builder::new()
                     .name("litway-clipboard-write".into())
                     .spawn(move || {
-                        if !write_pipe(fd, &data) {
+                        if write_pipe(fd, &data) {
+                            tracing::debug!(bytes = data.len(), "剪贴板数据写入完成");
+                        } else {
                             tracing::warn!("写入剪贴板超时或失败");
                         }
                     })

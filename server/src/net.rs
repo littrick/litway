@@ -650,6 +650,17 @@ where
                     );
                 }
             }
+            ClientMsg::ClipboardSet { mime, data } => {
+                // client 的本地剪贴板成为新的 selection（owner 为 None 表示
+                // 来自 client）。内容未变化时不递增版本号，避免双向回声。
+                let unchanged = registry
+                    .clipboard_content()
+                    .is_some_and(|content| content.mime == mime && content.data == data);
+                if !unchanged {
+                    registry.set_clipboard_content(None, mime, data);
+                    registry.notify_clipboard_changed();
+                }
+            }
             ClientMsg::Configure {
                 app,
                 width,
@@ -1702,6 +1713,8 @@ where
     // 视频流水线有空闲时尽快排空，避免最后一帧一直等下一次 scan。
     let mut flush_tick = interval(Duration::from_millis(100));
     flush_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // 已同步给该 client 的剪贴板版本号；0 表示还没发过。
+    let mut sent_clipboard_serial = 0u64;
     scan_and_send(
         &writer,
         &registry,
@@ -1709,6 +1722,7 @@ where
         &mut known,
         &mut encoders,
         &mut pending_metas,
+        &mut sent_clipboard_serial,
     )
     .await?;
 
@@ -1779,14 +1793,15 @@ where
                     break;
                 }
                 scan_and_send(
-        &writer,
-        &registry,
-        client_id,
-        &mut known,
-        &mut encoders,
-        &mut pending_metas,
-    )
-    .await?;
+                    &writer,
+                    &registry,
+                    client_id,
+                    &mut known,
+                    &mut encoders,
+                    &mut pending_metas,
+                    &mut sent_clipboard_serial,
+                )
+                .await?;
             }
         }
     }
@@ -2012,10 +2027,25 @@ async fn scan_and_send<W>(
     known: &mut HashMap<AppId, SentState>,
     encoders: &mut EncoderMap,
     pending_metas: &mut HashMap<(WindowId, u64), FrameMeta>,
+    sent_clipboard_serial: &mut u64,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
+    // 剪贴板内容变化时同步给 client（首次连接也会把已有的 selection 发过去）。
+    let clipboard_serial = registry.clipboard_serial();
+    if clipboard_serial != *sent_clipboard_serial {
+        *sent_clipboard_serial = clipboard_serial;
+        let msg = match registry.clipboard_content() {
+            Some(content) if !content.data.is_empty() => ServerMsg::ClipboardData {
+                mime: content.mime,
+                data: content.data,
+            },
+            _ => ServerMsg::ClipboardCleared,
+        };
+        write_control_locked(writer, &msg).await?;
+    }
+
     let apps: Vec<_> = registry
         .list()
         .into_iter()

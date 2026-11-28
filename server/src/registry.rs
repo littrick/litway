@@ -929,6 +929,8 @@ impl AppRegistry {
         for sender in senders {
             let _ = sender.send(CompositorCmd::ClipboardChanged);
         }
+        // 同时唤醒 TCP writer，把新 selection 同步给 client。
+        self.bump();
     }
 
     /// 记录 server 环境；握手时发给 client。

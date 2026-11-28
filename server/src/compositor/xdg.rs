@@ -504,6 +504,45 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
                     registry.bump();
                 }
             }
+            xdg_toplevel::Request::SetMinSize { width, height } => {
+                if let Some(window) = app.window(data.window) {
+                    window.set_min_size(width.max(0) as u32, height.max(0) as u32);
+                }
+                tracing::debug!(
+                    window = data.window,
+                    width,
+                    height,
+                    "xdg_toplevel.set_min_size"
+                );
+            }
+            xdg_toplevel::Request::SetMaxSize { width, height } => {
+                if let Some(window) = app.window(data.window) {
+                    window.set_max_size(width.max(0) as u32, height.max(0) as u32);
+                }
+                tracing::debug!(
+                    window = data.window,
+                    width,
+                    height,
+                    "xdg_toplevel.set_max_size"
+                );
+            }
+            xdg_toplevel::Request::SetParent { parent } => {
+                let parent_window = parent.and_then(|surface| {
+                    surface
+                        .data::<Arc<Mutex<super::surface::SurfaceState>>>()
+                        .and_then(|state| state.lock().expect("surface poisoned").window)
+                });
+                if let Some(window) = app.window(data.window) {
+                    window.set_toplevel_parent(parent_window);
+                }
+                tracing::debug!(
+                    window = data.window,
+                    parent = ?parent_window,
+                    "xdg_toplevel.set_parent"
+                );
+            }
+            // headless compositor 没有自己的 window menu；忽略位置参数。
+            xdg_toplevel::Request::ShowWindowMenu { .. } => {}
             // headless compositor 没有自己的窗口管理 UI；把 APP 的
             // 最小化/最大化请求转发给 client 的本地窗口。
             // APP 拖动自身标题栏/菜单栏时请求 move；headless compositor

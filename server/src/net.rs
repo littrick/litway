@@ -690,6 +690,8 @@ where
                         .await;
                     continue;
                 };
+                // APP 通过 xdg_toplevel 声明的 min/max 同样约束显式配置。
+                let (width, height) = window_state.clamp_size(width, height);
                 *window_state.config.lock().expect("window config poisoned") =
                     AppConfig { width, height, fps };
                 if let Some(cmd_tx) = &app.cmd_tx {
@@ -729,6 +731,9 @@ where
                     tracing::debug!(window, "WindowResize for vanished window; ignored");
                     continue;
                 };
+                // 用户拖动本地窗口时也要遵守 APP 的 min/max；回给 client
+                // 的 WindowConfig 使用夹紧后的尺寸。
+                let (width, height) = window_state.clamp_size(width, height);
                 let fps = {
                     let mut config = window_state.config.lock().expect("window config poisoned");
                     config.width = width;

@@ -419,6 +419,9 @@ impl CompositorState {
         let Some((app, window_state)) = self.registry.find_window(window) else {
             return;
         };
+        // xdg_toplevel.set_min_size/set_max_size 约束由客户端发起 resize
+        // 时也要生效，避免 APP 被配置到违反自身约束的尺寸。
+        let (width, height) = window_state.clamp_size(width, height);
         *window_state.config.lock().expect("window config poisoned") =
             AppConfig { width, height, fps };
         let maximized = self.window_is_maximized(window);

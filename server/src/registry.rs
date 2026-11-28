@@ -240,6 +240,12 @@ pub struct WindowState {
     pub kind: WindowKind,
     /// xdg_surface.set_window_geometry：可见区域在 surface buffer 内的偏移与尺寸。
     pub geometry: Mutex<(i32, i32, u32, u32)>,
+    /// xdg_toplevel.set_min_size；0 表示无约束。
+    min_size: Mutex<(u32, u32)>,
+    /// xdg_toplevel.set_max_size；0 表示无约束。
+    max_size: Mutex<(u32, u32)>,
+    /// xdg_toplevel.set_parent 指向的窗口。
+    toplevel_parent: Mutex<Option<WindowId>>,
     pub metrics: WindowMetricsCounters,
     /// APP 通过 xdg_toplevel 请求的目标状态。
     requested: Mutex<WindowSyncState>,
@@ -273,6 +279,9 @@ impl WindowState {
             position,
             kind,
             geometry: Mutex::new((0, 0, config.width, config.height)),
+            min_size: Mutex::new((0, 0)),
+            max_size: Mutex::new((0, 0)),
+            toplevel_parent: Mutex::new(None),
             metrics: WindowMetricsCounters::default(),
             requested: Mutex::new(WindowSyncState::default()),
             confirmed: Mutex::new(None),
@@ -288,6 +297,44 @@ impl WindowState {
 
     pub fn set_geometry(&self, geometry: (i32, i32, u32, u32)) {
         *self.geometry.lock().expect("window geometry poisoned") = geometry;
+    }
+
+    pub fn set_min_size(&self, width: u32, height: u32) {
+        *self.min_size.lock().expect("window min size poisoned") = (width, height);
+    }
+
+    pub fn set_max_size(&self, width: u32, height: u32) {
+        *self.max_size.lock().expect("window max size poisoned") = (width, height);
+    }
+
+    pub fn set_toplevel_parent(&self, parent: Option<WindowId>) {
+        *self
+            .toplevel_parent
+            .lock()
+            .expect("window toplevel parent poisoned") = parent;
+    }
+
+    pub fn toplevel_parent(&self) -> Option<WindowId> {
+        *self
+            .toplevel_parent
+            .lock()
+            .expect("window toplevel parent poisoned")
+    }
+
+    /// 按 xdg_toplevel 的 min/max 约束夹紧用户请求的尺寸。
+    ///
+    /// max 的宽或高为 0 表示该方向无上限。
+    pub fn clamp_size(&self, width: u32, height: u32) -> (u32, u32) {
+        let (min_width, min_height) = *self.min_size.lock().expect("window min size poisoned");
+        let (max_width, max_height) = *self.max_size.lock().expect("window max size poisoned");
+        let clamp = |value: u32, min: u32, max: u32| {
+            let value = value.max(min);
+            if max > 0 { value.min(max) } else { value }
+        };
+        (
+            clamp(width, min_width, max_width),
+            clamp(height, min_height, max_height),
+        )
     }
 
     /// 当前是否有 popup 或 subsurface 叠加在窗口上。
@@ -1295,6 +1342,27 @@ mod tests {
             &composited.pixels[(2 * 4 + 3) * 4..(2 * 4 + 4) * 4],
             &[0, 0, 0, 255]
         );
+    }
+
+    #[test]
+    fn size_constraints_clamp_window_config() {
+        let registry = AppRegistry::new();
+        let app = registry.add(1, AppConfig::default());
+        let window = app.add_window(9);
+        assert_eq!(window.clamp_size(100, 100), (100, 100));
+
+        window.set_min_size(640, 480);
+        window.set_max_size(1920, 1080);
+        assert_eq!(window.clamp_size(100, 100), (640, 480));
+        assert_eq!(window.clamp_size(3000, 2000), (1920, 1080));
+        assert_eq!(window.clamp_size(800, 600), (800, 600));
+
+        // max 为 0 表示该方向无上限。
+        window.set_max_size(0, 0);
+        assert_eq!(window.clamp_size(3000, 2000), (3000, 2000));
+
+        window.set_toplevel_parent(Some(7));
+        assert_eq!(window.toplevel_parent(), Some(7));
     }
 
     #[test]

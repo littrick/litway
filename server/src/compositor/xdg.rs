@@ -620,9 +620,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelState> for CompositorState {
                 }
             }
             xdg_toplevel::Request::Destroy => {
-                // 父窗口销毁时，挂在其上的 popup/子 popup 一并清理，
-                // 否则叠加层会残留在基础帧上。
+                // 父窗口销毁时，挂在其上的 popup/子 popup/subsurface
+                // 一并清理，否则叠加层会残留在基础帧上。
                 state.destroy_popups_for_parent(data.window);
+                state.destroy_subsurfaces_for_parent(data.window);
                 state
                     .window_toplevels
                     .lock()

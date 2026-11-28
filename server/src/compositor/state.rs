@@ -15,6 +15,18 @@ use super::CompositorCmd;
 use super::output;
 use super::surface::{SurfaceState, publish_pending};
 
+/// 一个 wl_subsurface 的呈现状态。
+pub(super) struct SubsurfaceRecord {
+    /// 直接父对象（toplevel/popup/另一个 subsurface）。
+    pub parent: litway_protocol::WindowId,
+    /// 最终承载合成画面的 toplevel。
+    pub root: litway_protocol::WindowId,
+    /// `wl_subsurface.set_position`，相对父 surface 原点。
+    pub position: (i32, i32),
+    /// sync 子表面应随父 commit 生效；当前实现立即生效，仅记录状态。
+    pub sync: bool,
+}
+
 /// 每个 app 需要用于动态配置的资源句柄。
 #[derive(Default, Clone)]
 pub(super) struct AppHandles {
@@ -66,6 +78,12 @@ pub(super) struct CompositorState {
     pub keyboard_focus: Mutex<Option<(AppId, litway_protocol::WindowId)>>,
     /// 所有存活 popup 的呈现/输入状态；popup 不再对应独立 client 窗口。
     pub popups: Mutex<HashMap<litway_protocol::WindowId, super::xdg::PopupRecord>>,
+    /// 所有存活 wl_subsurface 的呈现状态。
+    pub subsurfaces: Mutex<HashMap<litway_protocol::WindowId, SubsurfaceRecord>>,
+    /// subsurface window → wl_subsurface，用于 destroy 清理。
+    pub subsurface_resources: Mutex<
+        HashMap<litway_protocol::WindowId, wayland_server::protocol::wl_subsurface::WlSubsurface>,
+    >,
     /// popup window → xdg_popup，用于发送 `popup_done`。
     pub popup_resources: Mutex<
         HashMap<
@@ -559,8 +577,102 @@ impl CompositorState {
         );
     }
 
+    /// 计算 subsurface 最终合成到哪个 toplevel，以及父 surface 原点在
+    /// root 可见区域中的坐标。嵌套 subsurface 最多解析 8 层，避免恶意
+    /// 客户端构造环形父链导致栈溢出。
+    pub(super) fn subsurface_root(
+        &self,
+        parent: litway_protocol::WindowId,
+    ) -> Option<(litway_protocol::WindowId, (i32, i32))> {
+        self.subsurface_root_depth(parent, 0)
+    }
+
+    fn subsurface_root_depth(
+        &self,
+        parent: litway_protocol::WindowId,
+        depth: usize,
+    ) -> Option<(litway_protocol::WindowId, (i32, i32))> {
+        if depth > 8 {
+            tracing::warn!(parent, "subsurface 父链过深，忽略");
+            return None;
+        }
+        let nested = self
+            .subsurfaces
+            .lock()
+            .expect("subsurfaces poisoned")
+            .get(&parent)
+            .map(|subsurface| (subsurface.parent, subsurface.position));
+        if let Some((nested_parent, position)) = nested {
+            let (root, origin) = self.subsurface_root_depth(nested_parent, depth + 1)?;
+            return Some((root, (origin.0 + position.0, origin.1 + position.1)));
+        }
+
+        let popup = self
+            .popups
+            .lock()
+            .expect("popups poisoned")
+            .get(&parent)
+            .map(|popup| (popup.root, popup.position, popup.geometry));
+        if let Some((root, position, geometry)) = popup {
+            // popup.position 是 window geometry 左上角；surface 原点还要
+            // 减去 geometry 内的偏移。
+            return Some((root, (position.0 - geometry.0, position.1 - geometry.1)));
+        }
+
+        let (_, window) = self.registry.find_window(parent)?;
+        let (geometry_x, geometry_y, _, _) = window.geometry();
+        Some((parent, (-geometry_x, -geometry_y)))
+    }
+
+    /// 销毁一个 subsurface 及其子 subsurface，并移除父窗口叠加层。
+    pub(super) fn destroy_subsurface(&self, window: litway_protocol::WindowId) {
+        let record = self
+            .subsurfaces
+            .lock()
+            .expect("subsurfaces poisoned")
+            .remove(&window);
+        self.subsurface_resources
+            .lock()
+            .expect("subsurface resources poisoned")
+            .remove(&window);
+        let children: Vec<_> = self
+            .subsurfaces
+            .lock()
+            .expect("subsurfaces poisoned")
+            .iter()
+            .filter(|(_, subsurface)| subsurface.parent == window)
+            .map(|(child, _)| *child)
+            .collect();
+        for child in children {
+            self.destroy_subsurface(child);
+        }
+        if let Some(record) = record
+            && let Some((_, root)) = self.registry.find_window(record.root)
+            && root.remove_subsurface_overlay(window)
+        {
+            self.registry.bump();
+        }
+    }
+
+    /// 父窗口/popup 销毁时清理挂在其上的所有 subsurface。
+    pub(super) fn destroy_subsurfaces_for_parent(&self, parent: litway_protocol::WindowId) {
+        let ids: Vec<_> = self
+            .subsurfaces
+            .lock()
+            .expect("subsurfaces poisoned")
+            .iter()
+            .filter(|(_, subsurface)| subsurface.parent == parent || subsurface.root == parent)
+            .map(|(window, _)| *window)
+            .collect();
+        for window in ids {
+            self.destroy_subsurface(window);
+        }
+    }
+
     /// 销毁一个 popup 并清理协议/输入/叠加层状态。
     pub(super) fn destroy_popup(&self, window: litway_protocol::WindowId) {
+        // popup 上可能挂着 subsurface；先清掉，避免残留叠加层。
+        self.destroy_subsurfaces_for_parent(window);
         self.window_surfaces
             .lock()
             .expect("window surfaces poisoned")
@@ -827,6 +939,75 @@ mod tests {
     }
 
     #[test]
+    fn subsurface_root_tracks_window_geometry_and_nesting() {
+        let registry = Arc::new(AppRegistry::new());
+        let app = registry.add(
+            1,
+            AppConfig {
+                width: 100,
+                height: 50,
+                fps: 60,
+            },
+        );
+        let window = app.add_window(1);
+        window.set_geometry((10, 20, 80, 30));
+        let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
+        let state = CompositorState {
+            registry,
+            owner: None,
+            cmd_tx,
+            default_config: AppConfig::default(),
+            configure_serial: AtomicU32::new(0),
+            session_fps: AtomicU16::new(0),
+            #[cfg(not(target_env = "musl"))]
+            egl: None,
+            surfaces: Mutex::new(Vec::new()),
+            apps: Mutex::new(HashMap::new()),
+            window_surfaces: Mutex::new(HashMap::new()),
+            window_toplevels: Mutex::new(HashMap::new()),
+            window_xdg_surfaces: Mutex::new(HashMap::new()),
+            window_maximized: Mutex::new(HashMap::new()),
+            window_fullscreen: Mutex::new(HashMap::new()),
+            dmabuf_params: Mutex::new(HashMap::new()),
+            dmabuf_slot: AtomicU64::new(1),
+            pointer_focus: Mutex::new(None),
+            keyboard_focus: Mutex::new(None),
+            popups: Mutex::new(HashMap::new()),
+            subsurfaces: Mutex::new(HashMap::new()),
+            popup_resources: Mutex::new(HashMap::new()),
+            subsurface_resources: Mutex::new(HashMap::new()),
+        };
+
+        // toplevel 帧已按 geometry 裁剪，surface 原点在 (-10,-20)。
+        assert_eq!(state.subsurface_root(1), Some((1, (-10, -20))));
+
+        // 嵌套 subsurface 累积父级 position。
+        state.subsurfaces.lock().expect("subsurfaces").insert(
+            2,
+            SubsurfaceRecord {
+                parent: 1,
+                root: 1,
+                position: (5, 6),
+                sync: true,
+            },
+        );
+        assert_eq!(state.subsurface_root(2), Some((1, (-5, -14))));
+
+        // popup 的 position 对应 geometry 左上角，surface 原点要减掉偏移。
+        state.popups.lock().expect("popups").insert(
+            3,
+            super::super::xdg::PopupRecord {
+                parent: 1,
+                root: 1,
+                position: (40, 50),
+                geometry: (4, 6, 30, 20),
+                grabbed: false,
+            },
+        );
+        assert_eq!(state.subsurface_root(3), Some((1, (36, 44))));
+    }
+
+    #[test]
     fn cleanup_removes_surfaces_and_handles_for_missing_apps() {
         let registry = Arc::new(AppRegistry::new());
         registry.add(1, AppConfig::default());
@@ -853,7 +1034,9 @@ mod tests {
             pointer_focus: Mutex::new(None),
             keyboard_focus: Mutex::new(None),
             popups: Mutex::new(HashMap::new()),
+            subsurfaces: Mutex::new(HashMap::new()),
             popup_resources: Mutex::new(HashMap::new()),
+            subsurface_resources: Mutex::new(HashMap::new()),
         };
 
         state.cleanup_missing();

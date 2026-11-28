@@ -22,6 +22,7 @@ pub(super) enum SurfaceRole {
     None,
     Toplevel,
     Popup,
+    Subsurface,
 }
 
 /// 每个 surface 的可变状态。
@@ -227,8 +228,14 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         return;
     }
 
-    // subsurface/裸 surface 仍不发布画面，但都要 release，否则客户端可能
-    // 因为拿不到 buffer 而卡住。
+    // subsurface 同样作为父窗口帧的叠加层参与编码/显示。
+    if state.role == SurfaceRole::Subsurface {
+        commit_subsurface(&state, compositor, &buffer);
+        release_buffer(&buffer);
+        return;
+    }
+
+    // 裸 surface 不发布画面，但也要 release，否则客户端可能拿不到 buffer。
     if state.role != SurfaceRole::Toplevel {
         release_buffer(&buffer);
         return;
@@ -243,12 +250,12 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         return;
     };
 
-    // 有 popup 叠加时不能走 dmabuf 直连，否则编码路径拿不到可合成的 CPU
-    // 像素；等 popup 关闭后的下一帧再恢复零拷贝。
-    let has_popups = state
+    // 有 popup/subsurface 叠加时不能走 dmabuf 直连，否则编码路径拿不到
+    // 可合成的 CPU 像素；等叠加层关闭后的下一帧再恢复零拷贝。
+    let has_overlays = state
         .window
         .and_then(|window| app.window(window))
-        .is_some_and(|window| window.has_popup_overlays());
+        .is_some_and(|window| window.has_overlays());
 
     // P3：dmabuf 直连。开启零拷贝时跳过 CPU 读回，帧里只带 plane fd，
     // wl_buffer 等编码完成后再释放（FrameRelease drop）。
@@ -257,7 +264,7 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         .as_ref()
         .is_some_and(|registry| registry.zero_copy());
     if zero_copy
-        && !has_popups
+        && !has_overlays
         && let Some(descriptor) = buffer
             .data::<Arc<DmabufData>>()
             .and_then(|data| data.descriptor())
@@ -398,6 +405,79 @@ fn commit_popup_surface(
         width,
         height,
         "popup 已合成到父窗口"
+    );
+}
+
+/// subsurface commit：按 set_position 叠加到父 toplevel 的 base 帧上。
+///
+/// 简化实现：sync/desync 都立即生效；位置相对父 surface，换算到父窗口
+/// 可见区域坐标（父窗口帧已按 window geometry 裁剪）。
+fn commit_subsurface(
+    state: &SurfaceState,
+    compositor: &CompositorState,
+    buffer: &wl_buffer::WlBuffer,
+) {
+    let Some(subsurface_window) = state.window else {
+        return;
+    };
+    let record = compositor
+        .subsurfaces
+        .lock()
+        .expect("subsurfaces poisoned")
+        .get(&subsurface_window)
+        .map(|subsurface| (subsurface.parent, subsurface.position));
+    let Some((parent, position)) = record else {
+        tracing::debug!(
+            app = state.app_id,
+            subsurface_window,
+            "subsurface 已销毁，丢弃 commit"
+        );
+        return;
+    };
+    let Some((root, origin)) = compositor.subsurface_root(parent) else {
+        return;
+    };
+    let Some(app) = state
+        .registry
+        .as_ref()
+        .and_then(|registry| registry.get(state.app_id))
+    else {
+        return;
+    };
+    let Some(parent_window) = app.window(root) else {
+        return;
+    };
+
+    let Some((layout, pixels)) = read_buffer_pixels(buffer, compositor) else {
+        tracing::debug!(
+            app = state.app_id,
+            subsurface_window,
+            "subsurface buffer 读回失败"
+        );
+        return;
+    };
+    parent_window.set_subsurface_overlay(
+        subsurface_window,
+        PopupOverlay {
+            position: (origin.0 + position.0, origin.1 + position.1),
+            width: layout.width as u32,
+            height: layout.height as u32,
+            format: layout.format,
+            pixels: pixels.into(),
+        },
+    );
+    if let Some(registry) = &state.registry {
+        registry.bump();
+    }
+    tracing::debug!(
+        app = state.app_id,
+        parent = root,
+        subsurface = subsurface_window,
+        x = origin.0 + position.0,
+        y = origin.1 + position.1,
+        width = layout.width,
+        height = layout.height,
+        "subsurface 已合成到父窗口"
     );
 }
 

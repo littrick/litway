@@ -6,14 +6,18 @@
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
+use std::sync::{Arc, Mutex};
 
 use nix::sys::memfd::{MFdFlags, memfd_create};
 use wayland_server::protocol::{
     wl_keyboard, wl_pointer, wl_seat, wl_subcompositor, wl_subsurface, wl_touch,
 };
-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New};
+use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
-use super::state::CompositorState;
+use litway_protocol::WindowId;
+
+use super::state::{CompositorState, SubsurfaceRecord};
+use super::surface::{SurfaceRole, SurfaceState, set_role, set_window};
 
 pub(super) fn create_globals(handle: &DisplayHandle) {
     handle.create_global::<CompositorState, wl_seat::WlSeat, ()>(5, ());
@@ -155,9 +159,14 @@ impl GlobalDispatch<wl_subcompositor::WlSubcompositor, ()> for CompositorState {
     }
 }
 
+/// wl_subsurface 对象保存的上下文。
+pub(super) struct SubsurfaceState {
+    pub window: WindowId,
+}
+
 impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for CompositorState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
         _resource: &wl_subcompositor::WlSubcompositor,
         request: wl_subcompositor::Request,
@@ -165,21 +174,99 @@ impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for CompositorState {
         _handle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let wl_subcompositor::Request::GetSubsurface { id, .. } = request {
-            data_init.init(id, ());
+        if let wl_subcompositor::Request::GetSubsurface {
+            id,
+            surface,
+            parent,
+        } = request
+        {
+            let parent_window = parent
+                .data::<Arc<Mutex<SurfaceState>>>()
+                .and_then(|state| state.lock().expect("surface poisoned").window);
+            let window = state.registry.alloc_window_id();
+            let root = parent_window
+                .and_then(|parent| state.subsurface_root(parent).map(|(root, _)| root))
+                .or(parent_window)
+                .unwrap_or(0);
+            set_role(&surface, SurfaceRole::Subsurface);
+            set_window(&surface, window);
+            // 即使父 surface 还没有窗口（测试/未映射 surface），也必须
+            // 初始化 wl_subsurface 对象，否则 libwayland 会视为协议错误。
+            if let Some(parent_window) = parent_window {
+                state
+                    .subsurfaces
+                    .lock()
+                    .expect("subsurfaces poisoned")
+                    .insert(
+                        window,
+                        SubsurfaceRecord {
+                            parent: parent_window,
+                            root,
+                            position: (0, 0),
+                            sync: true,
+                        },
+                    );
+            } else {
+                tracing::warn!("get_subsurface 的父 surface 尚未关联窗口");
+            }
+            let resource = data_init.init(id, SubsurfaceState { window });
+            state
+                .subsurface_resources
+                .lock()
+                .expect("subsurface resources poisoned")
+                .insert(window, resource);
+            tracing::debug!(window, parent = ?parent_window, root, "wl_subsurface 已关联父窗口");
         }
     }
 }
 
-impl Dispatch<wl_subsurface::WlSubsurface, ()> for CompositorState {
+impl Dispatch<wl_subsurface::WlSubsurface, SubsurfaceState> for CompositorState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
         _resource: &wl_subsurface::WlSubsurface,
-        _request: wl_subsurface::Request,
-        _data: &(),
+        request: wl_subsurface::Request,
+        data: &SubsurfaceState,
         _handle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        match request {
+            wl_subsurface::Request::SetPosition { x, y } => {
+                if let Some(subsurface) = state
+                    .subsurfaces
+                    .lock()
+                    .expect("subsurfaces poisoned")
+                    .get_mut(&data.window)
+                {
+                    subsurface.position = (x, y);
+                }
+            }
+            wl_subsurface::Request::SetSync => {
+                if let Some(subsurface) = state
+                    .subsurfaces
+                    .lock()
+                    .expect("subsurfaces poisoned")
+                    .get_mut(&data.window)
+                {
+                    subsurface.sync = true;
+                }
+            }
+            wl_subsurface::Request::SetDesync => {
+                if let Some(subsurface) = state
+                    .subsurfaces
+                    .lock()
+                    .expect("subsurfaces poisoned")
+                    .get_mut(&data.window)
+                {
+                    subsurface.sync = false;
+                }
+            }
+            // 叠放顺序暂按创建顺序；popup/subsurface 的常见用法不依赖显式
+            // place_above/below。
+            wl_subsurface::Request::PlaceAbove { .. }
+            | wl_subsurface::Request::PlaceBelow { .. } => {}
+            wl_subsurface::Request::Destroy => state.destroy_subsurface(data.window),
+            _ => {}
+        }
     }
 }

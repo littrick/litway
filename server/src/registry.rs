@@ -231,6 +231,8 @@ pub struct WindowState {
     base: ArcSwapOption<Frame>,
     /// 当前叠加在父窗口上的 popup；按 WindowId 排序，后创建的显示在上层。
     popup_overlays: Mutex<BTreeMap<WindowId, PopupOverlay>>,
+    /// 当前叠加在父窗口上的 wl_subsurface；绘制在 popup 下方。
+    subsurface_overlays: Mutex<BTreeMap<WindowId, PopupOverlay>>,
     /// popup 的父窗口；toplevel 为 None。
     pub parent: Option<WindowId>,
     /// popup 相对父窗口左上角的坐标。
@@ -266,6 +268,7 @@ impl WindowState {
             latest: ArcSwapOption::empty(),
             base: ArcSwapOption::empty(),
             popup_overlays: Mutex::new(BTreeMap::new()),
+            subsurface_overlays: Mutex::new(BTreeMap::new()),
             parent,
             position,
             kind,
@@ -287,7 +290,11 @@ impl WindowState {
         *self.geometry.lock().expect("window geometry poisoned") = geometry;
     }
 
-    /// 当前是否有 popup 叠加在窗口上。
+    /// 当前是否有 popup 或 subsurface 叠加在窗口上。
+    pub fn has_overlays(&self) -> bool {
+        self.has_popup_overlays() || self.has_subsurface_overlays()
+    }
+
     pub fn has_popup_overlays(&self) -> bool {
         !self
             .popup_overlays
@@ -296,9 +303,18 @@ impl WindowState {
             .is_empty()
     }
 
-    /// 发布父窗口的基础画面；存在 popup 时立刻合成出新帧。
+    pub fn has_subsurface_overlays(&self) -> bool {
+        !self
+            .subsurface_overlays
+            .lock()
+            .expect("subsurface overlays poisoned")
+            .is_empty()
+    }
+
+    /// 发布父窗口的基础画面；存在叠加层时立刻合成出新帧。
     ///
-    /// `base` 保留未叠加的像素，popup 关闭时无需等待 APP 重绘即可恢复。
+    /// `base` 保留未叠加的像素，popup/subsurface 关闭时无需等待 APP
+    /// 重绘即可恢复。
     pub fn publish_frame(&self, frame: Arc<Frame>) {
         self.base.store(Some(frame));
         self.recompose(false);
@@ -327,19 +343,52 @@ impl WindowState {
         removed
     }
 
-    /// 用 base + popup 叠加层重建 `latest`。
+    /// 更新一个 subsurface 叠加层并重新合成父窗口画面。
+    pub fn set_subsurface_overlay(&self, subsurface: WindowId, overlay: PopupOverlay) {
+        self.subsurface_overlays
+            .lock()
+            .expect("subsurface overlays poisoned")
+            .insert(subsurface, overlay);
+        self.recompose(true);
+    }
+
+    /// 移除 subsurface 叠加层；返回是否确有此层。
+    pub fn remove_subsurface_overlay(&self, subsurface: WindowId) -> bool {
+        let removed = self
+            .subsurface_overlays
+            .lock()
+            .expect("subsurface overlays poisoned")
+            .remove(&subsurface)
+            .is_some();
+        if removed {
+            self.recompose(true);
+        }
+        removed
+    }
+
+    /// 用 base + 叠加层重建 `latest`。
     ///
-    /// `force` 为 true 时即使没有 popup 也生成新 serial，让 writer 把
-    /// “去掉 popup 后的画面”重新发给 client。
+    /// `force` 为 true 时即使没有叠加层也生成新 serial，让 writer 把
+    /// “去掉叠加层后的画面”重新发给 client。
     fn recompose(&self, force: bool) {
         let Some(base) = self.base.load_full() else {
             return;
         };
-        let overlays = self
-            .popup_overlays
+        // subsurface 在 popup 下方；同一类内按 WindowId（创建顺序）叠放。
+        let mut overlays: Vec<PopupOverlay> = self
+            .subsurface_overlays
             .lock()
-            .expect("popup overlays poisoned")
-            .clone();
+            .expect("subsurface overlays poisoned")
+            .values()
+            .cloned()
+            .collect();
+        overlays.extend(
+            self.popup_overlays
+                .lock()
+                .expect("popup overlays poisoned")
+                .values()
+                .cloned(),
+        );
 
         if overlays.is_empty() {
             if force && base.dmabuf.is_none() {
@@ -355,7 +404,7 @@ impl WindowState {
             return;
         }
 
-        // dmabuf 基础帧无法在 CPU 上叠加；等下一次 CPU 发布后再显示 popup。
+        // dmabuf 基础帧无法在 CPU 上叠加；等下一次 CPU 发布后再显示叠加层。
         if base.pixels.is_empty() {
             self.latest.store(Some(base));
             return;
@@ -417,7 +466,7 @@ impl WindowState {
 }
 
 /// 把 popup 叠加层合成到父窗口像素上；基础帧布局非法时返回 `None`。
-fn compose_overlays(base: &Frame, overlays: &BTreeMap<WindowId, PopupOverlay>) -> Option<Vec<u8>> {
+fn compose_overlays(base: &Frame, overlays: &[PopupOverlay]) -> Option<Vec<u8>> {
     let width = base.meta.width as usize;
     let height = base.meta.height as usize;
     let expected = width.checked_mul(height)?.checked_mul(4)?;
@@ -425,7 +474,7 @@ fn compose_overlays(base: &Frame, overlays: &BTreeMap<WindowId, PopupOverlay>) -
         return None;
     }
     let mut pixels = base.pixels.to_vec();
-    for overlay in overlays.values() {
+    for overlay in overlays {
         blend_overlay(&mut pixels, width, height, base.meta.format, overlay);
     }
     Some(pixels)
@@ -1246,6 +1295,44 @@ mod tests {
             &composited.pixels[(2 * 4 + 3) * 4..(2 * 4 + 4) * 4],
             &[0, 0, 0, 255]
         );
+    }
+
+    #[test]
+    fn subsurface_overlay_composites_and_restores() {
+        let registry = AppRegistry::new();
+        let app = registry.add(
+            1,
+            AppConfig {
+                width: 2,
+                height: 2,
+                fps: 60,
+            },
+        );
+        let window = app.add_window(9);
+        let base = vec![0u8, 0, 0, 255].repeat(4);
+        let base_serial = window.next_serial();
+        window.publish_frame(Arc::new(Frame::cpu(
+            frame_meta(2, 2, PixelFormat::Xrgb8888, base_serial),
+            base.clone().into(),
+        )));
+
+        window.set_subsurface_overlay(
+            200,
+            PopupOverlay {
+                position: (0, 1),
+                width: 1,
+                height: 1,
+                format: PixelFormat::Argb8888,
+                pixels: Arc::from(vec![0u8, 255, 0, 255]),
+            },
+        );
+        let composited = window.latest.load_full().expect("composited");
+        assert_eq!(&composited.pixels[8..12], &[0, 255, 0, 255]);
+        assert_eq!(&composited.pixels[0..4], &base[0..4]);
+
+        assert!(window.remove_subsurface_overlay(200));
+        let restored = window.latest.load_full().expect("restored");
+        assert_eq!(&restored.pixels[..], &base[..]);
     }
 
     #[test]

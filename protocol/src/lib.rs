@@ -694,6 +694,8 @@ pub enum CtlReq {
         maximized: bool,
         fullscreen: bool,
     },
+    /// 模拟 client 本地剪贴板变化（仅测试/远程控制）。
+    ClipboardSet { mime: String, data: Vec<u8> },
     /// 向某个窗口注入一次鼠标移动（仅测试/远程控制，用于 hover 行为验证）。
     PointerMotion {
         window: WindowId,

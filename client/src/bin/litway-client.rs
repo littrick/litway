@@ -126,6 +126,9 @@ enum Command {
         fullscreen: bool,
     },
 
+    /// Simulate a local clipboard change (testing/remote control).
+    ClipboardSet { text: String },
+
     /// Inject a pointer move into a window (testing/remote control, e.g. hover).
     PointerMove {
         window: u64,
@@ -1304,6 +1307,17 @@ async fn async_main() -> anyhow::Result<()> {
                     window: *window,
                     maximized: *maximized,
                     fullscreen: *fullscreen,
+                },
+            )
+            .await?;
+            print_res(res)?;
+        }
+        Command::ClipboardSet { text } => {
+            let res = control::request(
+                &query_control,
+                CtlReq::ClipboardSet {
+                    mime: "text/plain;charset=utf-8".to_string(),
+                    data: text.as_bytes().to_vec(),
                 },
             )
             .await?;

@@ -74,6 +74,7 @@ async fn app_stdio_is_relayed_both_ways() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: None,
+            encode: None,
         },
     )
     .await

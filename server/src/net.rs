@@ -159,6 +159,12 @@ pub fn parse_listen(value: &str) -> ListenTarget {
     }
 }
 
+/// 会话是否跳过编码：client 的显式 `encode` 优先；缺省时本地 unix
+/// socket 不编码，TCP 编码。
+fn session_raw_only(local: bool, client_encode: Option<bool>) -> bool {
+    client_encode.map(|encode| !encode).unwrap_or(local)
+}
+
 /// 启动 TCP accept 循环。
 pub async fn serve(
     listener: TcpListener,
@@ -174,7 +180,6 @@ pub async fn serve(
             stream,
             format!("tcp {addr}"),
             false,
-            false,
             registry.clone(),
             token.clone(),
             cmd_tx.clone(),
@@ -185,15 +190,14 @@ pub async fn serve(
 
 /// 启动本地 unix socket accept 循环。
 ///
-/// 本地连接默认走“不编码”路径；`local_encode` 为 true 时强制编码
-/// （用于 raw 与 encode 的对比测试）。
+/// 本地连接默认走“不编码”路径；client 在 Hello 里显式 `encode` 时以
+/// client 的意愿为准。
 pub async fn serve_unix(
     listener: UnixListener,
     registry: Arc<AppRegistry>,
     token: Option<String>,
     cmd_tx: Sender<CompositorCmd>,
     sessions: Option<Arc<SessionManager>>,
-    local_encode: bool,
 ) -> io::Result<()> {
     loop {
         let (stream, _addr) = listener.accept().await?;
@@ -201,7 +205,6 @@ pub async fn serve_unix(
             stream,
             "unix".to_string(),
             true,
-            !local_encode,
             registry.clone(),
             token.clone(),
             cmd_tx.clone(),
@@ -210,12 +213,11 @@ pub async fn serve_unix(
     }
 }
 
-/// 为一条连接起任务；`local` 表示本地 unix socket，`raw_only` 表示跳过编码。
+/// 为一条连接起任务；`local` 表示本地 unix socket，仅用于决定默认编码。
 fn spawn_session<S>(
     stream: S,
     peer: String,
     local: bool,
-    raw_only: bool,
     registry: Arc<AppRegistry>,
     token: Option<String>,
     cmd_tx: Sender<CompositorCmd>,
@@ -233,7 +235,6 @@ fn spawn_session<S>(
             cmd_tx,
             sessions,
             local,
-            raw_only,
         )
         .await;
         if let Some(stream) = registry.trace_stream() {
@@ -253,7 +254,6 @@ async fn handle_connection<S>(
     cmd_tx: Sender<CompositorCmd>,
     sessions: Option<Arc<SessionManager>>,
     local: bool,
-    raw_only: bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -281,6 +281,7 @@ where
     let Ok(ClientMsg::Hello {
         version,
         token: client_token,
+        encode: client_encode,
     }) = decode_control::<ClientMsg>(&hello.body)
     else {
         send_error(
@@ -332,7 +333,15 @@ where
             .map_err(io_err)?;
     }
 
-    tracing::info!(apps = registry.len(), local, "客户端握手成功");
+    // client 显式指定 encode 时优先，否则本地 socket 默认 raw、TCP 默认编码。
+    let raw_only = session_raw_only(local, client_encode);
+    tracing::info!(
+        apps = registry.len(),
+        local,
+        client_encode,
+        raw_only,
+        "客户端握手成功"
+    );
     let epoch_rx = registry.subscribe();
 
     let (read_half, write_half) = tokio::io::split(stream);
@@ -2483,6 +2492,17 @@ mod tests {
             parse_listen("unix:/tmp/litway-client.sock"),
             ListenTarget::Unix(std::path::PathBuf::from("/tmp/litway-client.sock"))
         );
+    }
+
+    /// client 显式 `encode` 覆盖传输默认：unix 默认 raw，TCP 默认编码。
+    #[test]
+    fn client_encode_overrides_transport_default() {
+        assert!(session_raw_only(true, None), "unix 默认不编码");
+        assert!(!session_raw_only(false, None), "TCP 默认编码");
+        assert!(!session_raw_only(true, Some(true)), "client 要求编码");
+        assert!(session_raw_only(true, Some(false)), "client 要求 raw");
+        assert!(!session_raw_only(false, Some(true)));
+        assert!(session_raw_only(false, Some(false)));
     }
 
     #[test]

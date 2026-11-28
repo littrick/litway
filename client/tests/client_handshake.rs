@@ -13,8 +13,12 @@ async fn client_completes_hello_welcome() {
         let framed = read_framed(&mut stream, MAX_FRAME_BYTES).await.unwrap();
         let msg: ClientMsg = decode_control(&framed.body).unwrap();
         match msg {
-            ClientMsg::Hello { version, .. } => {
+            ClientMsg::Hello {
+                version, encode, ..
+            } => {
                 assert_eq!(version, PROTOCOL_VERSION);
+                // client 的 --encode 必须原样带到握手。
+                assert_eq!(encode, Some(true));
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -28,7 +32,9 @@ async fn client_completes_hello_welcome() {
         .unwrap();
     });
 
-    let _stream = connect(&addr.to_string(), None).await.unwrap();
+    let _stream = connect(&addr.to_string(), None, Some(true))
+        .await
+        .unwrap();
     server.await.unwrap();
 }
 
@@ -51,7 +57,7 @@ async fn client_surfaces_server_error() {
         .unwrap();
     });
 
-    let error = connect(&addr.to_string(), Some("wrong".into()))
+    let error = connect(&addr.to_string(), Some("wrong".into()), None)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("Unauthorized"));

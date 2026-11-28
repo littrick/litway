@@ -107,6 +107,7 @@ async fn tcp_handshake_snapshot_and_control() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: None,
+            encode: None,
         },
     )
     .await
@@ -221,6 +222,7 @@ async fn tcp_rejects_bad_version_and_token() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION + 1,
             token: None,
+            encode: None,
         },
     )
     .await
@@ -240,6 +242,7 @@ async fn tcp_rejects_bad_version_and_token() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: Some("wrong".into()),
+            encode: None,
         },
     )
     .await
@@ -259,6 +262,7 @@ async fn tcp_rejects_bad_version_and_token() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: Some("secret".into()),
+            encode: None,
         },
     )
     .await

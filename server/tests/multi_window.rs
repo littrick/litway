@@ -59,6 +59,7 @@ async fn two_windows_are_sent_independently() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: None,
+            encode: None,
         },
     )
     .await
@@ -118,6 +119,7 @@ async fn window_config_and_resize_roundtrip() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: None,
+            encode: None,
         },
     )
     .await

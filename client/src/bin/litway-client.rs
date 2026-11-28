@@ -82,6 +82,11 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         fps: u16,
 
+        /// 是否请求 server 编码本会话：缺省按传输决定（unix socket 不编码，
+        /// TCP 编码）；显式 `--encode false/true` 覆盖默认。
+        #[arg(long, value_name = "true|false")]
+        encode: Option<bool>,
+
         /// 在 server 沙盒内启动的命令；放在 `--` 之后。
         #[arg(last = true, num_args = 0..)]
         command: Vec<String>,
@@ -483,6 +488,7 @@ async fn run_network(
     launch: bool,
     audio: AudioMode,
     fps: u16,
+    encode: Option<bool>,
 ) -> anyhow::Result<()> {
     let result = run_network_loop(
         connect,
@@ -493,6 +499,7 @@ async fn run_network(
         launch,
         audio,
         fps,
+        encode,
     )
     .await;
     if !state.launch_exited() {
@@ -517,13 +524,14 @@ async fn run_network_loop(
     launch: bool,
     audio: AudioMode,
     fps: u16,
+    encode: Option<bool>,
 ) -> anyhow::Result<()> {
     if fps > 240 {
         bail!("--fps must be 0..=240");
     }
     state.set_fps_cap(fps);
     state.set_process_path(command.first().cloned());
-    let stream = litway_client::net::connect(connect, token).await?;
+    let stream = litway_client::net::connect(connect, token, encode).await?;
 
     // 交互式终端才启用 PTY；管道/重定向/--no-launch 保持原样。
     let terminal = if launch { RawTerminal::enable() } else { None };
@@ -1116,6 +1124,7 @@ fn spawn_network_thread(
     launch: bool,
     audio: AudioMode,
     fps: u16,
+    encode: Option<bool>,
 ) -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("litway-client-net".into())
@@ -1139,6 +1148,7 @@ fn spawn_network_thread(
                 launch,
                 audio,
                 fps,
+                encode,
             )) {
                 tracing::error!(%error, "client 网络循环退出");
             }
@@ -1206,6 +1216,7 @@ async fn async_main() -> anyhow::Result<()> {
             titlebar,
             audio,
             fps,
+            encode,
             command,
         } => {
             let gui = !*headless;
@@ -1216,6 +1227,7 @@ async fn async_main() -> anyhow::Result<()> {
                 titlebar = *titlebar,
                 audio = ?audio,
                 fps = *fps,
+                encode = ?encode,
                 command = ?command,
                 control = ?run_control,
                 "litway-client run"
@@ -1232,6 +1244,7 @@ async fn async_main() -> anyhow::Result<()> {
                     !*no_launch,
                     *audio,
                     *fps,
+                    *encode,
                 )?;
                 return litway_client::ui::run(state, !*no_launch, *titlebar);
             }
@@ -1246,6 +1259,7 @@ async fn async_main() -> anyhow::Result<()> {
                 !*no_launch,
                 *audio,
                 *fps,
+                *encode,
             )
             .await?;
         }

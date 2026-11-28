@@ -73,6 +73,7 @@ async fn ctrl_c_is_delivered_to_app_process_group() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: None,
+            encode: None,
         },
     )
     .await

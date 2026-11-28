@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 /// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent；
 /// v28：新增 CursorShape（wp_cursor_shape_v1 的标准化光标形状）；
 /// v29：新增 IME 状态与 preedit/commit/delete 消息。
-pub const PROTOCOL_VERSION: u16 = 30;
+pub const PROTOCOL_VERSION: u16 = 31;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -155,6 +155,10 @@ pub enum ClientMsg {
     Hello {
         version: u16,
         token: Option<String>,
+        /// 是否请求 server 编码本会话的视频/音频；`None` 由 server 按传输
+        /// 类型决定（本地 unix socket 不编码，TCP 编码）。
+        #[serde(default)]
+        encode: Option<bool>,
     },
     /// 在 server 的 client 沙盒里启动一个 APP。
     ///

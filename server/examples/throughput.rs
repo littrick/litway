@@ -127,6 +127,7 @@ async fn bench_case(width: u32, height: u32, fps: u16, seconds: f64) -> anyhow::
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: None,
+            encode: None,
         },
     )
     .await?;

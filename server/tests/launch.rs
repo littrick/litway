@@ -66,6 +66,7 @@ async fn launch_spawns_command_and_acknowledges() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: None,
+            encode: None,
         },
     )
     .await
@@ -132,6 +133,7 @@ async fn launch_is_rejected_when_disabled() {
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token: None,
+            encode: None,
         },
     )
     .await

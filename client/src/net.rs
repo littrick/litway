@@ -32,6 +32,7 @@ use litway_protocol::{
 /// client ↔ server 传输：TCP，或本地 unix socket（`unix:/path`）。
 ///
 /// 本地 unix socket 不经过网络，server 会跳过视频/音频编码。
+#[derive(Debug)]
 pub enum Transport {
     Tcp(TcpStream),
     #[cfg(unix)]
@@ -90,7 +91,13 @@ impl AsyncWrite for Transport {
 }
 
 /// 连接 server 并完成 Hello/Welcome；返回已握手的传输。
-pub async fn connect(addr: &str, token: Option<String>) -> anyhow::Result<Transport> {
+///
+/// `encode` 为 `None` 时由 server 按传输类型决定（unix 不编码、TCP 编码）。
+pub async fn connect(
+    addr: &str,
+    token: Option<String>,
+    encode: Option<bool>,
+) -> anyhow::Result<Transport> {
     let mut stream = if let Some(path) = addr.strip_prefix("unix:") {
         #[cfg(unix)]
         {
@@ -120,6 +127,7 @@ pub async fn connect(addr: &str, token: Option<String>) -> anyhow::Result<Transp
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token,
+            encode,
         },
     )
     .await

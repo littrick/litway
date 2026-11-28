@@ -95,6 +95,12 @@ pub(super) struct CompositorState {
     pub text_inputs: Mutex<Vec<super::text_input::TextInputHandle>>,
     /// root window → 当前启用的 text_input，用于接收本地 IME 事件。
     pub ime_targets: Mutex<HashMap<litway_protocol::WindowId, super::text_input::TextInputHandle>>,
+    /// app → wl_data_device（剪贴板）。
+    pub data_devices: Mutex<HashMap<AppId, wayland_server::protocol::wl_data_device::WlDataDevice>>,
+    /// app → 已同步过的剪贴板版本号，避免重复下发 selection。
+    pub clipboard_synced: Mutex<HashMap<AppId, u64>>,
+    /// Wayland display handle；服务端主动创建 wl_data_offer 等对象时需要。
+    pub display_handle: wayland_server::DisplayHandle,
 }
 
 /// 编码耗时的采样间隔；1ms tick 不必每次都加锁读滑动均值。
@@ -261,6 +267,7 @@ impl CompositorState {
     pub(super) fn apply_cmd(&self, cmd: CompositorCmd) {
         match cmd {
             CompositorCmd::ApplyConfig(app) => self.apply_config(app),
+            CompositorCmd::ClipboardChanged => self.sync_clipboard_to_all(),
             CompositorCmd::SetSessionFps { fps } => {
                 self.session_fps.store(fps, Ordering::Relaxed);
                 let updated = self.registry.set_session_fps(self.owner, fps);
@@ -545,10 +552,29 @@ impl CompositorState {
             drop(apps);
 
             super::text_input::update_focus(self, old, Some((app_id, surface)));
+            // 新获得焦点的 app 需要收到当前剪贴板 selection。
+            super::data_device::sync_clipboard_to_app(self, app_id);
         }
         let apps = self.apps.lock().expect("app handles poisoned");
         let keyboard = apps.get(&app_id)?.keyboard.clone()?;
         Some((app_id, keyboard))
+    }
+
+    /// 剪贴板变化后，把当前 selection 同步给所有已绑定 data device 的 app。
+    ///
+    /// 不限于焦点 app：`wl-paste` 这类没有窗口的工具也要能拿到 selection。
+    /// 每个 app 按剪贴板版本号去重，重复命令不会重复发 offer。
+    fn sync_clipboard_to_all(&self) {
+        let apps: Vec<AppId> = self
+            .data_devices
+            .lock()
+            .expect("data devices poisoned")
+            .keys()
+            .copied()
+            .collect();
+        for app_id in apps {
+            super::data_device::sync_clipboard_to_app(self, app_id);
+        }
     }
 
     fn key_event(
@@ -1000,6 +1026,14 @@ impl CompositorState {
             .lock()
             .expect("ime targets poisoned")
             .retain(|_, handle| self.registry.get(handle.app_id).is_some());
+        self.data_devices
+            .lock()
+            .expect("data devices poisoned")
+            .retain(|_, device| device.is_alive());
+        self.clipboard_synced
+            .lock()
+            .expect("clipboard synced poisoned")
+            .retain(|app, _| self.registry.get(*app).is_some());
     }
 
     /// 按每个 app 的 fps 发布 pending 帧并发送 frame callback。
@@ -1121,6 +1155,15 @@ impl ClientData for AppClientData {
 mod tests {
     use super::*;
 
+    /// 测试用的 DisplayHandle；Display 被 forget，避免测试期间关闭 socket。
+    fn test_display_handle() -> wayland_server::DisplayHandle {
+        let display =
+            wayland_server::Display::<CompositorState>::new().expect("test display");
+        let handle = display.handle();
+        std::mem::forget(display);
+        handle
+    }
+
     #[test]
     fn callback_interval_only_slows_down() {
         let configured = Duration::from_millis(33);
@@ -1228,6 +1271,9 @@ mod tests {
             subsurface_resources: Mutex::new(HashMap::new()),
             text_inputs: Mutex::new(Vec::new()),
             ime_targets: Mutex::new(HashMap::new()),
+            data_devices: Mutex::new(HashMap::new()),
+            clipboard_synced: Mutex::new(HashMap::new()),
+            display_handle: test_display_handle(),
         };
 
         // toplevel 帧已按 geometry 裁剪，surface 原点在 (-10,-20)。
@@ -1291,6 +1337,9 @@ mod tests {
             subsurface_resources: Mutex::new(HashMap::new()),
             text_inputs: Mutex::new(Vec::new()),
             ime_targets: Mutex::new(HashMap::new()),
+            data_devices: Mutex::new(HashMap::new()),
+            clipboard_synced: Mutex::new(HashMap::new()),
+            display_handle: test_display_handle(),
         };
 
         state.cleanup_missing();

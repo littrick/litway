@@ -35,6 +35,19 @@ pub const SOFTWARE_VIDEO_MAX: (u32, u32) = (1920, 1080);
 // registry 引用。
 pub use litway_protocol::{AppConfig, AppMeta};
 
+/// 全 app 共享的剪贴板内容。
+///
+/// 当前只缓存文本：server 在 app `set_selection` 后主动把内容读出来，这样
+/// source app 退出后仍能服务其他 app / client。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardContent {
+    /// 内容的首选 mime（文本）。
+    pub mime: String,
+    pub data: Vec<u8>,
+    /// 内容来源 app；`None` 表示 selection 已被清空。
+    pub owner: Option<AppId>,
+}
+
 /// 编码完成后才释放 `wl_buffer` 的守卫；client 可以继续复用输入 buffer
 /// 之前必须看到 release 事件。
 pub struct FrameRelease(wayland_server::protocol::wl_buffer::WlBuffer);
@@ -381,9 +394,11 @@ impl WindowState {
             .expect("window title poisoned")
             .as_deref()
             .is_none_or(str::is_empty);
+        // Chromium 的辅助窗口显式设 min size 1x1；0 表示“无约束”，普通窗口
+        // 没设过 min size 时也是 0，不能当成辅助窗口。
         no_title
-            && min_width <= 1
-            && min_height <= 1
+            && min_width == 1
+            && min_height == 1
             && self.toplevel_parent().is_none()
     }
 
@@ -844,6 +859,10 @@ pub struct AppRegistry {
     trace_stream: Mutex<Option<TraceStreamHandle>>,
     /// server 环境快照；握手后发给 client 显示在 HUD。
     server_env: Mutex<Option<ServerEnv>>,
+    /// 当前 selection 内容（全 app 共享）。
+    clipboard: Mutex<Option<ClipboardContent>>,
+    /// 剪贴板版本号；每次内容变化递增，用于去重/后续 client 同步。
+    clipboard_serial: AtomicU64,
 }
 
 impl AppRegistry {
@@ -861,6 +880,54 @@ impl AppRegistry {
             zero_copy: AtomicU8::new(0),
             trace_stream: Mutex::new(None),
             server_env: Mutex::new(None),
+            clipboard: Mutex::new(None),
+            clipboard_serial: AtomicU64::new(0),
+        }
+    }
+
+    /// 记录新的 selection 内容，返回新的版本号。
+    pub fn set_clipboard_content(
+        &self,
+        owner: Option<AppId>,
+        mime: String,
+        data: Vec<u8>,
+    ) -> u64 {
+        *self.clipboard.lock().expect("clipboard poisoned") = Some(ClipboardContent {
+            mime,
+            data,
+            owner,
+        });
+        self.clipboard_serial.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 清空 selection（app 主动 `set_selection(null)`）。
+    pub fn clear_clipboard(&self) -> u64 {
+        *self.clipboard.lock().expect("clipboard poisoned") = None;
+        self.clipboard_serial.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn clipboard_content(&self) -> Option<ClipboardContent> {
+        self.clipboard.lock().expect("clipboard poisoned").clone()
+    }
+
+    pub fn clipboard_serial(&self) -> u64 {
+        self.clipboard_serial.load(Ordering::SeqCst)
+    }
+
+    /// 剪贴板变化后唤醒各 app 的 compositor 线程刷新 selection。
+    ///
+    /// 同一 compositor 线程可能承载多个 app（多个连接共享一个 calloop
+    /// sender），接收侧会按版本号去重。
+    pub fn notify_clipboard_changed(&self) {
+        let senders: Vec<calloop::channel::Sender<CompositorCmd>> = self
+            .apps
+            .read()
+            .expect("apps poisoned")
+            .values()
+            .filter_map(|app| app.cmd_tx.clone())
+            .collect();
+        for sender in senders {
+            let _ = sender.send(CompositorCmd::ClipboardChanged);
         }
     }
 
@@ -1257,6 +1324,42 @@ impl Default for AppRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_candidate_requires_min_size_1x1() {
+        let registry = AppRegistry::new();
+        let app = registry.add(1, AppConfig::default());
+        let window = app.add_window(1);
+        // 没设过 min size（0,0）的普通窗口不能被当成辅助窗口。
+        assert!(!window.is_auxiliary_candidate());
+        window.set_min_size(1, 1);
+        assert!(window.is_auxiliary_candidate());
+        *window.title.lock().expect("title") = Some("标题".into());
+        assert!(!window.is_auxiliary_candidate());
+    }
+
+    #[test]
+    fn clipboard_content_and_serial() {
+        let registry = AppRegistry::new();
+        assert!(registry.clipboard_content().is_none());
+        assert_eq!(registry.clipboard_serial(), 0);
+
+        let serial = registry.set_clipboard_content(
+            Some(1),
+            "text/plain;charset=utf-8".to_string(),
+            "hello".as_bytes().to_vec(),
+        );
+        assert_eq!(serial, 1);
+        let content = registry.clipboard_content().expect("clipboard content");
+        assert_eq!(content.mime, "text/plain;charset=utf-8");
+        assert_eq!(content.data, b"hello");
+        assert_eq!(content.owner, Some(1));
+
+        // 清空后版本号继续递增。
+        assert_eq!(registry.clear_clipboard(), 2);
+        assert!(registry.clipboard_content().is_none());
+        assert_eq!(registry.clipboard_serial(), 2);
+    }
 
     #[test]
     fn software_video_caps_output_dimensions() {

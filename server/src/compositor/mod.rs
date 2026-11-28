@@ -4,6 +4,7 @@
 //! `wayland-server` display, client registration and disconnect cleanup. The
 //! actual globals (compositor/shm/xdg-shell) are added in later tasks.
 
+mod data_device;
 mod dmabuf;
 mod output;
 pub mod relay;
@@ -105,6 +106,8 @@ pub enum CompositorCmd {
     CloseWindow { window: litway_protocol::WindowId },
     /// client 指定的 session 帧率上限；应用到已有窗口与后续新窗口。
     SetSessionFps { fps: u16 },
+    /// 剪贴板内容变化；各 compositor 刷新当前焦点 app 的 selection。
+    ClipboardChanged,
 }
 
 /// Handle to the Wayland thread. Dropping it stops the event loop and joins.
@@ -334,6 +337,7 @@ fn init(
     }
     output::create_globals(&display_handle);
     seat::create_globals(&display_handle);
+    data_device::create_globals(&display_handle);
     xdg::create_globals(&display_handle);
 
     // Duplicate the fds for calloop; the originals stay owned by `LoopData`.
@@ -420,6 +424,9 @@ fn init(
             subsurface_resources: Mutex::new(HashMap::new()),
             text_inputs: Mutex::new(Vec::new()),
             ime_targets: Mutex::new(HashMap::new()),
+            data_devices: Mutex::new(HashMap::new()),
+            clipboard_synced: Mutex::new(HashMap::new()),
+            display_handle: display_handle.clone(),
         },
         display_handle,
         listener,

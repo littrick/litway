@@ -109,6 +109,9 @@ pub(crate) fn audio_runtime_dir() -> Option<PathBuf> {
 fn apply_env(command: &mut tokio::process::Command, spec: &SandboxSpec) {
     let wayland_socket = spec.runtime_dir.join(&spec.wayland_display);
     command.env("WAYLAND_DISPLAY", wayland_socket);
+    // Chromium/Electron 只用 XDG_SESSION_TYPE 判断是否走 Wayland；
+    // 仅设置 WAYLAND_DISPLAY 时它们仍会选 X11。
+    command.env("XDG_SESSION_TYPE", "wayland");
     // 固定 PATH，保证 APP 能找到系统命令；其余变量沿用 server 环境。
     command.env("PATH", APP_PATH);
     for (key, value) in &spec.env {
@@ -198,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_env_only_overrides_wayland_and_path() {
+    fn apply_env_only_overrides_wayland_session_and_path() {
         let spec = SandboxSpec {
             runtime_dir: PathBuf::from("/run/user/1000/clients/3"),
             wayland_display: "wayland-0".into(),
@@ -212,12 +215,16 @@ mod tests {
             .get_envs()
             .map(|(key, value)| (key.to_owned(), value.map(|value| value.to_owned())))
             .collect();
-        assert_eq!(envs.len(), 3);
+        assert_eq!(envs.len(), 4);
         assert_eq!(
             envs.get(std::ffi::OsStr::new("WAYLAND_DISPLAY")),
             Some(&Some(std::ffi::OsString::from(
                 "/run/user/1000/clients/3/wayland-0"
             )))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("XDG_SESSION_TYPE")),
+            Some(&Some(std::ffi::OsString::from("wayland")))
         );
         assert_eq!(
             envs.get(std::ffi::OsStr::new("PATH")),
@@ -232,7 +239,6 @@ mod tests {
             "TMPDIR",
             "XDG_RUNTIME_DIR",
             "XDG_CONFIG_HOME",
-            "XDG_SESSION_TYPE",
             "XDG_CURRENT_DESKTOP",
             "DESKTOP_SESSION",
             "DBUS_SESSION_BUS_ADDRESS",

@@ -130,6 +130,19 @@ enum Command {
         pressed: bool,
     },
 
+    /// Inject an IME commit string into a window (testing/remote control).
+    ImeCommit { window: u64, text: String },
+
+    /// Inject an IME preedit string into a window (testing/remote control).
+    ImePreedit {
+        window: u64,
+        text: String,
+        #[arg(long, default_value_t = 0)]
+        cursor_begin: i32,
+        #[arg(long, default_value_t = 0)]
+        cursor_end: i32,
+    },
+
     /// Write the latest frame of one app as PNG.
     Screenshot { app: String, out: PathBuf },
 
@@ -1274,6 +1287,35 @@ async fn async_main() -> anyhow::Result<()> {
                     y: *y,
                     button: *button,
                     pressed: *pressed,
+                },
+            )
+            .await?;
+            print_res(res)?;
+        }
+        Command::ImeCommit { window, text } => {
+            let res = control::request(
+                &query_control,
+                CtlReq::ImeCommit {
+                    window: *window,
+                    text: text.clone(),
+                },
+            )
+            .await?;
+            print_res(res)?;
+        }
+        Command::ImePreedit {
+            window,
+            text,
+            cursor_begin,
+            cursor_end,
+        } => {
+            let res = control::request(
+                &query_control,
+                CtlReq::ImePreedit {
+                    window: *window,
+                    text: text.clone(),
+                    cursor_begin: *cursor_begin,
+                    cursor_end: *cursor_end,
                 },
             )
             .await?;

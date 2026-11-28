@@ -225,6 +225,12 @@ where
                             slot.set_cursor_shape(shape);
                         }
                     }
+                    ServerMsg::ImeState { window, state: ime } => {
+                        tracing::debug!(window, enabled = ime.enabled, "ime state received");
+                        if let Some(slot) = state.window(window) {
+                            slot.set_ime_state(ime);
+                        }
+                    }
                     ServerMsg::WindowMeta { window, title } => {
                         if let Some(slot) = state.window(window) {
                             *slot.title.lock().expect("window title poisoned") = title;

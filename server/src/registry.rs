@@ -14,8 +14,8 @@ use wayland_server::Resource as _;
 use crate::compositor::CompositorCmd;
 use crate::traffic::TrafficCounters;
 use litway_protocol::{
-    AppId, AppMetrics, CursorShape, FrameCodec, FrameMeta, Metrics, PixelFormat, ServerEnv,
-    SessionMetrics, WindowId, WindowKind, WindowMetrics,
+    AppId, AppMetrics, CursorShape, FrameCodec, FrameMeta, ImeState, Metrics, PixelFormat,
+    ServerEnv, SessionMetrics, WindowId, WindowKind, WindowMetrics,
 };
 use litway_trace::TraceStreamHandle;
 use litway_video::{
@@ -244,6 +244,8 @@ pub struct WindowState {
     frame_origin: Mutex<(i32, i32)>,
     /// 当前 pointer focus 生效的光标形状（wp_cursor_shape_v1）。
     cursor_shape: Mutex<CursorShape>,
+    /// 当前文本输入状态（zwp_text_input_v3）。
+    ime_state: Mutex<ImeState>,
     /// xdg_toplevel.set_min_size；0 表示无约束。
     min_size: Mutex<(u32, u32)>,
     /// xdg_toplevel.set_max_size；0 表示无约束。
@@ -285,6 +287,7 @@ impl WindowState {
             geometry: Mutex::new((0, 0, config.width, config.height)),
             frame_origin: Mutex::new((0, 0)),
             cursor_shape: Mutex::new(CursorShape::Default),
+            ime_state: Mutex::new(ImeState::default()),
             min_size: Mutex::new((0, 0)),
             max_size: Mutex::new((0, 0)),
             toplevel_parent: Mutex::new(None),
@@ -337,6 +340,23 @@ impl WindowState {
             return false;
         }
         *current = shape;
+        true
+    }
+
+    pub fn ime_state(&self) -> ImeState {
+        self.ime_state
+            .lock()
+            .expect("window ime state poisoned")
+            .clone()
+    }
+
+    /// 更新 IME 状态；返回是否变化。
+    pub fn set_ime_state(&self, state: ImeState) -> bool {
+        let mut current = self.ime_state.lock().expect("window ime state poisoned");
+        if *current == state {
+            return false;
+        }
+        *current = state;
         true
     }
 

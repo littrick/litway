@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
 /// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk；
 /// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent；
-/// v28：新增 CursorShape（wp_cursor_shape_v1 的标准化光标形状）。
-pub const PROTOCOL_VERSION: u16 = 28;
+/// v28：新增 CursorShape（wp_cursor_shape_v1 的标准化光标形状）；
+/// v29：新增 IME 状态与 preedit/commit/delete 消息。
+pub const PROTOCOL_VERSION: u16 = 29;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -79,6 +80,28 @@ pub enum CursorShape {
     AllScroll,
     ZoomIn,
     ZoomOut,
+}
+
+/// 远端文本输入光标矩形（相对 root 窗口可见区域，物理像素）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ImeRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 远端 APP 当前的文本输入状态。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ImeState {
+    pub enabled: bool,
+    pub cursor_rect: Option<ImeRect>,
+    /// `zwp_text_input_v3.set_surrounding_text`，索引为 UTF-8 字节。
+    pub surrounding: Option<String>,
+    pub cursor: i32,
+    pub anchor: i32,
+    pub content_hint: u32,
+    pub content_purpose: u32,
 }
 
 /// 远端 PTY 的终端尺寸（字符行列）。
@@ -174,6 +197,21 @@ pub enum ClientMsg {
         window: WindowId,
         axis: u8,
         value: f32,
+    },
+    /// 本地 IME 组词中的预编辑文本；索引为 UTF-8 字节。
+    ImePreedit {
+        window: WindowId,
+        text: String,
+        cursor_begin: i32,
+        cursor_end: i32,
+    },
+    /// 本地 IME 最终上屏文本。
+    ImeCommit { window: WindowId, text: String },
+    /// 本地 IME 删除远端上下文。
+    ImeDeleteSurrounding {
+        window: WindowId,
+        before: u32,
+        after: u32,
     },
     /// Suggest a size/fps for an app. The app may ignore it.
     Configure {
@@ -305,6 +343,11 @@ pub enum ServerMsg {
     CursorShape {
         window: WindowId,
         shape: CursorShape,
+    },
+    /// 当前窗口的文本输入状态。
+    ImeState {
+        window: WindowId,
+        state: ImeState,
     },
     WindowMeta {
         window: WindowId,
@@ -654,6 +697,15 @@ pub enum CtlReq {
         pressed: bool,
         modifiers: u32,
     },
+    /// 测试/远程控制：注入 IME 组词预编辑。
+    ImePreedit {
+        window: WindowId,
+        text: String,
+        cursor_begin: i32,
+        cursor_end: i32,
+    },
+    /// 测试/远程控制：注入 IME 上屏文本。
+    ImeCommit { window: WindowId, text: String },
     /// 请求关闭某个远端窗口（测试/调试）。
     CloseWindow {
         window: WindowId,

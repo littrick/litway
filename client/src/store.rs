@@ -12,8 +12,8 @@ use std::time::Instant;
 use arc_swap::{ArcSwap, ArcSwapOption};
 
 use litway_protocol::{
-    AppConfig, AppId, AppMeta, ClientMsg, CursorShape, Frame, Metrics, PixelFormat, ServerEnv,
-    Traffic, WindowId, WindowKind,
+    AppConfig, AppId, AppMeta, ClientMsg, CursorShape, Frame, ImeState, Metrics, PixelFormat,
+    ServerEnv, Traffic, WindowId, WindowKind,
 };
 
 use crate::audio::AudioCommand;
@@ -106,6 +106,8 @@ pub struct WindowSlot {
     pub kind: WindowKind,
     /// 当前 pointer focus 下 server 下发的光标形状。
     cursor_shape: Mutex<CursorShape>,
+    /// 远端 text_input_v3 的文本输入状态。
+    ime_state: Mutex<ImeState>,
     pub latest: ArcSwapOption<Frame>,
     /// 最新一帧已转换的 BGRA 像素，等待 UI 线程取走。
     prepared: Mutex<Option<PreparedFrame>>,
@@ -149,6 +151,7 @@ impl WindowSlot {
             position,
             kind,
             cursor_shape: Mutex::new(CursorShape::Default),
+            ime_state: Mutex::new(ImeState::default()),
             latest: ArcSwapOption::empty(),
             prepared: Mutex::new(None),
             render_times: Mutex::new(VecDeque::new()),
@@ -206,6 +209,17 @@ impl WindowSlot {
 
     pub fn set_cursor_shape(&self, shape: CursorShape) {
         *self.cursor_shape.lock().expect("cursor shape poisoned") = shape;
+    }
+
+    pub fn ime_state(&self) -> ImeState {
+        self.ime_state
+            .lock()
+            .expect("ime state poisoned")
+            .clone()
+    }
+
+    pub fn set_ime_state(&self, state: ImeState) {
+        *self.ime_state.lock().expect("ime state poisoned") = state;
     }
 
     pub fn parent(&self) -> Option<WindowId> {

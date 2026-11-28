@@ -91,6 +91,10 @@ pub(super) struct CompositorState {
             wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup,
         >,
     >,
+    /// 所有 text_input_v3 对象。
+    pub text_inputs: Mutex<Vec<super::text_input::TextInputHandle>>,
+    /// root window → 当前启用的 text_input，用于接收本地 IME 事件。
+    pub ime_targets: Mutex<HashMap<litway_protocol::WindowId, super::text_input::TextInputHandle>>,
 }
 
 /// 编码耗时的采样间隔；1ms tick 不必每次都加锁读滑动均值。
@@ -246,6 +250,26 @@ impl CompositorState {
                 pressed,
                 modifiers,
             } => self.key_event(window, keycode, pressed, modifiers),
+            CompositorCmd::ImePreedit {
+                window,
+                text,
+                cursor_begin,
+                cursor_end,
+            } => super::text_input::send_preedit(
+                self,
+                window,
+                text,
+                cursor_begin,
+                cursor_end,
+            ),
+            CompositorCmd::ImeCommit { window, text } => {
+                super::text_input::send_commit(self, window, text)
+            }
+            CompositorCmd::ImeDeleteSurrounding {
+                window,
+                before,
+                after,
+            } => super::text_input::send_delete(self, window, before, after),
             CompositorCmd::SyncWindowState {
                 window,
                 maximized,
@@ -313,6 +337,24 @@ impl CompositorState {
             .unwrap_or(window)
     }
 
+    /// 直接父对象 surface 原点在 root 可见区域中的坐标。
+    pub(super) fn window_origin_in_root(
+        &self,
+        window: litway_protocol::WindowId,
+    ) -> (i32, i32) {
+        if let Some(popup) = self.popups.lock().expect("popups poisoned").get(&window) {
+            return (
+                popup.position.0 - popup.geometry.0,
+                popup.position.1 - popup.geometry.1,
+            );
+        }
+        if let Some((_, window)) = self.registry.find_window(window) {
+            let (x, y, _, _) = window.geometry();
+            return (-x, -y);
+        }
+        (0, 0)
+    }
+
     fn reset_cursor_shape(&self, window: litway_protocol::WindowId) {
         let root = self.cursor_root_window(window);
         if let Some((_, window)) = self.registry.find_window(root)
@@ -363,6 +405,51 @@ impl CompositorState {
         best
     }
 
+    /// 确保键盘焦点在目标窗口；同时驱动 text_input_v3 的 enter/leave。
+    fn ensure_keyboard_focus(
+        &self,
+        target: litway_protocol::WindowId,
+    ) -> Option<(AppId, wl_keyboard::WlKeyboard)> {
+        let (app_id, surface) = self
+            .window_surfaces
+            .lock()
+            .expect("window surfaces poisoned")
+            .get(&target)
+            .cloned()?;
+        let serial = self.next_configure_serial();
+        let previous = *self.keyboard_focus.lock().expect("keyboard focus poisoned");
+        if previous != Some((app_id, target)) {
+            let old = previous.and_then(|(old_app, old_window)| {
+                self.window_surfaces
+                    .lock()
+                    .expect("window surfaces poisoned")
+                    .get(&old_window)
+                    .map(|(_, surface)| (old_app, surface.clone()))
+            });
+            if let Some((old_app, old_surface)) = &old {
+                let mut apps = self.apps.lock().expect("app handles poisoned");
+                if let Some(old_handles) = apps.get_mut(old_app) {
+                    if let Some(keyboard) = &old_handles.keyboard {
+                        keyboard.leave(serial, old_surface);
+                    }
+                    old_handles.keyboard_window = None;
+                }
+            }
+            let mut apps = self.apps.lock().expect("app handles poisoned");
+            let handles = apps.get_mut(&app_id)?;
+            let keyboard = handles.keyboard.as_ref()?;
+            keyboard.enter(serial, &surface, Vec::new());
+            handles.keyboard_window = Some(target);
+            *self.keyboard_focus.lock().expect("keyboard focus poisoned") = Some((app_id, target));
+            drop(apps);
+
+            super::text_input::update_focus(self, old, Some((app_id, surface)));
+        }
+        let apps = self.apps.lock().expect("app handles poisoned");
+        let keyboard = apps.get(&app_id)?.keyboard.clone()?;
+        Some((app_id, keyboard))
+    }
+
     fn key_event(
         &self,
         window: litway_protocol::WindowId,
@@ -372,53 +459,10 @@ impl CompositorState {
     ) {
         // popup 打开时键盘焦点在 popup surface 上，否则菜单键盘导航失效。
         let target = self.popup_keyboard_target(window).unwrap_or(window);
-        let Some((app_id, surface)) = self
-            .window_surfaces
-            .lock()
-            .expect("window surfaces poisoned")
-            .get(&target)
-            .cloned()
-        else {
+        let Some((app_id, keyboard)) = self.ensure_keyboard_focus(target) else {
             return;
         };
         let serial = self.next_configure_serial();
-        let previous = *self.keyboard_focus.lock().expect("keyboard focus poisoned");
-        if previous != Some((app_id, target)) {
-            if let Some((old_app, old_window)) = previous {
-                let old_surface = self
-                    .window_surfaces
-                    .lock()
-                    .expect("window surfaces poisoned")
-                    .get(&old_window)
-                    .map(|(_, surface)| surface.clone());
-                let mut apps = self.apps.lock().expect("app handles poisoned");
-                if let Some(old_handles) = apps.get_mut(&old_app) {
-                    if let Some(keyboard) = &old_handles.keyboard
-                        && let Some(old_surface) = old_surface
-                    {
-                        keyboard.leave(serial, &old_surface);
-                    }
-                    old_handles.keyboard_window = None;
-                }
-            }
-            let mut apps = self.apps.lock().expect("app handles poisoned");
-            let Some(handles) = apps.get_mut(&app_id) else {
-                return;
-            };
-            let Some(keyboard) = &handles.keyboard else {
-                return;
-            };
-            keyboard.enter(serial, &surface, Vec::new());
-            handles.keyboard_window = Some(target);
-            *self.keyboard_focus.lock().expect("keyboard focus poisoned") = Some((app_id, target));
-        }
-        let mut apps = self.apps.lock().expect("app handles poisoned");
-        let Some(handles) = apps.get_mut(&app_id) else {
-            return;
-        };
-        let Some(keyboard) = &handles.keyboard else {
-            return;
-        };
         keyboard.modifiers(serial, modifiers, 0, 0, 0);
         let state = if pressed {
             wl_keyboard::KeyState::Pressed
@@ -530,6 +574,10 @@ impl CompositorState {
             let (surface_x, surface_y) = surface_pointer_coords(origin, x, y);
             (window, surface_x, surface_y)
         };
+        if button.is_some_and(|(_, pressed)| pressed) {
+            // 点击窗口同时给它键盘焦点；text_input_v3 的 enter 依赖这个。
+            self.ensure_keyboard_focus(target);
+        }
         let Some((app_id, pointer)) = self.ensure_pointer_focus(target, target_x, target_y) else {
             return;
         };
@@ -816,6 +864,14 @@ impl CompositorState {
             .lock()
             .expect("app handles poisoned")
             .retain(|app, _| self.registry.get(*app).is_some());
+        self.text_inputs
+            .lock()
+            .expect("text inputs poisoned")
+            .retain(|handle| self.registry.get(handle.app_id).is_some());
+        self.ime_targets
+            .lock()
+            .expect("ime targets poisoned")
+            .retain(|_, handle| self.registry.get(handle.app_id).is_some());
     }
 
     /// 按每个 app 的 fps 发布 pending 帧并发送 frame callback。
@@ -1023,6 +1079,8 @@ mod tests {
             subsurfaces: Mutex::new(HashMap::new()),
             popup_resources: Mutex::new(HashMap::new()),
             subsurface_resources: Mutex::new(HashMap::new()),
+            text_inputs: Mutex::new(Vec::new()),
+            ime_targets: Mutex::new(HashMap::new()),
         };
 
         // toplevel 帧已按 geometry 裁剪，surface 原点在 (-10,-20)。
@@ -1084,6 +1142,8 @@ mod tests {
             subsurfaces: Mutex::new(HashMap::new()),
             popup_resources: Mutex::new(HashMap::new()),
             subsurface_resources: Mutex::new(HashMap::new()),
+            text_inputs: Mutex::new(Vec::new()),
+            ime_targets: Mutex::new(HashMap::new()),
         };
 
         state.cleanup_missing();

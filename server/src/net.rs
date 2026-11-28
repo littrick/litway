@@ -66,8 +66,8 @@ use litway_protocol::codec::{
     write_control, write_frame, write_stdio,
 };
 use litway_protocol::{
-    AppId, AppSummary, AudioCodec, ClientMsg, CursorShape, ErrorCode, FrameMeta, PROTOCOL_VERSION,
-    ServerMsg, WindowId,
+    AppId, AppSummary, AudioCodec, ClientMsg, CursorShape, ErrorCode, FrameMeta, ImeState,
+    PROTOCOL_VERSION, ServerMsg, WindowId,
 };
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -607,6 +607,45 @@ where
                             window,
                             axis,
                             value,
+                        },
+                    );
+                }
+            }
+            ClientMsg::ImePreedit {
+                window,
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                if let Some(sessions) = &sessions {
+                    sessions.send_cmd(
+                        client_id,
+                        CompositorCmd::ImePreedit {
+                            window,
+                            text,
+                            cursor_begin,
+                            cursor_end,
+                        },
+                    );
+                }
+            }
+            ClientMsg::ImeCommit { window, text } => {
+                if let Some(sessions) = &sessions {
+                    sessions.send_cmd(client_id, CompositorCmd::ImeCommit { window, text });
+                }
+            }
+            ClientMsg::ImeDeleteSurrounding {
+                window,
+                before,
+                after,
+            } => {
+                if let Some(sessions) = &sessions {
+                    sessions.send_cmd(
+                        client_id,
+                        CompositorCmd::ImeDeleteSurrounding {
+                            window,
+                            before,
+                            after,
                         },
                     );
                 }
@@ -1306,6 +1345,7 @@ struct WindowSent {
     width: u32,
     height: u32,
     cursor_shape: CursorShape,
+    ime_state: ImeState,
 }
 
 /// 生成用于发送的 H264 FrameMeta。
@@ -2101,6 +2141,7 @@ where
                 .map(|frame| frame.meta.serial)
                 .unwrap_or(0);
             let cursor_shape = window.cursor_shape();
+            let ime_state = window.ime_state();
             let previous = known.get(&id).and_then(|sent| sent.windows.get(&window.id));
             match previous {
                 None => {
@@ -2136,6 +2177,16 @@ where
                             &ServerMsg::CursorShape {
                                 window: window.id,
                                 shape: cursor_shape,
+                            },
+                        )
+                        .await?;
+                    }
+                    if ime_state.enabled {
+                        write_control_locked(
+                            writer,
+                            &ServerMsg::ImeState {
+                                window: window.id,
+                                state: ime_state.clone(),
                             },
                         )
                         .await?;
@@ -2183,6 +2234,16 @@ where
                         )
                         .await?;
                     }
+                    if previous.ime_state != ime_state {
+                        write_control_locked(
+                            writer,
+                            &ServerMsg::ImeState {
+                                window: window.id,
+                                state: ime_state.clone(),
+                            },
+                        )
+                        .await?;
+                    }
                     if window_serial > previous.serial
                         && let Some(frame) = &window_latest
                     {
@@ -2222,6 +2283,7 @@ where
                     width,
                     height,
                     cursor_shape,
+                    ime_state,
                 },
             );
         }

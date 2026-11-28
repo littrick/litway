@@ -335,6 +335,32 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
             Ok(()) => CtlRes::Ok,
             Err(error) => CtlRes::Err(format!("failed to forward key: {error}")),
         },
+        CtlReq::ImePreedit {
+            window,
+            text,
+            cursor_begin,
+            cursor_end,
+        } => {
+            match ctx
+                .server_tx
+                .send(ClientMsg::ImePreedit {
+                    window,
+                    text,
+                    cursor_begin,
+                    cursor_end,
+                })
+                .await
+            {
+                Ok(()) => CtlRes::Ok,
+                Err(error) => CtlRes::Err(format!("failed to forward ime preedit: {error}")),
+            }
+        }
+        CtlReq::ImeCommit { window, text } => {
+            match ctx.server_tx.send(ClientMsg::ImeCommit { window, text }).await {
+                Ok(()) => CtlRes::Ok,
+                Err(error) => CtlRes::Err(format!("failed to forward ime commit: {error}")),
+            }
+        }
         CtlReq::CloseWindow { window } => {
             match ctx.server_tx.send(ClientMsg::CloseWindow { window }).await {
                 Ok(()) => CtlRes::Ok,

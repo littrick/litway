@@ -11,6 +11,7 @@ mod seat;
 mod shm;
 mod state;
 mod surface;
+mod text_input;
 mod xdg;
 
 use std::collections::HashMap;
@@ -40,7 +41,7 @@ use state::{AppClientData, CompositorState};
 const TICK: Duration = Duration::from_millis(1);
 
 /// tokio 侧发给 Wayland 线程的命令。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum CompositorCmd {
     /// 重新把 registry 中的配置下发到 output / xdg_toplevel。
     ApplyConfig(AppId),
@@ -61,6 +62,22 @@ pub enum CompositorCmd {
         keycode: u32,
         pressed: bool,
         modifiers: u32,
+    },
+    /// 本地 IME 组词/上屏/删除上下文。
+    ImePreedit {
+        window: litway_protocol::WindowId,
+        text: String,
+        cursor_begin: i32,
+        cursor_end: i32,
+    },
+    ImeCommit {
+        window: litway_protocol::WindowId,
+        text: String,
+    },
+    ImeDeleteSurrounding {
+        window: litway_protocol::WindowId,
+        before: u32,
+        after: u32,
     },
     /// client 本地窗口状态变化（用户最大化/全屏）；同步 configure 给 APP。
     SyncWindowState {
@@ -310,6 +327,7 @@ fn init(
     };
     surface::create_globals(&display_handle);
     shm::create_globals(&display_handle);
+    text_input::create_globals(&display_handle);
     // 没有可访问 GPU 时不注册 dmabuf，避免软件 Vulkan 客户端误用后失败。
     if dmabuf {
         dmabuf::create_globals(&display_handle);
@@ -400,6 +418,8 @@ fn init(
             subsurfaces: Mutex::new(HashMap::new()),
             popup_resources: Mutex::new(HashMap::new()),
             subsurface_resources: Mutex::new(HashMap::new()),
+            text_inputs: Mutex::new(Vec::new()),
+            ime_targets: Mutex::new(HashMap::new()),
         },
         display_handle,
         listener,

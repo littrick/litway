@@ -4,19 +4,21 @@
 //! window 的最新帧，不做合成，也不依赖 Wayland。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, Context, CursorStyle, FocusHandle, ImageSource, IntoElement,
-    KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta, ScrollWheelEvent,
-    SharedString, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations,
-    WindowHandle, WindowKind as GpuiWindowKind, WindowOptions, canvas, div, img, point, prelude::*,
-    px, rgb, rgba, size,
+    App, Application, Bounds, Context, CursorStyle, FocusHandle, ImageSource, InputHandler,
+    IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta,
+    ScrollWheelEvent, SharedString, TitlebarOptions, UTF16Selection, Window, WindowBounds,
+    WindowControlArea, WindowDecorations, WindowHandle, WindowKind as GpuiWindowKind, WindowOptions,
+    canvas, div, img, point, prelude::*, px, rgb, rgba, size,
 };
 use litway_protocol::{
-    ClientMsg, CursorShape, WindowId, WindowKind as ProtocolWindowKind, format_latency, format_rate,
+    ClientMsg, CursorShape, ImeRect, WindowId, WindowKind as ProtocolWindowKind, format_latency,
+    format_rate,
 };
 
 use crate::store::{ClientState, PreparedFrame, WindowRequest, WindowSlot};
@@ -658,6 +660,8 @@ struct WindowView {
     last_hud_at: Instant,
     /// 已应用到本地窗口的光标形状，避免每帧重复设置。
     cursor_shape: CursorShape,
+    /// 本地 IME 组词状态；InputHandler 与键盘转发共用。
+    ime_local: Arc<Mutex<ImeLocal>>,
 }
 
 impl WindowView {
@@ -701,6 +705,7 @@ impl WindowView {
             last_maximized: false,
             last_hud_at: Instant::now(),
             cursor_shape,
+            ime_local: Arc::new(Mutex::new(ImeLocal::default())),
         };
         // 首帧不受预算限制；否则窗口打开后会先空白 100ms。
         view.refresh(None, Duration::ZERO);
@@ -1240,6 +1245,21 @@ impl WindowView {
     }
 
     fn key(&self, key: &str, pressed: bool, modifiers: Modifiers) {
+        // IME 组词期间的按键由本地输入法处理，不能同时转给远端。
+        // Ctrl/Alt/Win 快捷键仍放行。
+        if !modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+            && !self
+                .ime_local
+                .lock()
+                .expect("ime local poisoned")
+                .preedit
+                .is_empty()
+        {
+            tracing::trace!(key, "ime composing; suppress key");
+            return;
+        }
         let Some(keycode) = keycode_for_key(key) else {
             tracing::debug!(key, "unmapped key");
             return;
@@ -1360,6 +1380,34 @@ impl Render for WindowView {
             self.cursor_shape = cursor_shape;
             tracing::debug!(window = self.window, ?cursor_shape, "apply cursor shape");
             apply_window_cursor(cursor_shape);
+        }
+        let ime_state = self
+            .state
+            .window(self.window)
+            .map(|slot| slot.ime_state())
+            .unwrap_or_default();
+        if ime_state.enabled {
+            // 帧是物理像素，GPUI 候选框回调要逻辑像素；优先用
+            // “frame 物理宽 / 窗口逻辑宽”，scale_factor 只作兜底。
+            let logical_width = f32::from(window.viewport_size().width);
+            let ime_scale = if logical_width > 0.0 && self.size.0 > 0 {
+                self.size.0 as f32 / logical_width
+            } else {
+                self.display_scale.max(0.01)
+            };
+            window.handle_input(
+                &self.focus_handle,
+                RemoteImeHandler {
+                    state: self.state.clone(),
+                    window: self.window,
+                    local: self.ime_local.clone(),
+                    scale: ime_scale,
+                    header: if self.show_titlebar { HEADER_HEIGHT } else { 0.0 },
+                },
+                cx,
+            );
+        } else {
+            self.ime_local.lock().expect("ime local poisoned").preedit.clear();
         }
         let image = self.image.clone();
         let hud = self.hud_lines();
@@ -1577,6 +1625,9 @@ impl Render for WindowView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, window, _| {
+                                    // 远端文本输入依赖本地窗口 focus；点击内容区
+                                    // 时主动把焦点挂回内容元素。
+                                    window.focus(&this.focus_handle);
                                     if this.is_popup {
                                         this.pointer(
                                             event.position,
@@ -2080,6 +2131,192 @@ fn cursor_style(shape: CursorShape) -> CursorStyle {
     }
 }
 
+#[derive(Default)]
+struct ImeLocal {
+    preedit: String,
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// UTF-16 索引 → UTF-8 字节索引；越界时夹到字符串末尾。
+fn utf16_to_byte(text: &str, target: usize) -> usize {
+    let mut units = 0;
+    for (byte, ch) in text.char_indices() {
+        if units >= target {
+            return byte;
+        }
+        units += ch.len_utf16();
+        if units > target {
+            return byte;
+        }
+    }
+    text.len()
+}
+
+/// UTF-8 字节索引 → UTF-16 长度；落在多字节字符中间时向前取整。
+fn byte_to_utf16(text: &str, byte: usize) -> usize {
+    let byte = byte.min(text.len());
+    let boundary = text.floor_char_boundary(byte);
+    utf16_len(&text[..boundary])
+}
+
+struct RemoteImeHandler {
+    state: Arc<ClientState>,
+    window: WindowId,
+    local: Arc<Mutex<ImeLocal>>,
+    /// 物理像素 / GPUI 逻辑像素。
+    scale: f32,
+    header: f32,
+}
+
+impl RemoteImeHandler {
+    fn ime_state(&self) -> litway_protocol::ImeState {
+        self.state
+            .window(self.window)
+            .map(|slot| slot.ime_state())
+            .unwrap_or_default()
+    }
+
+    fn cursor_bounds(&self) -> Option<Bounds<Pixels>> {
+        let Some(ImeRect {
+            x,
+            y,
+            width,
+            height,
+        }) = self.ime_state().cursor_rect
+        else {
+            return None;
+        };
+        let scale = self.scale.max(0.01);
+        Some(Bounds::new(
+            point(
+                px(x as f32 / scale),
+                px(y as f32 / scale + self.header),
+            ),
+            size(
+                px((width.max(1) as f32) / scale),
+                px((height.max(1) as f32) / scale),
+            ),
+        ))
+    }
+}
+
+impl InputHandler for RemoteImeHandler {
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        let state = self.ime_state();
+        let text = state.surrounding.as_deref().unwrap_or("");
+        let cursor = byte_to_utf16(text, state.cursor.max(0) as usize);
+        let anchor = byte_to_utf16(text, state.anchor.max(0) as usize);
+        Some(UTF16Selection {
+            range: cursor.min(anchor)..cursor.max(anchor),
+            reversed: anchor > cursor,
+        })
+    }
+
+    fn marked_text_range(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<Range<usize>> {
+        let local = self.local.lock().expect("ime local poisoned");
+        (!local.preedit.is_empty()).then(|| 0..utf16_len(&local.preedit))
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<String> {
+        let state = self.ime_state();
+        let text = state.surrounding?;
+        let start = utf16_to_byte(&text, range_utf16.start);
+        let end = utf16_to_byte(&text, range_utf16.end).max(start);
+        *adjusted_range = Some(range_utf16);
+        Some(text[start..end].to_string())
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _replacement_range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+        if !text.is_empty() {
+            self.state.send_input(ClientMsg::ImeCommit {
+                window: self.window,
+                text: text.to_string(),
+            });
+        }
+        self.local.lock().expect("ime local poisoned").preedit.clear();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let default_end = new_text.len();
+        let (begin, end) = new_selected_range
+            .map(|range| {
+                (
+                    utf16_to_byte(new_text, range.start),
+                    utf16_to_byte(new_text, range.end),
+                )
+            })
+            .unwrap_or((default_end, default_end));
+        let begin = begin.min(new_text.len()) as i32;
+        let end = end.min(new_text.len()) as i32;
+        self.local.lock().expect("ime local poisoned").preedit = new_text.to_string();
+        self.state.send_input(ClientMsg::ImePreedit {
+            window: self.window,
+            text: new_text.to_string(),
+            cursor_begin: begin,
+            cursor_end: end,
+        });
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut App) {
+        self.local.lock().expect("ime local poisoned").preedit.clear();
+        self.state.send_input(ClientMsg::ImePreedit {
+            window: self.window,
+            text: String::new(),
+            cursor_begin: 0,
+            cursor_end: 0,
+        });
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        self.cursor_bounds()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 fn is_shifted_symbol(key: &str) -> bool {
     matches!(
         key,
@@ -2291,6 +2528,20 @@ fn frame_image(prepared: PreparedFrame) -> Option<Arc<RenderImage>> {
 mod tests {
     use super::*;
     use litway_protocol::{AppId, Frame, PixelFormat};
+
+    #[test]
+    fn ime_utf16_offsets_roundtrip() {
+        let text = "a你👩‍💻b";
+        assert_eq!(utf16_len(text), 8);
+        assert_eq!(utf16_to_byte(text, 2), "a你".len());
+        // 4 个 UTF-16 单元 = a + 你 + 👩 的代理对，接下来是 ZWJ。
+        assert_eq!(utf16_to_byte(text, 4), "a你👩".len());
+        assert_eq!(utf16_to_byte(text, 5), "a你👩‍".len());
+        assert_eq!(byte_to_utf16(text, "a你".len()), 2);
+        assert_eq!(byte_to_utf16(text, text.len()), 8);
+        // 多字节字符中间向前取整。
+        assert_eq!(byte_to_utf16(text, 2), 1);
+    }
 
     #[test]
     fn maps_cursor_shapes_to_gpui_styles() {

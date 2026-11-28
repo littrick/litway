@@ -191,6 +191,9 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                     // origin 带进 xdg_surface.set_window_geometry；如果保留
                     // (80,80)，合成器会把内容偏移 80px，拖动缩放时表现为
                     // 窗口位置跳变。X11/Windows 仍用 80,80 作为初始位置。
+                    // 多个 toplevel 都用同一个默认原点会完全重叠，看起来像
+                    // 新 surface 覆盖了旧窗口；按已开窗口数做简单级联。
+                    let cascade = (windows.len().min(8) as f32) * 32.0;
                     let origin = if let Some((parent_bounds, _)) = parent_info {
                         let (x, y) = slot.position();
                         parent_bounds.origin
@@ -201,7 +204,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                     } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
                         point(px(0.), px(0.))
                     } else {
-                        point(px(80.), px(80.))
+                        point(px(80. + cascade), px(80. + cascade))
                     };
                     let header = if show_titlebar && !is_popup {
                         HEADER_HEIGHT

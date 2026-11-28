@@ -102,7 +102,17 @@ pub(crate) fn audio_runtime_dir() -> Option<PathBuf> {
     has_pulse(&fallback).then_some(fallback)
 }
 
-/// 只覆盖 Wayland socket 与 PATH，其余环境变量继承 server 进程。
+/// app 的隔离配置目录：`~/.litway/XDG_CONFIG_HOME`。
+///
+/// Chromium/Edge 的 ProcessSingleton 默认落在 `$XDG_CONFIG_HOME/
+/// microsoft-edge`；host 桌面已有 Edge 时，新进程会只把命令行转发给
+/// 旧进程然后退出。把 app 配置整体指向 litway 私有目录即可启动独立
+/// 浏览器实例。
+fn app_config_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".litway/XDG_CONFIG_HOME"))
+}
+
+/// 只覆盖 Wayland socket、PATH 与 app 配置目录，其余环境变量继承 server。
 ///
 /// 不再覆盖 XDG_RUNTIME_DIR，所以 `WAYLAND_DISPLAY` 用绝对路径指向
 /// 当前 session 的 compositor socket（libwayland 支持绝对路径）。
@@ -114,6 +124,9 @@ fn apply_env(command: &mut tokio::process::Command, spec: &SandboxSpec) {
     command.env("XDG_SESSION_TYPE", "wayland");
     // 固定 PATH，保证 APP 能找到系统命令；其余变量沿用 server 环境。
     command.env("PATH", APP_PATH);
+    if let Some(config_home) = app_config_home() {
+        command.env("XDG_CONFIG_HOME", config_home);
+    }
     for (key, value) in &spec.env {
         command.env(key, value);
     }
@@ -137,6 +150,18 @@ pub async fn spawn(spec: &SandboxSpec, tty: Option<TerminalSize>) -> io::Result<
         .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?;
     let mut command = tokio::process::Command::new(program);
     command.args(&spec.command[1..]);
+    if let Some(config_home) = app_config_home() {
+        // 目录不存在时 Chromium 可能不会自己创建父目录。
+        let _ = std::fs::create_dir_all(&config_home);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &config_home,
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
+    }
     apply_env(&mut command, spec);
 
     let mut pty_master = None;
@@ -215,7 +240,7 @@ mod tests {
             .get_envs()
             .map(|(key, value)| (key.to_owned(), value.map(|value| value.to_owned())))
             .collect();
-        assert_eq!(envs.len(), 4);
+        assert_eq!(envs.len(), 5);
         assert_eq!(
             envs.get(std::ffi::OsStr::new("WAYLAND_DISPLAY")),
             Some(&Some(std::ffi::OsString::from(
@@ -230,6 +255,13 @@ mod tests {
             envs.get(std::ffi::OsStr::new("PATH")),
             Some(&Some(std::ffi::OsString::from(APP_PATH)))
         );
+        let config_home = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".litway/XDG_CONFIG_HOME"))
+            .expect("HOME must be set in tests");
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("XDG_CONFIG_HOME")),
+            Some(&Some(config_home.into_os_string()))
+        );
         assert_eq!(
             envs.get(std::ffi::OsStr::new("TERM")),
             Some(&Some(std::ffi::OsString::from("xterm-256color")))
@@ -238,7 +270,6 @@ mod tests {
             "HOME",
             "TMPDIR",
             "XDG_RUNTIME_DIR",
-            "XDG_CONFIG_HOME",
             "XDG_CURRENT_DESKTOP",
             "DESKTOP_SESSION",
             "DBUS_SESSION_BUS_ADDRESS",

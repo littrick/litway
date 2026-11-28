@@ -64,25 +64,35 @@ pub(super) struct PopupRecord {
     pub grabbed: bool,
 }
 
-impl PositionerState {
-    /// 计算 popup 在父窗口内的位置。
-    ///
-    /// 未设置 anchor rect 时退回整个父窗口；只实现 slide 约束（popup
-    /// 超出父窗口时向内平移），flip/resize 暂不模拟。
-    pub(super) fn popup_position(&self, parent_width: i32, parent_height: i32) -> (i32, i32) {
-        let (ax, ay, aw, ah) = self.anchor_rect;
-        let (aw, ah) = if aw > 0 && ah > 0 {
-            (aw, ah)
-        } else {
-            (parent_width.max(1), parent_height.max(1))
-        };
-        let (ax, ay) = if self.anchor_rect.2 > 0 && self.anchor_rect.3 > 0 {
-            (ax, ay)
-        } else {
-            (0, 0)
-        };
+/// 水平镜像 anchor/gravity：left ↔ right，center/top/bottom 不变。
+fn flip_horizontal(value: u32) -> u32 {
+    match value {
+        3 => 4,
+        4 => 3,
+        5 => 7,
+        6 => 8,
+        7 => 5,
+        8 => 6,
+        _ => value,
+    }
+}
 
-        let (anchor_x, anchor_y) = match self.anchor {
+/// 垂直镜像 anchor/gravity：top ↔ bottom，center/left/right 不变。
+fn flip_vertical(value: u32) -> u32 {
+    match value {
+        1 => 2,
+        2 => 1,
+        5 => 6,
+        6 => 5,
+        7 => 8,
+        8 => 7,
+        _ => value,
+    }
+}
+
+impl PositionerState {
+    fn anchor_point(anchor: u32, ax: i32, ay: i32, aw: i32, ah: i32) -> (i32, i32) {
+        match anchor {
             1 => (ax + aw / 2, ay),      // top
             2 => (ax + aw / 2, ay + ah), // bottom
             3 => (ax, ay + ah / 2),      // left
@@ -92,9 +102,11 @@ impl PositionerState {
             7 => (ax + aw, ay),          // top_right
             8 => (ax + aw, ay + ah),     // bottom_right
             _ => (ax + aw / 2, ay + ah / 2),
-        };
+        }
+    }
 
-        let (dx, dy) = match self.gravity {
+    fn gravity_offset(&self, gravity: u32) -> (i32, i32) {
+        match gravity {
             1 => (-self.width / 2, -self.height),     // top
             2 => (-self.width / 2, 0),                // bottom
             3 => (-self.width, -self.height / 2),     // left
@@ -104,17 +116,88 @@ impl PositionerState {
             7 => (0, -self.height),                   // top_right
             8 => (0, 0),                              // bottom_right
             _ => (-self.width / 2, -self.height / 2), // center
-        };
-        let mut x = anchor_x + dx + self.offset.0;
-        let mut y = anchor_y + dy + self.offset.1;
+        }
+    }
 
-        // constraint_adjustment: slide_x=1, slide_y=2。
+    #[allow(clippy::too_many_arguments)]
+    fn raw_position(
+        &self,
+        anchor: u32,
+        gravity: u32,
+        ax: i32,
+        ay: i32,
+        aw: i32,
+        ah: i32,
+        origin: (i32, i32),
+    ) -> (i32, i32) {
+        let (anchor_x, anchor_y) = Self::anchor_point(anchor, ax, ay, aw, ah);
+        let (dx, dy) = self.gravity_offset(gravity);
+        (
+            origin.0 + anchor_x + dx + self.offset.0,
+            origin.1 + anchor_y + dy + self.offset.1,
+        )
+    }
+
+    /// 计算 popup 在 root 可见区域内的绝对位置。
+    ///
+    /// `parent_width/height` 是 anchor rect 的坐标系尺寸（直接父对象
+    /// 的 window geometry）；`bounds_width/height` 是 root 可见区域，
+    /// 用于 flip/slide；`origin` 是直接父对象 surface 原点在 root 中的
+    /// 坐标。未设置 anchor rect 时退回整个父窗口。
+    ///
+    /// 按协议优先级实现 flip_x/flip_y 与 slide_x/slide_y；resize 暂不
+    /// 模拟（flip 后仍放不下时交给 slide 夹紧）。
+    pub(super) fn popup_position(
+        &self,
+        parent_width: i32,
+        parent_height: i32,
+        bounds_width: i32,
+        bounds_height: i32,
+        origin: (i32, i32),
+    ) -> (i32, i32) {
+        let (mut ax, mut ay, mut aw, mut ah) = self.anchor_rect;
+        if aw <= 0 || ah <= 0 {
+            (ax, ay, aw, ah) = (0, 0, parent_width.max(1), parent_height.max(1));
+        }
+
+        let (mut x, mut y) = self.raw_position(self.anchor, self.gravity, ax, ay, aw, ah, origin);
+
+        // constraint_adjustment 优先级：flip → slide → resize。
+        if self.constraint & 4 != 0 && (x < 0 || x + self.width > bounds_width) {
+            let (flipped_x, _) = self.raw_position(
+                flip_horizontal(self.anchor),
+                flip_horizontal(self.gravity),
+                ax,
+                ay,
+                aw,
+                ah,
+                origin,
+            );
+            // 翻转后仍被约束时保留翻转前的位置（协议语义）。
+            if flipped_x >= 0 && flipped_x + self.width <= bounds_width {
+                x = flipped_x;
+            }
+        }
+        if self.constraint & 8 != 0 && (y < 0 || y + self.height > bounds_height) {
+            let (_, flipped_y) = self.raw_position(
+                flip_vertical(self.anchor),
+                flip_vertical(self.gravity),
+                ax,
+                ay,
+                aw,
+                ah,
+                origin,
+            );
+            if flipped_y >= 0 && flipped_y + self.height <= bounds_height {
+                y = flipped_y;
+            }
+        }
         if self.constraint & 1 != 0 {
-            let max_x = (parent_width - self.width).max(0);
+            let max_x = (bounds_width - self.width).max(0);
             x = x.clamp(0, max_x);
         }
         if self.constraint & 2 != 0 {
-            let max_y = (parent_height - self.height).max(0);
+            let max_y = (bounds_height - self.height).max(0);
             y = y.clamp(0, max_y);
         }
         (x, y)
@@ -363,14 +446,28 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     } else {
                         (0, (0, 0), (0, 0, 0, 0))
                     };
-                // popup.configure 的坐标相对父对象的 window geometry；
-                // 父窗口帧已按 geometry 裁剪，root 坐标直接用 x,y。
-                let (mut x, mut y) = positioner.popup_position(
+                // root 可见区域用于 flip/slide；直接父对象可能只是另一个
+                // popup，所以约束边界不能取 parent_geometry。
+                let root_geometry = data
+                    .registry
+                    .as_ref()
+                    .and_then(|registry| registry.get(data.app_id))
+                    .and_then(|app| app.window(root))
+                    .map(|window| window.geometry())
+                    .unwrap_or(parent_geometry);
+                let bounds_width = root_geometry.2.max(1) as i32;
+                let bounds_height = root_geometry.3.max(1) as i32;
+                // 返回的是相对 root 可见区域的绝对坐标。
+                let (x, y) = positioner.popup_position(
                     parent_geometry.2.max(1) as i32,
                     parent_geometry.3.max(1) as i32,
+                    bounds_width,
+                    bounds_height,
+                    parent_origin,
                 );
-                x += parent_origin.0;
-                y += parent_origin.1;
+                // xdg_popup.configure 要求相对直接父对象的 window geometry。
+                let configure_x = x - parent_origin.0;
+                let configure_y = y - parent_origin.1;
 
                 set_role(&data.surface, SurfaceRole::Popup);
                 let window_id = data
@@ -407,7 +504,7 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     .lock()
                     .expect("popup resources poisoned")
                     .insert(window_id, popup.clone());
-                popup.configure(x, y, width, height);
+                popup.configure(configure_x, configure_y, width, height);
                 resource.configure(state.next_configure_serial());
 
                 tracing::debug!(
@@ -421,6 +518,9 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     offset = ?positioner.offset,
                     parent_geometry = ?parent_geometry,
                     root,
+                    root_geometry = ?root_geometry,
+                    configure_x,
+                    configure_y,
                     x,
                     y,
                     width,
@@ -767,15 +867,15 @@ mod tests {
     fn popup_position_respects_anchor_and_gravity() {
         // bottom_left 锚点 (10,40)，top_right gravity → (10, -10)，再偏移 (5,5)。
         let state = positioner(6, 7, (5, 5));
-        assert_eq!(state.popup_position(800, 600), (15, -5));
+        assert_eq!(state.popup_position(800, 600, 800, 600, (0, 0)), (15, -5));
 
         // 无 anchor/gravity：锚定 anchor rect 中心，popup 居中。
         let state = positioner(0, 0, (0, 0));
-        assert_eq!(state.popup_position(800, 600), (-20, 5));
+        assert_eq!(state.popup_position(800, 600, 800, 600, (0, 0)), (-20, 5));
 
         // top 锚点 + bottom gravity：水平居中、向下展开。
         let state = positioner(1, 2, (0, 0));
-        assert_eq!(state.popup_position(800, 600), (-20, 20));
+        assert_eq!(state.popup_position(800, 600, 800, 600, (0, 0)), (-20, 20));
     }
 
     #[test]
@@ -783,11 +883,38 @@ mod tests {
         let mut state = positioner(6, 7, (5, 5));
         state.constraint = 3;
         // 未约束时 (15,-5)；slide 后 y 被夹到 0。
-        assert_eq!(state.popup_position(800, 600), (15, 0));
+        assert_eq!(state.popup_position(800, 600, 800, 600, (0, 0)), (15, 0));
 
         // popup 大于父窗口时夹到 0。
         state.width = 900;
         state.height = 700;
-        assert_eq!(state.popup_position(800, 600), (0, 0));
+        assert_eq!(state.popup_position(800, 600, 800, 600, (0, 0)), (0, 0));
+    }
+
+    #[test]
+    fn popup_position_flips_nested_menu_inside_root() {
+        // Edge「更多工具」子菜单：父 popup 在 root (2467,81)，子项贴右边缘，
+        // constraint=flip_x|flip_y|resize_x|resize_y|slide_y。
+        let mut state = PositionerState {
+            width: 361,
+            height: 402,
+            anchor_rect: (0, 593, 409, 1),
+            anchor: 7,  // top_right
+            gravity: 8, // bottom_right
+            constraint: 54,
+            offset: (0, 0),
+        };
+        // 未翻转会落在 root 右侧之外 (2876)，flip_x 后贴到父 popup 左侧。
+        assert_eq!(
+            state.popup_position(409, 761, 2880, 1620, (2467, 81)),
+            (2106, 674)
+        );
+
+        // flip_y：贴近底部的 popup 向上翻。
+        state.anchor_rect = (0, 1300, 409, 1);
+        state.constraint = 8;
+        let (_, y) = state.popup_position(409, 761, 2880, 1620, (0, 0));
+        // anchor 7(top_right)→8(bottom_right)，gravity 8→7，锚点下移 1px。
+        assert_eq!(y, 899);
     }
 }

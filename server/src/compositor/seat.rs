@@ -175,7 +175,7 @@ pub(super) struct SubsurfaceState {
 impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for CompositorState {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         _resource: &wl_subcompositor::WlSubcompositor,
         request: wl_subcompositor::Request,
         _data: &(),
@@ -216,6 +216,14 @@ impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for CompositorState {
                     );
             } else {
                 tracing::warn!("get_subsurface 的父 surface 尚未关联窗口");
+            }
+            // 记录 surface，输入命中测试/pointer focus 需要按 window 查回 surface。
+            if let Some(data) = client.get_data::<AppClientData>() {
+                state
+                    .window_surfaces
+                    .lock()
+                    .expect("window surfaces poisoned")
+                    .insert(window, (data.app_id, surface.clone()));
             }
             let resource = data_init.init(id, SubsurfaceState { window });
             state

@@ -26,6 +26,9 @@ pub(super) enum SurfaceRole {
     Subsurface,
 }
 
+/// 输入区域矩形 (x, y, width, height)，surface 本地坐标。
+pub(super) type InputRect = (i32, i32, i32, i32);
+
 /// 每个 surface 的可变状态。
 pub(super) struct SurfaceState {
     pub app_id: AppId,
@@ -35,6 +38,11 @@ pub(super) struct SurfaceState {
     pub current_buffer: Option<wl_buffer::WlBuffer>,
     pub pending_attach: Option<Option<wl_buffer::WlBuffer>>,
     pub scale: u8,
+    /// `wl_surface.set_input_region`：`None` 表示整个 surface，空列表表示
+    /// 不接收输入（与协议默认值一致）。
+    pub input_region: Option<Vec<InputRect>>,
+    /// 最近一次 commit 的 buffer 尺寸，默认输入区域按它裁剪。
+    pub last_size: (u32, u32),
     pub pending_callbacks: Vec<wl_callback::WlCallback>,
     pub last_frame_callback: Option<Instant>,
     pub pending_frame: Option<PendingFrame>,
@@ -70,6 +78,8 @@ impl SurfaceState {
             current_buffer: None,
             pending_attach: None,
             scale: 1,
+            input_region: None,
+            last_size: (0, 0),
             pending_callbacks: Vec::new(),
             last_frame_callback: None,
             pending_frame: None,
@@ -140,7 +150,7 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for CompositorState {
                 data_init.init(id, surface);
             }
             wl_compositor::Request::CreateRegion { id } => {
-                data_init.init(id, ());
+                data_init.init(id, Arc::new(Mutex::new(Vec::new())));
             }
             _ => {}
         }
@@ -164,6 +174,14 @@ impl Dispatch<wl_surface::WlSurface, Arc<Mutex<SurfaceState>>> for CompositorSta
             wl_surface::Request::SetBufferScale { scale } => {
                 data.lock().expect("surface poisoned").scale = scale.clamp(1, 4) as u8;
             }
+            wl_surface::Request::SetInputRegion { region } => {
+                // 简化：region 内容在 set 时立即快照（Wayland 要求 commit 时
+                // 生效，但 Chromium 的 bubble 创建后不再修改它）。
+                let rects = region
+                    .and_then(|region| region.data::<Arc<Mutex<Vec<InputRect>>>>().cloned())
+                    .map(|rects| rects.lock().expect("region poisoned").clone());
+                data.lock().expect("surface poisoned").input_region = rects;
+            }
             wl_surface::Request::Commit => {
                 commit_surface(data, compositor);
             }
@@ -182,16 +200,36 @@ impl Dispatch<wl_surface::WlSurface, Arc<Mutex<SurfaceState>>> for CompositorSta
     }
 }
 
-impl Dispatch<wl_region::WlRegion, ()> for CompositorState {
+impl Dispatch<wl_region::WlRegion, Arc<Mutex<Vec<InputRect>>>> for CompositorState {
     fn request(
         _state: &mut Self,
         _client: &Client,
         _resource: &wl_region::WlRegion,
-        _request: wl_region::Request,
-        _data: &(),
+        request: wl_region::Request,
+        data: &Arc<Mutex<Vec<InputRect>>>,
         _handle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        match request {
+            wl_region::Request::Add {
+                x,
+                y,
+                width,
+                height,
+            } => data.lock().expect("region poisoned").push((x, y, width, height)),
+            // 仅支持整块移除（Chromium 只做 Add，不需要精确布尔运算）。
+            wl_region::Request::Subtract {
+                x,
+                y,
+                width,
+                height,
+            } => data
+                .lock()
+                .expect("region poisoned")
+                .retain(|rect| *rect != (x, y, width, height)),
+            wl_region::Request::Destroy => {}
+            _ => {}
+        }
     }
 }
 
@@ -236,6 +274,13 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         }
         return;
     };
+
+    // 记录 surface 尺寸：默认（无限）输入区域按实际大小裁剪。
+    if let Some(data) = buffer.data::<Arc<BufferData>>() {
+        state.last_size = (data.width as u32, data.height as u32);
+    } else if let Some(data) = buffer.data::<Arc<DmabufData>>() {
+        state.last_size = data.dimensions();
+    }
 
     // popup 不再创建独立窗口，像素直接叠加到父窗口帧上。
     if state.role == SurfaceRole::Popup {

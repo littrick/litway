@@ -132,6 +132,28 @@ fn input_time() -> u32 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u32
 }
 
+/// 输入区域命中测试：`None` 表示整个 surface（按实际尺寸裁剪）。
+fn input_region_contains(
+    region: &Option<Vec<super::surface::InputRect>>,
+    size: (u32, u32),
+    x: f32,
+    y: f32,
+) -> bool {
+    if x < 0.0 || y < 0.0 {
+        return false;
+    }
+    let px = x.floor() as i32;
+    let py = y.floor() as i32;
+    match region {
+        None => (px as u32) < size.0 && (py as u32) < size.1,
+        Some(rects) => rects
+            .iter()
+            .any(|(rx, ry, width, height)| {
+                px >= *rx && py >= *ry && px < rx + width && py < ry + height
+            }),
+    }
+}
+
 /// 把 root 坐标换算成 popup surface 本地坐标；点不在 popup 内时返回 None。
 fn popup_local_coords(popup: &super::xdg::PopupRecord, x: f32, y: f32) -> Option<(f32, f32)> {
     let (geometry_x, geometry_y, width, height) = popup.geometry;
@@ -416,6 +438,74 @@ impl CompositorState {
         best
     }
 
+    /// 命中测试：返回点所在的最上层 subsurface（按其输入区域判断）及
+    /// surface 本地坐标。Chromium 的 bubble（如“还原页面”）是 subsurface，
+    /// 只有把输入转发给它才能点击。
+    fn subsurface_input_target(
+        &self,
+        root: litway_protocol::WindowId,
+        x: f32,
+        y: f32,
+    ) -> Option<(litway_protocol::WindowId, f32, f32)> {
+        // 先在锁外收集记录，subsurface_root 内部还要再取 subsurfaces 锁。
+        let records: Vec<(litway_protocol::WindowId, litway_protocol::WindowId, (i32, i32))> = self
+            .subsurfaces
+            .lock()
+            .expect("subsurfaces poisoned")
+            .iter()
+            .filter(|(_, record)| record.root == root)
+            .map(|(window, record)| (*window, record.parent, record.position))
+            .collect();
+        let candidates: Vec<(litway_protocol::WindowId, (i32, i32))> = records
+            .into_iter()
+            .filter_map(|(window, parent, position)| {
+                // 子 surface 原点 = 父 surface 原点 + set_position。
+                let (_, parent_origin) = self.subsurface_root(parent)?;
+                Some((
+                    window,
+                    (
+                        parent_origin.0 + position.0,
+                        parent_origin.1 + position.1,
+                    ),
+                ))
+            })
+            .collect();
+
+        let mut best: Option<(litway_protocol::WindowId, f32, f32)> = None;
+        for (window, origin) in candidates {
+            let Some((_, surface)) = self
+                .window_surfaces
+                .lock()
+                .expect("window surfaces poisoned")
+                .get(&window)
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(state) = surface.data::<Arc<Mutex<super::surface::SurfaceState>>>() else {
+                continue;
+            };
+            let state = state.lock().expect("surface poisoned");
+            if state.role != super::surface::SurfaceRole::Subsurface {
+                continue;
+            }
+            let local_x = x - origin.0 as f32;
+            let local_y = y - origin.1 as f32;
+            // Chromium 给状态栏等非交互 subsurface 设置空输入区域（0,0,0,0），
+            // 这类 surface 必须让点击穿透到父窗口。
+            if !input_region_contains(&state.input_region, state.last_size, local_x, local_y) {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(best_window, _, _)| window > *best_window)
+            {
+                best = Some((window, local_x, local_y));
+            }
+        }
+        best
+    }
+
     /// 确保键盘焦点在目标窗口；同时驱动 text_input_v3 的 enter/leave。
     fn ensure_keyboard_focus(
         &self,
@@ -575,6 +665,9 @@ impl CompositorState {
         // surface，点在 popup 外则按 grab 语义关闭 popup 后再交给父窗口。
         let (target, target_x, target_y) = if let Some(target) = self.popup_target(window, x, y) {
             target
+        } else if let Some(target) = self.subsurface_input_target(window, x, y) {
+            // bubble 等 subsurface 有输入区域时，事件转发给它的 surface。
+            target
         } else {
             if button.is_some_and(|(_, pressed)| pressed) {
                 self.dismiss_popups_for_parent(window);
@@ -590,14 +683,20 @@ impl CompositorState {
             (window, surface_x, surface_y)
         };
         if button.is_some_and(|(_, pressed)| pressed) {
-            // 点击 popup 时不能把键盘焦点从父窗口移走：Chromium 的菜单在
-            // 父 toplevel 收到 keyboard leave 时会关闭，导致点击菜单项无效。
-            let target_is_popup = self
+            // 点击 popup/subsurface 时不能把键盘焦点从父窗口移走：Chromium
+            // 的菜单在父 toplevel 收到 keyboard leave 时会关闭，导致点击
+            // 菜单项/bubble 无效。
+            let target_has_parent_window = self
                 .popups
                 .lock()
                 .expect("popups poisoned")
-                .contains_key(&target);
-            if !target_is_popup {
+                .contains_key(&target)
+                || self
+                    .subsurfaces
+                    .lock()
+                    .expect("subsurfaces poisoned")
+                    .contains_key(&target);
+            if !target_has_parent_window {
                 // 点击窗口同时给它键盘焦点；text_input_v3 的 enter 依赖这个。
                 self.ensure_keyboard_focus(target);
             }
@@ -748,6 +847,10 @@ impl CompositorState {
         self.subsurface_resources
             .lock()
             .expect("subsurface resources poisoned")
+            .remove(&window);
+        self.window_surfaces
+            .lock()
+            .expect("window surfaces poisoned")
             .remove(&window);
         let children: Vec<_> = self
             .subsurfaces
@@ -1064,6 +1167,25 @@ mod tests {
         assert_eq!(popup_local_coords(&popup, 180.0, 89.0), None);
         assert_eq!(popup_local_coords(&popup, 179.0, 90.0), None);
         assert_eq!(popup_local_coords(&popup, 99.0, 50.0), None);
+    }
+
+    #[test]
+    fn input_region_hit_tests() {
+        // 未设置输入区域：整个 surface 可接收输入。
+        assert!(input_region_contains(&None, (100, 50), 10.0, 10.0));
+        assert!(input_region_contains(&None, (100, 50), 99.9, 49.9));
+        assert!(!input_region_contains(&None, (100, 50), 100.0, 10.0));
+        assert!(!input_region_contains(&None, (100, 50), -1.0, 10.0));
+
+        // 显式矩形：命中矩形内部，边界右下开区间。
+        let rects = Some(vec![(10, 5, 30, 20)]);
+        assert!(input_region_contains(&rects, (100, 50), 10.0, 5.0));
+        assert!(input_region_contains(&rects, (100, 50), 39.9, 24.9));
+        assert!(!input_region_contains(&rects, (100, 50), 40.0, 10.0));
+        assert!(!input_region_contains(&rects, (100, 50), 10.0, 25.0));
+
+        // 空区域：不接收输入（bubble 关闭后 Chromium 会这样设置）。
+        assert!(!input_region_contains(&Some(Vec::new()), (100, 50), 10.0, 10.0));
     }
 
     #[test]

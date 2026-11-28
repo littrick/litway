@@ -476,6 +476,10 @@ impl DmabufData {
         }
     }
 
+    pub(super) fn dimensions(&self) -> (u32, u32) {
+        (self.width as u32, self.height as u32)
+    }
+
     pub(super) fn has_map(&self) -> bool {
         self.map.is_some()
     }

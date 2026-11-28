@@ -664,6 +664,10 @@ struct WindowView {
     ime_local: Arc<Mutex<ImeLocal>>,
     /// 已经转发过 keydown 的键；对应 keyup 必须送达，避免远端误判为长按。
     forwarded_keys: Mutex<HashSet<u32>>,
+    /// 最近一次左键按下的位置；通常就是文本框 caret 的位置。
+    last_ime_click: Mutex<Option<(f32, f32)>>,
+    /// 已经直接设置过候选框的远端 cursor_rect，避免重复调用 IMM。
+    applied_ime_rect: Option<ImeRect>,
 }
 
 impl WindowView {
@@ -709,6 +713,8 @@ impl WindowView {
             cursor_shape,
             ime_local: Arc::new(Mutex::new(ImeLocal::default())),
             forwarded_keys: Mutex::new(HashSet::new()),
+            last_ime_click: Mutex::new(None),
+            applied_ime_rect: None,
         };
         // 首帧不受预算限制；否则窗口打开后会先空白 100ms。
         view.refresh(None, Duration::ZERO);
@@ -1322,6 +1328,10 @@ impl WindowView {
         button: Option<MouseButton>,
         pressed: bool,
     ) {
+        if button == Some(MouseButton::Left) && pressed {
+            *self.last_ime_click.lock().expect("last ime click poisoned") =
+                Some((f32::from(position.x), f32::from(position.y)));
+        }
         // 输入坐标和 APP surface 一样换算成物理像素。
         let scale = scale.max(0.01);
         let x = f32::from(position.x) * scale;
@@ -1413,29 +1423,39 @@ impl Render for WindowView {
             .window(self.window)
             .map(|slot| slot.ime_state())
             .unwrap_or_default();
+        let header = if self.show_titlebar { HEADER_HEIGHT } else { 0.0 };
+        let logical_width = f32::from(window.viewport_size().width);
+        let ime_scale = if logical_width > 0.0 && self.size.0 > 0 {
+            self.size.0 as f32 / logical_width
+        } else {
+            self.display_scale.max(0.01)
+        };
         if ime_state.enabled {
-            // 帧是物理像素，GPUI 候选框回调要逻辑像素；优先用
-            // “frame 物理宽 / 窗口逻辑宽”，scale_factor 只作兜底。
-            let logical_width = f32::from(window.viewport_size().width);
-            let ime_scale = if logical_width > 0.0 && self.size.0 > 0 {
-                self.size.0 as f32 / logical_width
-            } else {
-                self.display_scale.max(0.01)
-            };
-            window.handle_input(
-                &self.focus_handle,
-                RemoteImeHandler {
-                    state: self.state.clone(),
-                    window: self.window,
-                    local: self.ime_local.clone(),
-                    scale: ime_scale,
-                    header: if self.show_titlebar { HEADER_HEIGHT } else { 0.0 },
-                },
-                cx,
-            );
+            if let Some(rect) = ime_state.cursor_rect
+                && self.applied_ime_rect != Some(rect)
+            {
+                self.applied_ime_rect = Some(rect);
+                // 远端 rect 可能在首次 WM_IME_STARTCOMPOSITION 之后才到；
+                // 直接调用 IMM 把已经显示的候选框挪到真实 caret。
+                reposition_ime_candidate(window, rect, header, ime_scale);
+            }
+        } else {
+            self.applied_ime_rect = None;
+        }
+        let ime_handler = if ime_state.enabled {
+            Some(RemoteImeHandler {
+                state: self.state.clone(),
+                window: self.window,
+                local: self.ime_local.clone(),
+                scale: ime_scale,
+                header,
+                fallback_cursor: *self.last_ime_click.lock().expect("last ime click poisoned"),
+            })
         } else {
             self.ime_local.lock().expect("ime local poisoned").preedit.clear();
-        }
+            None
+        };
+        let ime_focus = self.focus_handle.clone();
         let image = self.image.clone();
         let hud = self.hud_lines();
         let right_padding = header_right_padding(window);
@@ -1445,6 +1465,22 @@ impl Render for WindowView {
             .flex()
             .flex_col()
             .size_full()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        // InputHandler 必须在 paint 阶段注册；在 render/
+                        // request_layout 里注册不会被平台窗口采用。
+                        if let Some(handler) = ime_handler {
+                            window.handle_input(&ime_focus, handler, cx);
+                        }
+                    },
+                )
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .size(px(1.)),
+            )
             .bg(rgb(0x181818))
             .text_color(rgb(0xeeeeee))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
@@ -2118,6 +2154,56 @@ fn apply_window_cursor(shape: CursorShape) {
     let _ = shape;
 }
 
+/// 远端 cursor_rect 晚到（首次组词之后）时，直接调用 IMM 把候选框/
+/// 组词窗口挪到真实 caret，不依赖 GPUI 只在 STARTCOMPOSITION 时定位。
+fn reposition_ime_candidate(window: &mut Window, rect: ImeRect, header: f32, ime_scale: f32) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::{HWND, POINT, RECT};
+        use windows::Win32::UI::Input::Ime::{
+            CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext,
+            ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+        };
+
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
+        let dpi = window.scale_factor().max(0.01);
+        let x = (rect.x as f32 / ime_scale.max(0.01) * dpi) as i32;
+        let y = ((rect.y as f32 / ime_scale.max(0.01) + header) * dpi) as i32;
+        unsafe {
+            let context = ImmGetContext(hwnd);
+            if context.0.is_null() {
+                return;
+            }
+            let point = POINT { x, y };
+            let composition = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: point,
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCompositionWindow(context, &composition);
+            let candidate = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_CANDIDATEPOS,
+                ptCurrentPos: point,
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCandidateWindow(context, &candidate);
+            let _ = ImmReleaseContext(hwnd, context);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, rect, header, ime_scale);
+    }
+}
+
 /// Wayland cursor-shape → GPUI 本地光标。GPUI 没有 Help/Wait/Zoom 等
 /// 变体，取最接近的形状；生产路径用元素 cursor_* 方法，本函数供映射测试。
 #[allow(dead_code)]
@@ -2196,6 +2282,8 @@ struct RemoteImeHandler {
     /// 物理像素 / GPUI 逻辑像素。
     scale: f32,
     header: f32,
+    /// 远端还没上报 cursor_rectangle 时的本地鼠标位置。
+    fallback_cursor: Option<(f32, f32)>,
 }
 
 impl RemoteImeHandler {
@@ -2207,25 +2295,31 @@ impl RemoteImeHandler {
     }
 
     fn cursor_bounds(&self) -> Option<Bounds<Pixels>> {
-        let Some(ImeRect {
+        if let Some(ImeRect {
             x,
             y,
             width,
             height,
         }) = self.ime_state().cursor_rect
-        else {
-            return None;
-        };
-        let scale = self.scale.max(0.01);
+        {
+            let scale = self.scale.max(0.01);
+            return Some(Bounds::new(
+                point(
+                    px(x as f32 / scale),
+                    px(y as f32 / scale + self.header),
+                ),
+                size(
+                    px((width.max(1) as f32) / scale),
+                    px((height.max(1) as f32) / scale),
+                ),
+            ));
+        }
+        // Chromium 首次 enable 时通常还没有 cursor_rectangle；用最近鼠标
+        // 位置兜底，至少让候选框出现在用户点击/输入的位置附近。
+        let (x, y) = self.fallback_cursor?;
         Some(Bounds::new(
-            point(
-                px(x as f32 / scale),
-                px(y as f32 / scale + self.header),
-            ),
-            size(
-                px((width.max(1) as f32) / scale),
-                px((height.max(1) as f32) / scale),
-            ),
+            point(px(x), px(y)),
+            size(px(1.), px(20.)),
         ))
     }
 }

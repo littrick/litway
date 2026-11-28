@@ -36,6 +36,8 @@ pub(super) struct TextInputState {
     pub commit_count: u32,
     /// enable 后关联的 root toplevel。
     pub root: Option<WindowId>,
+    /// 是否已经用空 preedit 触发过 APP 补 cursor_rectangle。
+    primed_rect: bool,
 }
 
 impl TextInputState {
@@ -47,6 +49,7 @@ impl TextInputState {
             committed: ImeRequest::default(),
             commit_count: 0,
             root: None,
+            primed_rect: false,
         }
     }
 
@@ -58,6 +61,7 @@ impl TextInputState {
         self.pending = ImeRequest::default();
         self.committed = ImeRequest::default();
         self.root = None;
+        self.primed_rect = false;
     }
 }
 
@@ -238,7 +242,7 @@ fn apply_committed(
     resource: &zwp_text_input_v3::ZwpTextInputV3,
     surface: Option<wl_surface::WlSurface>,
     committed: ImeRequest,
-    _serial: u32,
+    serial: u32,
 ) {
     let Some(surface) = surface else {
         return;
@@ -312,6 +316,23 @@ fn apply_committed(
         && window.set_ime_state(ime)
     {
         state.registry.bump();
+    }
+
+    // Chromium 首次 enable 往往不带 cursor_rectangle。主动发一次空 preedit，
+    // 促使它在用户敲第一个键之前补 set_cursor_rectangle。
+    let should_prime = {
+        let mut text_state = data.lock().expect("text input state poisoned");
+        if committed.cursor_rect.is_none() && !text_state.primed_rect {
+            text_state.primed_rect = true;
+            true
+        } else {
+            false
+        }
+    };
+    if should_prime && resource.is_alive() {
+        tracing::debug!(app = data.lock().expect("text input state poisoned").app_id, "prime cursor rect");
+        resource.preedit_string(Some(String::new()), 0, 0);
+        resource.done(serial);
     }
 }
 

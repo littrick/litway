@@ -1,8 +1,8 @@
 //! APP 启动：直接 exec，按需分配 PTY。
 //!
 //! 这里不做 namespace、mount 或权限隔离；APP 与 server 使用同一
-//! 文件系统/网络/PID 视图。进程启动参数只包含会话 runtime、Wayland
-//! socket、最小环境变量和可选 PTY。
+//! 文件系统/网络/PID 视图。环境变量只覆盖 Wayland socket 和 PATH，
+//! 其余全部继承 server 进程；PTY 场景额外注入 TERM。
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -21,7 +21,7 @@ use nix::pty::{Winsize, openpty};
 pub struct SandboxSpec {
     pub runtime_dir: PathBuf,
     pub wayland_display: String,
-    /// 额外注入的环境变量（例如 GPU/软件渲染选择、TERM）。
+    /// 额外环境变量（目前只有 PTY 的 TERM）；在 Wayland/PATH 之后应用。
     pub env: Vec<(String, String)>,
     pub command: Vec<String>,
 }
@@ -102,18 +102,18 @@ pub(crate) fn audio_runtime_dir() -> Option<PathBuf> {
     has_pulse(&fallback).then_some(fallback)
 }
 
-/// 优先继承 server 进程已有的 XDG 目录；未设置或不可用时使用 fallback。
-fn app_xdg_dir(key: &str, fallback: PathBuf) -> io::Result<PathBuf> {
-    if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(value);
-        if path.is_absolute() && std::fs::create_dir_all(&path).is_ok() {
-            tracing::debug!(key, path = %path.display(), "APP 继承 XDG 目录");
-            return Ok(path);
-        }
+/// 只覆盖 Wayland socket 与 PATH，其余环境变量继承 server 进程。
+///
+/// 不再覆盖 XDG_RUNTIME_DIR，所以 `WAYLAND_DISPLAY` 用绝对路径指向
+/// 当前 session 的 compositor socket（libwayland 支持绝对路径）。
+fn apply_env(command: &mut tokio::process::Command, spec: &SandboxSpec) {
+    let wayland_socket = spec.runtime_dir.join(&spec.wayland_display);
+    command.env("WAYLAND_DISPLAY", wayland_socket);
+    // 固定 PATH，保证 APP 能找到系统命令；其余变量沿用 server 环境。
+    command.env("PATH", APP_PATH);
+    for (key, value) in &spec.env {
+        command.env(key, value);
     }
-    std::fs::create_dir_all(&fallback)?;
-    tracing::debug!(key, path = %fallback.display(), "APP 使用临时 XDG 目录");
-    Ok(fallback)
 }
 
 /// 启动结果：child 加上可选的 PTY master。
@@ -132,58 +132,9 @@ pub async fn spawn(spec: &SandboxSpec, tty: Option<TerminalSize>) -> io::Result<
 
     let program = resolve_program(&spec.command[0])
         .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?;
-    // Chromium/Edge 没有 --user-data-dir 对应的环境变量，但默认 profile
-    // 会落在 XDG_CONFIG_HOME 下。优先继承 server 启动时的 XDG 目录；
-    // 没有时再退回到该 session 的临时目录。
-    let config_home = app_xdg_dir("XDG_CONFIG_HOME", spec.runtime_dir.join("config"))?;
-    let cache_home = app_xdg_dir("XDG_CACHE_HOME", spec.runtime_dir.join("cache"))?;
-    let data_home = app_xdg_dir("XDG_DATA_HOME", spec.runtime_dir.join("data"))?;
     let mut command = tokio::process::Command::new(program);
     command.args(&spec.command[1..]);
-    command.env_clear();
-    command
-        .env("XDG_RUNTIME_DIR", &spec.runtime_dir)
-        .env("XDG_CONFIG_HOME", &config_home)
-        .env("XDG_CACHE_HOME", &cache_home)
-        .env("XDG_DATA_HOME", &data_home)
-        .env("WAYLAND_DISPLAY", &spec.wayland_display)
-        // Chromium/Edge 等按 XDG_SESSION_TYPE 选择 ozone 后端；没有这个
-        // 变量时即使 WAYLAND_DISPLAY 存在也会默认走 X11。
-        .env("XDG_SESSION_TYPE", "wayland")
-        .env("XDG_CURRENT_DESKTOP", "litway")
-        .env("XDG_SESSION_DESKTOP", "litway")
-        .env("DESKTOP_SESSION", "litway")
-        .env("HOME", "/tmp")
-        .env("TMPDIR", "/tmp")
-        .env("PATH", APP_PATH);
-
-    // APP 的 XDG_RUNTIME_DIR 被改成 session 私有目录，PulseAudio/PipeWire
-    // 找不到服务器。显式指向 server 启动时的音频运行时目录；同机部署时
-    // APP 声音走 server 所在机器的音频服务。
-    if let Some(audio_runtime) = audio_runtime_dir() {
-        command.env("PIPEWIRE_RUNTIME_DIR", &audio_runtime);
-        if std::env::var_os("PULSE_SERVER").is_none() {
-            let socket = audio_runtime.join("pulse/native");
-            command.env("PULSE_SERVER", format!("unix:{}", socket.display()));
-        }
-    }
-    if let Some(pulse_server) = std::env::var_os("PULSE_SERVER") {
-        command.env("PULSE_SERVER", pulse_server);
-    }
-    if let Some(cookie) = std::env::var_os("PULSE_COOKIE") {
-        command.env("PULSE_COOKIE", cookie);
-    } else if let Some(parent_home) = std::env::var_os("HOME") {
-        let cookie = Path::new(&parent_home).join(".config/pulse/cookie");
-        if cookie.exists() {
-            command.env("PULSE_COOKIE", cookie);
-        }
-    }
-    if let Some(dbus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
-        command.env("DBUS_SESSION_BUS_ADDRESS", dbus);
-    }
-    for (key, value) in &spec.env {
-        command.env(key, value);
-    }
+    apply_env(&mut command, spec);
 
     let mut pty_master = None;
     if let Some(size) = tty {
@@ -243,6 +194,57 @@ mod tests {
             wayland_display: "wayland-0".into(),
             env: Vec::new(),
             command: command.into_iter().map(str::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn apply_env_only_overrides_wayland_and_path() {
+        let spec = SandboxSpec {
+            runtime_dir: PathBuf::from("/run/user/1000/clients/3"),
+            wayland_display: "wayland-0".into(),
+            env: vec![("TERM".into(), "xterm-256color".into())],
+            command: vec!["/bin/true".into()],
+        };
+        let mut command = tokio::process::Command::new("/bin/true");
+        apply_env(&mut command, &spec);
+        let envs: std::collections::HashMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(|value| value.to_owned())))
+            .collect();
+        assert_eq!(envs.len(), 3);
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("WAYLAND_DISPLAY")),
+            Some(&Some(std::ffi::OsString::from(
+                "/run/user/1000/clients/3/wayland-0"
+            )))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("PATH")),
+            Some(&Some(std::ffi::OsString::from(APP_PATH)))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("TERM")),
+            Some(&Some(std::ffi::OsString::from("xterm-256color")))
+        );
+        for key in [
+            "HOME",
+            "TMPDIR",
+            "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_SESSION_TYPE",
+            "XDG_CURRENT_DESKTOP",
+            "DESKTOP_SESSION",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "PULSE_SERVER",
+            "PIPEWIRE_RUNTIME_DIR",
+            "VK_ICD_FILENAMES",
+            "LANG",
+        ] {
+            assert!(
+                !envs.contains_key(std::ffi::OsStr::new(key)),
+                "{key} 应继承宿主环境，不应显式设置"
+            );
         }
     }
 

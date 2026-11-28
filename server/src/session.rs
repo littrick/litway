@@ -22,7 +22,6 @@ pub struct SessionManager {
     root: PathBuf,
     registry: Arc<AppRegistry>,
     default_config: AppConfig,
-    env: Vec<(String, String)>,
     /// 是否给 session compositor 注册 linux-dmabuf 全局。
     dmabuf: bool,
     default_command: Vec<String>,
@@ -40,7 +39,6 @@ impl SessionManager {
         root: PathBuf,
         registry: Arc<AppRegistry>,
         default_config: AppConfig,
-        env: Vec<(String, String)>,
         dmabuf: bool,
         default_command: Vec<String>,
     ) -> Self {
@@ -48,7 +46,6 @@ impl SessionManager {
             root,
             registry,
             default_config,
-            env,
             dmabuf,
             default_command,
             sessions: Mutex::new(HashMap::new()),
@@ -84,7 +81,6 @@ impl SessionManager {
         let launch = LaunchContext {
             runtime_dir: runtime_dir.clone(),
             wayland_display: "wayland-0".into(),
-            env: self.env.clone(),
             default_command: self.default_command.clone(),
         };
         tracing::info!(

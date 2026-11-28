@@ -49,7 +49,6 @@ async fn launch_spawns_command_and_acknowledges() {
         dir.clone(),
         registry.clone(),
         AppConfig::default(),
-        Vec::new(),
         false,
         vec!["/bin/true".into()],
     ));

@@ -251,10 +251,9 @@ async fn main() -> Result<()> {
     );
 
     // 沙盒不做 namespace，GPU 设备节点由宿主共享；启动前探测一次，
-    // 记录可用/被权限阻塞的设备，并生成要注入 APP 的环境。
+    // 记录可用/被权限阻塞的设备（APP 环境不再注入 GPU 变量）。
     let gpu = litway_server::gpu::GpuProfile::detect();
     gpu.log_startup();
-    let gpu_env = gpu.sandbox_env(|key| std::env::var(key).ok());
     // 没有可访问 GPU 时不广告 dmabuf：软件 Vulkan 客户端可能误选 dmabuf
     // 后失败，容器/无权限环境要保持原来的 shm 回退。
     let dmabuf_enabled = gpu.has_hardware();
@@ -312,7 +311,6 @@ async fn main() -> Result<()> {
             height: cli.height,
             fps: cli.fps,
         },
-        gpu_env,
         dmabuf_enabled,
         vec![cli.default_command.clone().unwrap_or_else(default_shell)],
     ));

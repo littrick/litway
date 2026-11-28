@@ -57,7 +57,6 @@ async fn app_stdio_is_relayed_both_ways() {
         dir.clone(),
         registry.clone(),
         AppConfig::default(),
-        Vec::new(),
         false,
         vec!["/bin/true".into()],
     ));

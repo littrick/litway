@@ -11,7 +11,6 @@ use crate::sandbox::{SandboxSpec, Spawned, spawn};
 pub struct LaunchContext {
     pub runtime_dir: std::path::PathBuf,
     pub wayland_display: String,
-    pub env: Vec<(String, String)>,
     pub default_command: Vec<String>,
 }
 
@@ -26,7 +25,7 @@ impl LaunchContext {
         let spec = SandboxSpec {
             runtime_dir: self.runtime_dir.clone(),
             wayland_display: self.wayland_display.clone(),
-            env: self.env.clone(),
+            env: Vec::new(),
             command,
         };
         spec.validate()

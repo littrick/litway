@@ -162,10 +162,8 @@ async fn bench_case(width: u32, height: u32, fps: u16, seconds: f64) -> anyhow::
                     pixel_len: pixel_len as u32,
                     codec: litway_protocol::FrameCodec::Raw,
                 };
-                app.latest.store(Some(Arc::new(Frame {
-                    meta,
-                    pixels: pixels.clone(),
-                })));
+                app.latest
+                    .store(Some(Arc::new(Frame::cpu(meta, pixels.clone()))));
                 registry.bump();
                 published.fetch_add(1, Ordering::Relaxed);
             }

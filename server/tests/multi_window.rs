@@ -14,8 +14,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Duration, timeout};
 
 fn frame(app: u64, window: WindowId, serial: u64) -> Frame {
-    Frame {
-        meta: FrameMeta {
+    Frame::cpu(
+        FrameMeta {
             app,
             window,
             serial,
@@ -27,8 +27,8 @@ fn frame(app: u64, window: WindowId, serial: u64) -> Frame {
             pixel_len: 16,
             codec: litway_protocol::FrameCodec::Raw,
         },
-        pixels: vec![serial as u8; 16].into(),
-    }
+        vec![serial as u8; 16].into(),
+    )
 }
 
 #[tokio::test]

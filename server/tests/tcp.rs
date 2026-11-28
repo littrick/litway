@@ -86,10 +86,8 @@ fn seed_registry(registry: &AppRegistry) {
         pixel_len: 64,
         codec: litway_protocol::FrameCodec::Raw,
     };
-    app.latest.store(Some(Arc::new(Frame {
-        meta,
-        pixels: vec![7u8; 64].into(),
-    })));
+    app.latest
+        .store(Some(Arc::new(Frame::cpu(meta, vec![7u8; 64].into()))));
     app.serial.store(1, Ordering::SeqCst);
     registry.bump();
 }

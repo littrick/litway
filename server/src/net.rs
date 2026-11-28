@@ -174,6 +174,7 @@ pub async fn serve(
             stream,
             format!("tcp {addr}"),
             false,
+            false,
             registry.clone(),
             token.clone(),
             cmd_tx.clone(),
@@ -184,13 +185,15 @@ pub async fn serve(
 
 /// 启动本地 unix socket accept 循环。
 ///
-/// 本地连接不经过网络，后续会走“不编码”路径（见 writer 的 `local` 参数）。
+/// 本地连接默认走“不编码”路径；`local_encode` 为 true 时强制编码
+/// （用于 raw 与 encode 的对比测试）。
 pub async fn serve_unix(
     listener: UnixListener,
     registry: Arc<AppRegistry>,
     token: Option<String>,
     cmd_tx: Sender<CompositorCmd>,
     sessions: Option<Arc<SessionManager>>,
+    local_encode: bool,
 ) -> io::Result<()> {
     loop {
         let (stream, _addr) = listener.accept().await?;
@@ -198,6 +201,7 @@ pub async fn serve_unix(
             stream,
             "unix".to_string(),
             true,
+            !local_encode,
             registry.clone(),
             token.clone(),
             cmd_tx.clone(),
@@ -206,11 +210,12 @@ pub async fn serve_unix(
     }
 }
 
-/// 为一条连接起任务；`local` 表示本地 unix socket。
+/// 为一条连接起任务；`local` 表示本地 unix socket，`raw_only` 表示跳过编码。
 fn spawn_session<S>(
     stream: S,
     peer: String,
     local: bool,
+    raw_only: bool,
     registry: Arc<AppRegistry>,
     token: Option<String>,
     cmd_tx: Sender<CompositorCmd>,
@@ -228,6 +233,7 @@ fn spawn_session<S>(
             cmd_tx,
             sessions,
             local,
+            raw_only,
         )
         .await;
         if let Some(stream) = registry.trace_stream() {
@@ -247,6 +253,7 @@ async fn handle_connection<S>(
     cmd_tx: Sender<CompositorCmd>,
     sessions: Option<Arc<SessionManager>>,
     local: bool,
+    raw_only: bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -354,7 +361,7 @@ where
         epoch_rx,
         control_rx,
         stdio_rx,
-        local,
+        raw_only,
     ));
 
     // APP 音频从 server 的默认 sink monitor 采集，经独立 audio writer 推给
@@ -380,7 +387,7 @@ where
         audio_start_tx,
         cmd_tx,
         sessions.clone(),
-        local,
+        raw_only,
     )
     .await;
     writer.abort();
@@ -411,7 +418,7 @@ async fn reader_loop<R>(
     audio_start_tx: mpsc::Sender<bool>,
     cmd_tx: Sender<CompositorCmd>,
     sessions: Option<Arc<SessionManager>>,
-    local: bool,
+    raw_only: bool,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -957,9 +964,9 @@ where
                 let _ = control_tx.send(ServerMsg::Apps { apps }).await;
             }
             ClientMsg::SetAudio { enabled, opus } => {
-                // 本地 unix socket 不走网络，音频强制 raw，省掉 Opus 编码。
-                let use_opus = opus && !local;
-                tracing::info!(enabled, opus, local, use_opus, "client audio request");
+                // 本地 unix socket 默认不走网络，音频强制 raw，省掉 Opus 编码。
+                let use_opus = opus && !raw_only;
+                tracing::info!(enabled, opus, raw_only, use_opus, "client audio request");
                 if enabled {
                     let _ = audio_start_tx.try_send(use_opus);
                 }
@@ -1787,12 +1794,12 @@ async fn writer_loop<W>(
     mut epoch_rx: watch::Receiver<u64>,
     mut control_rx: mpsc::Receiver<ServerMsg>,
     mut stdio_rx: mpsc::Receiver<WriterEvent>,
-    local: bool,
+    raw_only: bool,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin + Send,
 {
-    tracing::info!(local, "client writer started");
+    tracing::info!(raw_only, "client writer started");
     let mut known: HashMap<AppId, SentState> = HashMap::new();
     // 每个窗口一个 H.264 编码器；按 client 连接独立保存。
     let mut encoders: EncoderMap = Default::default();
@@ -1818,7 +1825,7 @@ where
         &mut encoders,
         &mut pending_metas,
         &mut sent_clipboard_serial,
-        local,
+        raw_only,
     )
     .await?;
 
@@ -1896,7 +1903,7 @@ where
                     &mut encoders,
                     &mut pending_metas,
                     &mut sent_clipboard_serial,
-                    local,
+                    raw_only,
                 )
                 .await?;
             }
@@ -2125,7 +2132,7 @@ async fn scan_and_send<W>(
     encoders: &mut EncoderMap,
     pending_metas: &mut HashMap<(WindowId, u64), FrameMeta>,
     sent_clipboard_serial: &mut u64,
-    local: bool,
+    raw_only: bool,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -2196,7 +2203,7 @@ where
                         None,
                         pending_metas,
                         &mut video_jobs,
-                        local,
+                        raw_only,
                     );
                 }
             }
@@ -2234,7 +2241,7 @@ where
                         None,
                         pending_metas,
                         &mut video_jobs,
-                        local,
+                        raw_only,
                     );
                 }
                 for window_id in sent.windows.keys() {
@@ -2341,7 +2348,7 @@ where
                             Some(window.clone()),
                             pending_metas,
                             &mut video_jobs,
-                            local,
+                            raw_only,
                         );
                     }
                 }
@@ -2397,7 +2404,7 @@ where
                             Some(window.clone()),
                             pending_metas,
                             &mut video_jobs,
-                            local,
+                            raw_only,
                         );
                     }
                 }

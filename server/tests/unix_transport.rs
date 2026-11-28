@@ -113,7 +113,14 @@ async fn unix_handshake_sends_raw_frame() {
     registry.bump();
 
     let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
-    let serve = tokio::spawn(serve_unix(listener, registry.clone(), None, cmd_tx, None));
+    let serve = tokio::spawn(serve_unix(
+        listener,
+        registry.clone(),
+        None,
+        cmd_tx,
+        None,
+        false,
+    ));
 
     let mut stream = UnixStream::connect(&path).await.unwrap();
     write_control(

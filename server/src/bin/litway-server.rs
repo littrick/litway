@@ -25,6 +25,10 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:7878")]
     listen: String,
 
+    /// 本地 unix socket 也走编码（仅用于 raw / encode 的对比测试）。
+    #[arg(long)]
+    local_encode: bool,
+
     /// Optional shared token checked in Hello.
     #[arg(long)]
     token: Option<String>,
@@ -341,6 +345,7 @@ async fn main() -> Result<()> {
         litway_server::net::ListenTarget::Unix(path) => Some(path.clone()),
         litway_server::net::ListenTarget::Tcp(_) => None,
     };
+    let local_encode = cli.local_encode;
     let token = cli.token.clone();
     let server = tokio::spawn(async move {
         match listen_target {
@@ -354,8 +359,15 @@ async fn main() -> Result<()> {
             litway_server::net::ListenTarget::Unix(path) => {
                 let listener = bind_client_unix(&path)?;
                 tracing::info!(socket = %path.display(), "unix socket listening");
-                litway_server::net::serve_unix(listener, registry, token, cmd_tx, Some(sessions))
-                    .await?;
+                litway_server::net::serve_unix(
+                    listener,
+                    registry,
+                    token,
+                    cmd_tx,
+                    Some(sessions),
+                    local_encode,
+                )
+                .await?;
             }
         }
         Ok::<(), anyhow::Error>(())

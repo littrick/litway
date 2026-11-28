@@ -14,8 +14,8 @@ use wayland_server::Resource as _;
 use crate::compositor::CompositorCmd;
 use crate::traffic::TrafficCounters;
 use litway_protocol::{
-    AppId, AppMetrics, FrameCodec, FrameMeta, Metrics, ServerEnv, SessionMetrics, WindowId,
-    WindowMetrics,
+    AppId, AppMetrics, FrameCodec, FrameMeta, Metrics, PixelFormat, ServerEnv, SessionMetrics,
+    WindowId, WindowKind, WindowMetrics,
 };
 use litway_trace::TraceStreamHandle;
 use litway_video::{
@@ -102,6 +102,20 @@ impl std::fmt::Debug for Frame {
             .field("dmabuf", &self.dmabuf.is_some())
             .finish()
     }
+}
+
+/// popup 在父窗口上的叠加层。
+///
+/// 像素已按 popup 的 `xdg_surface.set_window_geometry` 裁剪；`position`
+/// 是相对父窗口可见区域左上角的坐标。server 不再把 popup 作为独立窗口
+/// 发给 client，而是在父窗口帧上合成，位置/尺寸天然跟随父窗口。
+#[derive(Debug, Clone)]
+pub struct PopupOverlay {
+    pub position: (i32, i32),
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub pixels: Arc<[u8]>,
 }
 
 /// 每窗口累计指标。
@@ -213,6 +227,17 @@ pub struct WindowState {
     pub title: Mutex<Option<String>>,
     pub config: Mutex<AppConfig>,
     pub latest: ArcSwapOption<Frame>,
+    /// 未叠加 popup 的父窗口基础帧；popup 关闭时用它恢复画面。
+    base: ArcSwapOption<Frame>,
+    /// 当前叠加在父窗口上的 popup；按 WindowId 排序，后创建的显示在上层。
+    popup_overlays: Mutex<BTreeMap<WindowId, PopupOverlay>>,
+    /// popup 的父窗口；toplevel 为 None。
+    pub parent: Option<WindowId>,
+    /// popup 相对父窗口左上角的坐标。
+    pub position: (i32, i32),
+    pub kind: WindowKind,
+    /// xdg_surface.set_window_geometry：可见区域在 surface buffer 内的偏移与尺寸。
+    pub geometry: Mutex<(i32, i32, u32, u32)>,
     pub metrics: WindowMetricsCounters,
     /// APP 通过 xdg_toplevel 请求的目标状态。
     requested: Mutex<WindowSyncState>,
@@ -225,13 +250,26 @@ pub struct WindowState {
 }
 
 impl WindowState {
-    fn new(id: WindowId, app: AppId, config: AppConfig) -> Self {
+    fn new(
+        id: WindowId,
+        app: AppId,
+        config: AppConfig,
+        parent: Option<WindowId>,
+        position: (i32, i32),
+        kind: WindowKind,
+    ) -> Self {
         Self {
             id,
             app,
             title: Mutex::new(None),
             config: Mutex::new(config),
             latest: ArcSwapOption::empty(),
+            base: ArcSwapOption::empty(),
+            popup_overlays: Mutex::new(BTreeMap::new()),
+            parent,
+            position,
+            kind,
+            geometry: Mutex::new((0, 0, config.width, config.height)),
             metrics: WindowMetricsCounters::default(),
             requested: Mutex::new(WindowSyncState::default()),
             confirmed: Mutex::new(None),
@@ -239,6 +277,100 @@ impl WindowState {
             serial: AtomicU64::new(0),
             requests: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn geometry(&self) -> (i32, i32, u32, u32) {
+        *self.geometry.lock().expect("window geometry poisoned")
+    }
+
+    pub fn set_geometry(&self, geometry: (i32, i32, u32, u32)) {
+        *self.geometry.lock().expect("window geometry poisoned") = geometry;
+    }
+
+    /// 当前是否有 popup 叠加在窗口上。
+    pub fn has_popup_overlays(&self) -> bool {
+        !self
+            .popup_overlays
+            .lock()
+            .expect("popup overlays poisoned")
+            .is_empty()
+    }
+
+    /// 发布父窗口的基础画面；存在 popup 时立刻合成出新帧。
+    ///
+    /// `base` 保留未叠加的像素，popup 关闭时无需等待 APP 重绘即可恢复。
+    pub fn publish_frame(&self, frame: Arc<Frame>) {
+        self.base.store(Some(frame));
+        self.recompose(false);
+    }
+
+    /// 更新一个 popup 叠加层并重新合成父窗口画面。
+    pub fn set_popup_overlay(&self, popup: WindowId, overlay: PopupOverlay) {
+        self.popup_overlays
+            .lock()
+            .expect("popup overlays poisoned")
+            .insert(popup, overlay);
+        self.recompose(true);
+    }
+
+    /// 移除 popup 叠加层；返回是否确有此层。
+    pub fn remove_popup_overlay(&self, popup: WindowId) -> bool {
+        let removed = self
+            .popup_overlays
+            .lock()
+            .expect("popup overlays poisoned")
+            .remove(&popup)
+            .is_some();
+        if removed {
+            self.recompose(true);
+        }
+        removed
+    }
+
+    /// 用 base + popup 叠加层重建 `latest`。
+    ///
+    /// `force` 为 true 时即使没有 popup 也生成新 serial，让 writer 把
+    /// “去掉 popup 后的画面”重新发给 client。
+    fn recompose(&self, force: bool) {
+        let Some(base) = self.base.load_full() else {
+            return;
+        };
+        let overlays = self
+            .popup_overlays
+            .lock()
+            .expect("popup overlays poisoned")
+            .clone();
+
+        if overlays.is_empty() {
+            if force && base.dmabuf.is_none() {
+                let meta = FrameMeta {
+                    serial: self.next_serial(),
+                    ..base.meta.clone()
+                };
+                self.latest
+                    .store(Some(Arc::new(Frame::cpu(meta, base.pixels.clone()))));
+            } else {
+                self.latest.store(Some(base));
+            }
+            return;
+        }
+
+        // dmabuf 基础帧无法在 CPU 上叠加；等下一次 CPU 发布后再显示 popup。
+        if base.pixels.is_empty() {
+            self.latest.store(Some(base));
+            return;
+        }
+        let Some(pixels) = compose_overlays(&base, &overlays) else {
+            self.latest.store(Some(base));
+            return;
+        };
+        let meta = FrameMeta {
+            serial: self.next_serial(),
+            pixel_len: pixels.len() as u32,
+            ..base.meta.clone()
+        };
+        self.latest
+            .store(Some(Arc::new(Frame::cpu(meta, pixels.into()))));
     }
 
     pub fn set_requested(&self, requested: WindowSyncState) {
@@ -284,6 +416,102 @@ impl WindowState {
     }
 }
 
+/// 把 popup 叠加层合成到父窗口像素上；基础帧布局非法时返回 `None`。
+fn compose_overlays(base: &Frame, overlays: &BTreeMap<WindowId, PopupOverlay>) -> Option<Vec<u8>> {
+    let width = base.meta.width as usize;
+    let height = base.meta.height as usize;
+    let expected = width.checked_mul(height)?.checked_mul(4)?;
+    if width == 0 || height == 0 || base.pixels.len() != expected {
+        return None;
+    }
+    let mut pixels = base.pixels.to_vec();
+    for overlay in overlays.values() {
+        blend_overlay(&mut pixels, width, height, base.meta.format, overlay);
+    }
+    Some(pixels)
+}
+
+/// 按 popup 的 alpha 做 source-over 合成；超出父窗口的部分裁剪掉。
+fn blend_overlay(
+    dst: &mut [u8],
+    dst_width: usize,
+    dst_height: usize,
+    dst_format: PixelFormat,
+    overlay: &PopupOverlay,
+) {
+    let src_width = overlay.width as usize;
+    let src_height = overlay.height as usize;
+    let Some(src_expected) = src_width
+        .checked_mul(src_height)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return;
+    };
+    if src_width == 0 || src_height == 0 || overlay.pixels.len() != src_expected {
+        return;
+    }
+
+    for src_y in 0..src_height {
+        let dst_y = overlay.position.1 + src_y as i32;
+        if dst_y < 0 || dst_y >= dst_height as i32 {
+            continue;
+        }
+        for src_x in 0..src_width {
+            let dst_x = overlay.position.0 + src_x as i32;
+            if dst_x < 0 || dst_x >= dst_width as i32 {
+                continue;
+            }
+            let src_index = (src_y * src_width + src_x) * 4;
+            let src = &overlay.pixels[src_index..src_index + 4];
+            let (red, green, blue, alpha) = channels(src, overlay.format);
+            if alpha == 0 {
+                continue;
+            }
+            let dst_index = (dst_y as usize * dst_width + dst_x as usize) * 4;
+            let dst_pixel = &mut dst[dst_index..dst_index + 4];
+            if alpha == 255 {
+                write_channels(dst_pixel, dst_format, red, green, blue, 255);
+                continue;
+            }
+            let (dst_red, dst_green, dst_blue, dst_alpha) = channels(dst_pixel, dst_format);
+            let src_alpha = u32::from(alpha);
+            let dst_weight = 255 - src_alpha;
+            let blend = |src: u8, dst: u8| {
+                ((u32::from(src) * src_alpha + u32::from(dst) * dst_weight) / 255) as u8
+            };
+            let out_alpha = ((src_alpha * 255 + u32::from(dst_alpha) * dst_weight) / 255) as u8;
+            write_channels(
+                dst_pixel,
+                dst_format,
+                blend(red, dst_red),
+                blend(green, dst_green),
+                blend(blue, dst_blue),
+                out_alpha,
+            );
+        }
+    }
+}
+
+/// 按内存字节序解析为 (R, G, B, A)；X 格式视为不透明。
+fn channels(pixel: &[u8], format: PixelFormat) -> (u8, u8, u8, u8) {
+    match format {
+        PixelFormat::Xrgb8888 => (pixel[2], pixel[1], pixel[0], 255),
+        PixelFormat::Argb8888 => (pixel[2], pixel[1], pixel[0], pixel[3]),
+        PixelFormat::Xbgr8888 => (pixel[0], pixel[1], pixel[2], 255),
+        PixelFormat::Abgr8888 => (pixel[0], pixel[1], pixel[2], pixel[3]),
+    }
+}
+
+fn write_channels(pixel: &mut [u8], format: PixelFormat, red: u8, green: u8, blue: u8, alpha: u8) {
+    let bytes = match format {
+        PixelFormat::Xrgb8888 => [blue, green, red, 255],
+        PixelFormat::Argb8888 => [blue, green, red, alpha],
+        PixelFormat::Xbgr8888 => [red, green, blue, 255],
+        PixelFormat::Abgr8888 => [red, green, blue, alpha],
+    };
+    pixel.copy_from_slice(&bytes);
+}
+
 /// 单个 app 的可变状态。
 #[derive(Debug)]
 pub struct AppState {
@@ -327,8 +555,22 @@ impl AppState {
     }
 
     pub fn add_window(&self, id: WindowId) -> Arc<WindowState> {
-        let config = *self.config.lock().expect("app config poisoned");
-        let window = Arc::new(WindowState::new(id, self.id, config));
+        self.add_window_with(id, None, (0, 0), WindowKind::Toplevel, None)
+    }
+
+    /// 添加窗口；popup 需要父窗口、相对坐标与尺寸。
+    pub fn add_window_with(
+        &self,
+        id: WindowId,
+        parent: Option<WindowId>,
+        position: (i32, i32),
+        kind: WindowKind,
+        config: Option<AppConfig>,
+    ) -> Arc<WindowState> {
+        let config = config.unwrap_or_else(|| *self.config.lock().expect("app config poisoned"));
+        let window = Arc::new(WindowState::new(
+            id, self.id, config, parent, position, kind,
+        ));
         self.windows
             .lock()
             .expect("windows poisoned")
@@ -901,6 +1143,108 @@ mod tests {
         assert_eq!(
             metrics.encode_frame_time(),
             Some(std::time::Duration::from_micros(5_000))
+        );
+    }
+
+    fn frame_meta(width: u32, height: u32, format: PixelFormat, serial: u64) -> FrameMeta {
+        FrameMeta {
+            app: 1,
+            window: 9,
+            serial,
+            width,
+            height,
+            format,
+            transform: 0,
+            scale: 1,
+            pixel_len: width * height * 4,
+            codec: FrameCodec::Raw,
+        }
+    }
+
+    #[test]
+    fn popup_overlay_composites_and_restores() {
+        let registry = AppRegistry::new();
+        let app = registry.add(
+            1,
+            AppConfig {
+                width: 2,
+                height: 2,
+                fps: 60,
+            },
+        );
+        let window = app.add_window(9);
+        let base = vec![10u8, 20, 30, 255].repeat(4);
+        let base_serial = window.next_serial();
+        window.publish_frame(Arc::new(Frame::cpu(
+            frame_meta(2, 2, PixelFormat::Xrgb8888, base_serial),
+            base.clone().into(),
+        )));
+        assert_eq!(
+            window.latest.load_full().expect("base").meta.serial,
+            base_serial
+        );
+
+        // 1x1 不透明红色叠加到 (1,0)。
+        window.set_popup_overlay(
+            100,
+            PopupOverlay {
+                position: (1, 0),
+                width: 1,
+                height: 1,
+                format: PixelFormat::Argb8888,
+                pixels: Arc::from(vec![0u8, 0, 255, 255]),
+            },
+        );
+        let composited = window.latest.load_full().expect("composited");
+        assert_eq!(composited.meta.serial, 2);
+        assert_eq!(&composited.pixels[4..8], &[0, 0, 255, 255]);
+        // 未覆盖区域保持基础帧。
+        assert_eq!(&composited.pixels[0..4], &base[0..4]);
+
+        // 移除 popup 后恢复到基础帧，但 serial 继续前进以触发重发。
+        assert!(window.remove_popup_overlay(100));
+        let restored = window.latest.load_full().expect("restored");
+        assert_eq!(restored.meta.serial, 3);
+        assert_eq!(&restored.pixels[..], &base[..]);
+    }
+
+    #[test]
+    fn popup_overlay_blends_alpha_and_clips() {
+        let registry = AppRegistry::new();
+        let app = registry.add(
+            1,
+            AppConfig {
+                width: 4,
+                height: 4,
+                fps: 60,
+            },
+        );
+        let window = app.add_window(9);
+        let base = vec![0u8, 0, 0, 255].repeat(16);
+        window.publish_frame(Arc::new(Frame::cpu(
+            frame_meta(4, 4, PixelFormat::Xrgb8888, 1),
+            base.into(),
+        )));
+
+        // 2x2 红色（alpha=128）放在右下角，只应覆盖 (3,3)。
+        window.set_popup_overlay(
+            100,
+            PopupOverlay {
+                position: (3, 3),
+                width: 2,
+                height: 2,
+                format: PixelFormat::Argb8888,
+                pixels: Arc::from(vec![0u8, 0, 255, 128].repeat(4)),
+            },
+        );
+        let composited = window.latest.load_full().expect("composited");
+        let pixel = &composited.pixels[(3 * 4 + 3) * 4..(3 * 4 + 4) * 4];
+        assert_eq!(&pixel[0..2], &[0, 0]);
+        assert_eq!(pixel[2], 128);
+        // 裁剪区域之外的像素保持原样。
+        assert_eq!(
+            &composited.pixels[(2 * 4 + 3) * 4..(2 * 4 + 4) * 4],
+            &[0, 0, 0, 255]
         );
     }
 

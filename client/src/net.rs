@@ -200,10 +200,23 @@ where
                         title,
                         width,
                         height,
+                        parent,
+                        x,
+                        y,
+                        kind,
                     } => {
                         // 用户已在本地点过关闭：忽略迟到的 WindowOpened。
                         if !state.is_window_closed(window) {
-                            state.open_window(window, app, title, width, height);
+                            state.open_window_ext(
+                                window,
+                                app,
+                                title,
+                                width,
+                                height,
+                                parent,
+                                (x, y),
+                                kind,
+                            );
                         }
                     }
                     ServerMsg::WindowMeta { window, title } => {

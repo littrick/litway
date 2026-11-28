@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use wayland_server::protocol::{wl_buffer, wl_callback, wl_compositor, wl_region, wl_surface};
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
-use crate::registry::{AppRegistry, AppState, Frame, FrameRelease};
+use crate::registry::{AppRegistry, AppState, Frame, FrameRelease, PopupOverlay};
 use litway_protocol::{AppId, FrameMeta, PixelFormat, WindowId};
 
 use super::dmabuf::DmabufData;
@@ -79,7 +79,8 @@ impl SurfaceState {
     }
 }
 
-/// 由 xdg-shell 设置 surface 角色，只有 Toplevel 会发布画面。
+/// 由 xdg-shell 设置 surface 角色；toplevel 发布窗口帧，popup 只作为
+/// 父窗口上的叠加层参与合成。
 pub(super) fn set_role(surface: &wl_surface::WlSurface, role: SurfaceRole) {
     if let Some(data) = surface.data::<Arc<Mutex<SurfaceState>>>() {
         data.lock().expect("surface poisoned").role = role;
@@ -213,20 +214,25 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         state.current_buffer = attach;
     }
 
-    // 非主 toplevel（popup/subsurface/裸 surface）不发布画面，但仍要 release，
-    // 否则客户端可能因为拿不到 buffer 而卡住。
-    if state.role != SurfaceRole::Toplevel {
-        if let Some(buffer) = state.current_buffer.take() {
-            release_buffer(&buffer);
-        }
-        return;
-    }
-
     // 取出后清空：buffer 在本轮拷贝完成后会立即 release，避免后续无 attach 的
     // commit 再次读取一个客户端可能已经复用的 buffer。
     let Some(buffer) = state.current_buffer.take() else {
         return;
     };
+
+    // popup 不再创建独立窗口，像素直接叠加到父窗口帧上。
+    if state.role == SurfaceRole::Popup {
+        commit_popup_surface(&state, compositor, &buffer);
+        release_buffer(&buffer);
+        return;
+    }
+
+    // subsurface/裸 surface 仍不发布画面，但都要 release，否则客户端可能
+    // 因为拿不到 buffer 而卡住。
+    if state.role != SurfaceRole::Toplevel {
+        release_buffer(&buffer);
+        return;
+    }
 
     let Some(app) = state
         .registry
@@ -237,6 +243,13 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         return;
     };
 
+    // 有 popup 叠加时不能走 dmabuf 直连，否则编码路径拿不到可合成的 CPU
+    // 像素；等 popup 关闭后的下一帧再恢复零拷贝。
+    let has_popups = state
+        .window
+        .and_then(|window| app.window(window))
+        .is_some_and(|window| window.has_popup_overlays());
+
     // P3：dmabuf 直连。开启零拷贝时跳过 CPU 读回，帧里只带 plane fd，
     // wl_buffer 等编码完成后再释放（FrameRelease drop）。
     let zero_copy = state
@@ -244,6 +257,7 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         .as_ref()
         .is_some_and(|registry| registry.zero_copy());
     if zero_copy
+        && !has_popups
         && let Some(descriptor) = buffer
             .data::<Arc<DmabufData>>()
             .and_then(|data| data.descriptor())
@@ -263,28 +277,7 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
         return;
     }
 
-    // wl_shm 与 linux-dmabuf 的 buffer 都走同一条发布路径；两者输出都是
-    // 去 padding 的 32 位像素。
-    let copied = buffer
-        .data::<Arc<BufferData>>()
-        .and_then(|data| data.copy_pixels())
-        .or_else(|| {
-            buffer
-                .data::<Arc<DmabufData>>()
-                .and_then(|data| data.copy_pixels())
-        });
-
-    #[cfg(not(target_env = "musl"))]
-    let copied = copied.or_else(|| {
-        buffer.data::<Arc<DmabufData>>().and_then(|data| {
-            compositor
-                .egl
-                .as_ref()
-                .and_then(|importer| data.egl_pixels(importer))
-        })
-    });
-
-    let Some((layout, pixels)) = copied else {
+    let Some((layout, pixels)) = read_buffer_pixels(&buffer, compositor) else {
         if let Some(data) = buffer.data::<Arc<DmabufData>>() {
             tracing::debug!(
                 app = state.app_id,
@@ -312,6 +305,100 @@ fn commit_surface(data: &Arc<Mutex<SurfaceState>>, compositor: &CompositorState)
     };
     publish_or_coalesce(&mut state, &app, pending);
     release_buffer(&buffer);
+}
+
+/// 读取 wl_shm / linux-dmabuf buffer 的 CPU 像素；两者输出都是去 padding
+/// 的 32 位像素。
+fn read_buffer_pixels(
+    buffer: &wl_buffer::WlBuffer,
+    compositor: &CompositorState,
+) -> Option<(super::shm::Layout, Vec<u8>)> {
+    let copied = buffer
+        .data::<Arc<BufferData>>()
+        .and_then(|data| data.copy_pixels())
+        .or_else(|| {
+            buffer
+                .data::<Arc<DmabufData>>()
+                .and_then(|data| data.copy_pixels())
+        });
+
+    #[cfg(not(target_env = "musl"))]
+    let copied = copied.or_else(|| {
+        buffer.data::<Arc<DmabufData>>().and_then(|data| {
+            compositor
+                .egl
+                .as_ref()
+                .and_then(|importer| data.egl_pixels(importer))
+        })
+    });
+
+    copied
+}
+
+/// popup commit：裁剪到 popup window geometry，再叠加到父窗口基础帧上。
+fn commit_popup_surface(
+    state: &SurfaceState,
+    compositor: &CompositorState,
+    buffer: &wl_buffer::WlBuffer,
+) {
+    let Some(popup_window) = state.window else {
+        return;
+    };
+    let popup = compositor
+        .popups
+        .lock()
+        .expect("popups poisoned")
+        .get(&popup_window)
+        .map(|popup| (popup.root, popup.position, popup.geometry));
+    let Some((root, position, geometry)) = popup else {
+        tracing::debug!(
+            app = state.app_id,
+            popup_window,
+            "popup 已销毁，丢弃 commit"
+        );
+        return;
+    };
+    let Some(app) = state
+        .registry
+        .as_ref()
+        .and_then(|registry| registry.get(state.app_id))
+    else {
+        return;
+    };
+    let Some(parent) = app.window(root) else {
+        return;
+    };
+
+    // popup 必须 CPU 读回：零拷贝 dmabuf 无法和父窗口帧做像素级合成。
+    let Some((layout, pixels)) = read_buffer_pixels(buffer, compositor) else {
+        tracing::debug!(app = state.app_id, popup_window, "popup buffer 读回失败");
+        return;
+    };
+    let (width, height, pixels) =
+        crop_to_window_geometry(layout.width, layout.height, pixels, geometry);
+    parent.set_popup_overlay(
+        popup_window,
+        PopupOverlay {
+            position,
+            width: width as u32,
+            height: height as u32,
+            format: layout.format,
+            pixels: pixels.into(),
+        },
+    );
+    if let Some(registry) = &state.registry {
+        registry.bump();
+    }
+    tracing::debug!(
+        app = state.app_id,
+        parent = root,
+        popup = popup_window,
+        x = position.0,
+        y = position.1,
+        width,
+        height,
+        "popup 已合成到父窗口"
+    );
 }
 
 /// 按窗口 fps 决定立即发布还是 latest-wins 暂存；暂存帧被覆盖时
@@ -361,16 +448,30 @@ pub(super) fn publish_pending(
     let Some(window) = app.window(window_id) else {
         return;
     };
+    let PendingFrame {
+        width: buffer_width,
+        height: buffer_height,
+        format,
+        transform,
+        scale,
+        pixels,
+        dmabuf,
+        release,
+    } = pending;
+    // xdg_surface.set_window_geometry 定义可见区域；surface buffer 可能带
+    // 阴影/边距，client 只应显示 geometry 部分。
+    let (width, height, pixels) =
+        crop_to_window_geometry(buffer_width, buffer_height, pixels, window.geometry());
     let meta = FrameMeta {
         app: state.app_id,
         window: window_id,
         serial: window.next_serial(),
-        width: pending.width as u32,
-        height: pending.height as u32,
-        format: pending.format,
-        transform: pending.transform,
-        scale: pending.scale,
-        pixel_len: pending.pixels.len() as u32,
+        width: width as u32,
+        height: height as u32,
+        format,
+        transform,
+        scale,
+        pixel_len: pixels.len() as u32,
         codec: litway_protocol::FrameCodec::Raw,
     };
     tracing::debug!(
@@ -395,18 +496,79 @@ pub(super) fn publish_pending(
         bytes = meta.pixel_len,
     );
     window.metrics.record_publish(meta.pixel_len as u64);
-    let frame = Arc::new(match pending.dmabuf {
-        Some(dmabuf) => Frame::dmabuf(meta, dmabuf, pending.release),
-        None => Frame::cpu(meta, pending.pixels.into()),
+    let frame = Arc::new(match dmabuf {
+        Some(dmabuf) => Frame::dmabuf(meta, dmabuf, release),
+        None => Frame::cpu(meta, pixels.into()),
     });
-    window.latest.store(Some(frame.clone()));
+    // base 保留未叠加 popup 的版本；publish_frame 会按需合成 latest。
+    window.publish_frame(frame);
     // app.latest 保留给 list/screenshot 兼容：取最近发布的窗口帧。
-    app.latest.store(Some(frame));
+    if let Some(latest) = window.latest.load_full() {
+        app.latest.store(Some(latest));
+    }
     state.last_publish = Some(Instant::now());
+}
+
+/// 按 window geometry 裁剪 32 位像素；geometry 越界时保持原图。
+fn crop_to_window_geometry(
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+    geometry: (i32, i32, u32, u32),
+) -> (usize, usize, Vec<u8>) {
+    let (x, y, crop_w, crop_h) = (
+        geometry.0.max(0) as usize,
+        geometry.1.max(0) as usize,
+        geometry.2 as usize,
+        geometry.3 as usize,
+    );
+    if crop_w == 0
+        || crop_h == 0
+        || x + crop_w > width
+        || y + crop_h > height
+        || pixels.len() != width * height * 4
+    {
+        return (width, height, pixels);
+    }
+    if (x, y, crop_w, crop_h) == (0, 0, width, height) {
+        return (width, height, pixels);
+    }
+    let mut out = vec![0u8; crop_w * crop_h * 4];
+    for row in 0..crop_h {
+        let src = ((y + row) * width + x) * 4;
+        let dst = row * crop_w * 4;
+        out[dst..dst + crop_w * 4].copy_from_slice(&pixels[src..src + crop_w * 4]);
+    }
+    (crop_w, crop_h, out)
 }
 
 fn release_buffer(buffer: &wl_buffer::WlBuffer) {
     if buffer.is_alive() {
         buffer.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crops_pixels_to_window_geometry() {
+        // 4x4 像素，每像素 4 字节，按 (1,1,2,2) 裁剪。
+        let pixels: Vec<u8> = (0..4 * 4 * 4).map(|n| n as u8).collect();
+        let (width, height, cropped) = crop_to_window_geometry(4, 4, pixels, (1, 1, 2, 2));
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(cropped.len(), 2 * 2 * 4);
+        // 原 (1,1) 像素 → 裁剪后 (0,0)。
+        assert_eq!(&cropped[0..4], &[20, 21, 22, 23]);
+        assert_eq!(&cropped[4..8], &[24, 25, 26, 27]);
+    }
+
+    #[test]
+    fn invalid_geometry_keeps_frame() {
+        let pixels = vec![7u8; 4 * 4 * 4];
+        let (width, height, kept) = crop_to_window_geometry(4, 4, pixels, (3, 3, 2, 2));
+        assert_eq!((width, height), (4, 4));
+        assert_eq!(kept.len(), 4 * 4 * 4);
     }
 }

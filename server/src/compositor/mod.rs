@@ -396,6 +396,8 @@ fn init(
             dmabuf_slot: AtomicU64::new(1),
             pointer_focus: Mutex::new(None),
             keyboard_focus: Mutex::new(None),
+            popups: Mutex::new(HashMap::new()),
+            popup_resources: Mutex::new(HashMap::new()),
         },
         display_handle,
         listener,

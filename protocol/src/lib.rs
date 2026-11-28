@@ -21,13 +21,21 @@ use serde::{Deserialize, Serialize};
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
 /// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk；
 /// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent。
-pub const PROTOCOL_VERSION: u16 = 26;
+pub const PROTOCOL_VERSION: u16 = 27;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
 
 /// 每个 xdg_toplevel 的稳定窗口标识。
 pub type WindowId = u64;
+
+/// 窗口角色：普通 toplevel 或 xdg_popup。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowKind {
+    #[default]
+    Toplevel,
+    Popup,
+}
 
 /// 远端 PTY 的终端尺寸（字符行列）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +250,12 @@ pub enum ServerMsg {
         title: Option<String>,
         width: u32,
         height: u32,
+        /// popup 的父窗口；toplevel 为 None。
+        parent: Option<WindowId>,
+        /// popup 相对父窗口左上角的坐标；toplevel 为 0。
+        x: i32,
+        y: i32,
+        kind: WindowKind,
     },
     WindowMeta {
         window: WindowId,

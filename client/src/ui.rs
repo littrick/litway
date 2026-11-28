@@ -12,9 +12,12 @@ use gpui::{
     KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
     Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta, ScrollWheelEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations, WindowHandle,
-    WindowOptions, canvas, div, img, point, prelude::*, px, rgb, rgba, size,
+    WindowKind as GpuiWindowKind, WindowOptions, canvas, div, img, point, prelude::*, px, rgb,
+    rgba, size,
 };
-use litway_protocol::{ClientMsg, WindowId, format_latency, format_rate};
+use litway_protocol::{
+    ClientMsg, WindowId, WindowKind as ProtocolWindowKind, format_latency, format_rate,
+};
 
 use crate::store::{ClientState, PreparedFrame, WindowRequest, WindowSlot};
 
@@ -142,44 +145,111 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                     let slot = slot.clone();
                     let view_state = state.clone();
                     let (width, height) = slot.size();
+                    let is_popup = slot.kind() == ProtocolWindowKind::Popup;
+                    // popup 需要父窗口在屏幕上；父窗口还没创建时下一拍再试。
+                    let parent_info = slot.parent().and_then(|parent| {
+                        windows.get(&parent).and_then(|handle| {
+                            handle
+                                .update(cx, |_, window, _| {
+                                    // window_bounds/calculate_client_rect 给出内容区
+                                    // 原点；bounds() 是创建时的外框参数，带标题栏偏移。
+                                    (
+                                        window.window_bounds().get_bounds(),
+                                        window.scale_factor(),
+                                    )
+                                })
+                                .ok()
+                        })
+                    });
+                    if is_popup && slot.parent().is_some() && parent_info.is_none() {
+                        continue;
+                    }
+                    // APP 尺寸/坐标是物理像素，GPUI 窗口是逻辑像素；
+                    // popup 必须按父窗口的 DPI 缩放换算，否则位置和大小都会偏大。
+                    // 优先用“父 surface 物理宽 / GPUI 逻辑宽”，比
+                    // window.scale_factor() 更可靠；后者在部分 Windows
+                    // 环境下返回 1.0。
+                    let parent_surface_size = slot
+                        .parent()
+                        .and_then(|parent| state.window(parent))
+                        .map(|slot| slot.size())
+                        .unwrap_or((0, 0));
+                    let display_scale = if is_popup {
+                        parent_info
+                            .and_then(|(bounds, scale)| {
+                                let surface_width = parent_surface_size.0 as f32;
+                                let logical_width = f32::from(bounds.size.width);
+                                (logical_width > 0.0)
+                                    .then_some((surface_width / logical_width).max(0.01))
+                                    .or(Some(scale.max(0.01)))
+                            })
+                            .unwrap_or(1.0)
+                    } else {
+                        1.0
+                    };
                     // Wayland 下窗口位置由合成器决定。GPUI 会把这里的
                     // origin 带进 xdg_surface.set_window_geometry；如果保留
                     // (80,80)，合成器会把内容偏移 80px，拖动缩放时表现为
                     // 窗口位置跳变。X11/Windows 仍用 80,80 作为初始位置。
-                    let origin = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    let origin = if let Some((parent_bounds, _)) = parent_info {
+                        let (x, y) = slot.position();
+                        parent_bounds.origin
+                            + point(
+                                px(x as f32 / display_scale),
+                                px(y as f32 / display_scale),
+                            )
+                    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
                         point(px(0.), px(0.))
                     } else {
                         point(px(80.), px(80.))
                     };
-                    let header = if show_titlebar { HEADER_HEIGHT } else { 0.0 };
+                    let header = if show_titlebar && !is_popup {
+                        HEADER_HEIGHT
+                    } else {
+                        0.0
+                    };
+                    let (content_width, content_height) = if is_popup {
+                        (
+                            (width as f32 / display_scale).max(1.0),
+                            (height as f32 / display_scale).max(1.0),
+                        )
+                    } else if width > 0 {
+                        (width.max(MIN_CONTENT_WIDTH) as f32, height.max(MIN_CONTENT_HEIGHT) as f32)
+                    } else {
+                        (800., 600.)
+                    };
                     let bounds = Bounds::new(
                         origin,
-                        size(
-                            px(if width > 0 {
-                                width.max(MIN_CONTENT_WIDTH) as f32
-                            } else {
-                                800.
-                            }),
-                            px(if height > 0 {
-                                height.max(MIN_CONTENT_HEIGHT) as f32 + header
-                            } else {
-                                600. + header
-                            }),
-                        ),
+                        size(px(content_width), px(content_height + header)),
                     );
-                    let options = WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(size(
+                    let min_size = if is_popup {
+                        size(px(content_width), px(content_height))
+                    } else {
+                        size(
                             px(MIN_CONTENT_WIDTH as f32),
                             px((MIN_CONTENT_HEIGHT as f32) + header),
-                        )),
+                        )
+                    };
+                    let options = WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_min_size: Some(min_size),
+                        kind: if is_popup {
+                            GpuiWindowKind::PopUp
+                        } else {
+                            GpuiWindowKind::Normal
+                        },
+                        is_resizable: !is_popup,
+                        is_minimizable: !is_popup,
+                        is_movable: !is_popup,
                         // 显示自绘标题栏时隐藏平台默认标题栏；关闭自绘
                         // 标题栏时交回系统装饰，窗口仍可拖动/关闭。
-                        titlebar: show_titlebar.then(|| TitlebarOptions {
+                        titlebar: (show_titlebar && !is_popup).then(|| TitlebarOptions {
                             appears_transparent: true,
                             ..Default::default()
                         }),
-                        window_decorations: Some(if show_titlebar {
+                        window_decorations: Some(if is_popup {
+                            WindowDecorations::Client
+                        } else if show_titlebar {
                             WindowDecorations::Client
                         } else {
                             WindowDecorations::Server
@@ -187,7 +257,17 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                         ..Default::default()
                     };
                     match cx.open_window(options, move |_, cx| {
-                        cx.new(|cx| WindowView::new(view_state, id, slot, show_titlebar, cx))
+                        cx.new(|cx| {
+                            WindowView::new(
+                                view_state,
+                                id,
+                                slot,
+                                show_titlebar && !is_popup,
+                                is_popup,
+                                display_scale,
+                                cx,
+                            )
+                        })
                     }) {
                         Ok(handle) => {
                             let close_state = state.clone();
@@ -558,6 +638,10 @@ struct WindowView {
     last_rtt_us: u64,
     /// 是否绘制 client 自绘标题栏/菜单栏。
     show_titlebar: bool,
+    /// xdg_popup 窗口：无标题栏/HUD/resize。
+    is_popup: bool,
+    /// popup 的物理像素→GPUI 逻辑像素比例。
+    display_scale: f32,
     focus_handle: FocusHandle,
     /// 上次回报给 server 的窗口状态：(maximized, fullscreen, minimized)。
     reported_state: Option<(bool, bool, bool)>,
@@ -577,6 +661,8 @@ impl WindowView {
         window: WindowId,
         slot: Arc<WindowSlot>,
         show_titlebar: bool,
+        is_popup: bool,
+        display_scale: f32,
         cx: &mut Context<Self>,
     ) -> Self {
         let title = window_title(window, &slot);
@@ -584,6 +670,8 @@ impl WindowView {
             state,
             window,
             show_titlebar,
+            is_popup,
+            display_scale: display_scale.max(0.01),
             image: None,
             retired_images: Vec::new(),
             serial: 0,
@@ -707,6 +795,9 @@ impl WindowView {
     /// HUD 的 2 秒平均指标；server 数据来自周期 Metrics，client 数据来自
     /// WindowSlot 滚动样本。
     fn hud_lines(&self) -> Vec<HudLine> {
+        if self.is_popup {
+            return Vec::new();
+        }
         let slot = self.state.window(self.window);
         let decode_us = slot.as_ref().map(|slot| slot.decode_avg_us()).unwrap_or(0);
         let network_us = slot.as_ref().map(|slot| slot.network_avg_us()).unwrap_or(0);
@@ -1028,10 +1119,16 @@ impl WindowView {
             // 像素，这里按当前显示器缩放系数换回来。server 可能下发 1x1
             // 等极小尺寸；GPUI/Blade 在极小 surface 上可能触发 GPU device
             // lost，这里兜底到最小可绘制尺寸。
-            let scale = window.scale_factor().max(0.01);
+            let scale = if self.is_popup {
+                self.display_scale
+            } else {
+                window.scale_factor().max(0.01)
+            };
+            let min_width = if self.is_popup { 1 } else { MIN_CONTENT_WIDTH };
+            let min_height = if self.is_popup { 1 } else { MIN_CONTENT_HEIGHT };
             window.resize(size(
-                px(width.max(MIN_CONTENT_WIDTH) as f32 / scale),
-                px(height.max(MIN_CONTENT_HEIGHT) as f32 / scale + self.header_height()),
+                px(width.max(min_width) as f32 / scale),
+                px(height.max(min_height) as f32 / scale + self.header_height()),
             ));
             self.applied_size = self.size;
             self.server_size_pending = false;
@@ -1043,6 +1140,10 @@ impl WindowView {
     }
 
     fn detect_user_resize(&mut self, window: &Window) {
+        if self.is_popup {
+            // popup 不支持用户 resize；避免把物理/逻辑换算回写给 server。
+            return;
+        }
         let now = Instant::now();
         let bounds = window.bounds().size;
         // GPUI 坐标是逻辑像素（DIP）；APP surface 按物理像素渲染，才能
@@ -1384,6 +1485,15 @@ impl Render for WindowView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, window, _| {
+                                    if this.is_popup {
+                                        this.pointer(
+                                            event.position,
+                                            window.scale_factor(),
+                                            Some(MouseButton::Left),
+                                            true,
+                                        );
+                                        return;
+                                    }
                                     let size = window.bounds().size;
                                     let width = f32::from(size.width);
                                     let height = f32::from(size.height);
@@ -1452,35 +1562,39 @@ impl Render for WindowView {
                                     .into_any_element(),
                             }),
                     )
-                    .child(
-                        div()
-                            .id("hud")
-                            .absolute()
-                            .top(px(8.))
-                            .left(px(8.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .p(px(8.))
-                            .rounded(px(4.))
-                            .bg(rgba(0x0000004d))
-                            .text_size(px(11.))
-                            .text_color(rgb(0xffffff))
-                            .children(hud.into_iter().map(|line| {
-                                div()
-                                    .text_color(rgb(line.severity.color()))
-                                    .child(line.text)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("resize")
-                            .absolute()
-                            .bottom_0()
-                            .right_0()
-                            .size(px(16.))
-                            .bg(rgb(0x444444)),
-                    ),
+                    .when(!hud.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id("hud")
+                                .absolute()
+                                .top(px(8.))
+                                .left(px(8.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .p(px(8.))
+                                .rounded(px(4.))
+                                .bg(rgba(0x0000004d))
+                                .text_size(px(11.))
+                                .text_color(rgb(0xffffff))
+                                .children(hud.into_iter().map(|line| {
+                                    div()
+                                        .text_color(rgb(line.severity.color()))
+                                        .child(line.text)
+                                })),
+                        )
+                    })
+                    .when(!self.is_popup, |el| {
+                        el.child(
+                            div()
+                                .id("resize")
+                                .absolute()
+                                .bottom_0()
+                                .right_0()
+                                .size(px(16.))
+                                .bg(rgb(0x444444)),
+                        )
+                    }),
             )
     }
 }

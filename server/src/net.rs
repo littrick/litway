@@ -2073,14 +2073,23 @@ where
                 .expect("window title poisoned")
                 .clone()
                 .or_else(|| meta.title.clone());
-            let width = window_latest
-                .as_ref()
-                .map(|frame| frame.meta.width)
-                .unwrap_or(config.width);
-            let height = window_latest
-                .as_ref()
-                .map(|frame| frame.meta.height)
-                .unwrap_or(config.height);
+            // popup 尺寸以 positioner/configure 为准；surface buffer 可能
+            // 被客户端按整窗分配，直接用 frame meta 会把弹窗放大。
+            let (width, height) = if window.kind == litway_protocol::WindowKind::Popup {
+                let config = *window.config.lock().expect("window config poisoned");
+                (config.width, config.height)
+            } else {
+                (
+                    window_latest
+                        .as_ref()
+                        .map(|frame| frame.meta.width)
+                        .unwrap_or(config.width),
+                    window_latest
+                        .as_ref()
+                        .map(|frame| frame.meta.height)
+                        .unwrap_or(config.height),
+                )
+            };
             let window_serial = window_latest
                 .as_ref()
                 .map(|frame| frame.meta.serial)
@@ -2096,6 +2105,10 @@ where
                             title: title.clone(),
                             width,
                             height,
+                            parent: window.parent,
+                            x: window.position.0,
+                            y: window.position.1,
+                            kind: window.kind,
                         },
                     )
                     .await?;

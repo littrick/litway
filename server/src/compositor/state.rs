@@ -64,6 +64,15 @@ pub(super) struct CompositorState {
     pub pointer_focus: Mutex<Option<(AppId, litway_protocol::WindowId)>>,
     /// 全局 keyboard focus，处理方式同 pointer。
     pub keyboard_focus: Mutex<Option<(AppId, litway_protocol::WindowId)>>,
+    /// 所有存活 popup 的呈现/输入状态；popup 不再对应独立 client 窗口。
+    pub popups: Mutex<HashMap<litway_protocol::WindowId, super::xdg::PopupRecord>>,
+    /// popup window → xdg_popup，用于发送 `popup_done`。
+    pub popup_resources: Mutex<
+        HashMap<
+            litway_protocol::WindowId,
+            wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup,
+        >,
+    >,
 }
 
 /// 编码耗时的采样间隔；1ms tick 不必每次都加锁读滑动均值。
@@ -83,6 +92,21 @@ fn callback_interval(configured: Duration, encode_frame: Option<Duration>) -> Du
     };
     let paced = encode_frame.saturating_mul(PACING_MARGIN_NUM) / PACING_MARGIN_DEN;
     paced.max(configured)
+}
+
+/// 把 root 坐标换算成 popup surface 本地坐标；点不在 popup 内时返回 None。
+fn popup_local_coords(popup: &super::xdg::PopupRecord, x: f32, y: f32) -> Option<(f32, f32)> {
+    let (geometry_x, geometry_y, width, height) = popup.geometry;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let local_x = x - popup.position.0 as f32;
+    let local_y = y - popup.position.1 as f32;
+    if local_x < 0.0 || local_y < 0.0 || local_x >= width as f32 || local_y >= height as f32 {
+        return None;
+    }
+    // 叠加层从 window geometry 左上角开始裁剪，surface 坐标要加回偏移。
+    Some((local_x + geometry_x as f32, local_y + geometry_y as f32))
 }
 
 impl CompositorState {
@@ -253,6 +277,47 @@ impl CompositorState {
         }
     }
 
+    /// 返回某个 toplevel 上最上层 popup 的 window id；没有时返回 None。
+    fn popup_keyboard_target(
+        &self,
+        root: litway_protocol::WindowId,
+    ) -> Option<litway_protocol::WindowId> {
+        self.popups
+            .lock()
+            .expect("popups poisoned")
+            .iter()
+            .filter(|(_, popup)| popup.root == root)
+            .map(|(window, _)| *window)
+            .max()
+    }
+
+    /// 命中测试：返回点所在的最上层 popup 及其 surface 本地坐标。
+    ///
+    /// popup 的 position 相对 root 可见区域；本地坐标要加回 popup 自己的
+    /// window geometry 偏移，因为叠加层是从 geometry 左上角裁剪出来的。
+    fn popup_target(
+        &self,
+        root: litway_protocol::WindowId,
+        x: f32,
+        y: f32,
+    ) -> Option<(litway_protocol::WindowId, f32, f32)> {
+        let popups = self.popups.lock().expect("popups poisoned");
+        let mut best: Option<(litway_protocol::WindowId, f32, f32)> = None;
+        for (window, popup) in popups.iter() {
+            if popup.root != root {
+                continue;
+            }
+            if let Some((local_x, local_y)) = popup_local_coords(popup, x, y)
+                && best
+                    .as_ref()
+                    .is_none_or(|(best_window, _, _)| window > best_window)
+            {
+                best = Some((*window, local_x, local_y));
+            }
+        }
+        best
+    }
+
     fn key_event(
         &self,
         window: litway_protocol::WindowId,
@@ -260,18 +325,20 @@ impl CompositorState {
         pressed: bool,
         modifiers: u32,
     ) {
+        // popup 打开时键盘焦点在 popup surface 上，否则菜单键盘导航失效。
+        let target = self.popup_keyboard_target(window).unwrap_or(window);
         let Some((app_id, surface)) = self
             .window_surfaces
             .lock()
             .expect("window surfaces poisoned")
-            .get(&window)
+            .get(&target)
             .cloned()
         else {
             return;
         };
         let serial = self.next_configure_serial();
         let previous = *self.keyboard_focus.lock().expect("keyboard focus poisoned");
-        if previous != Some((app_id, window)) {
+        if previous != Some((app_id, target)) {
             if let Some((old_app, old_window)) = previous {
                 let old_surface = self
                     .window_surfaces
@@ -297,8 +364,8 @@ impl CompositorState {
                 return;
             };
             keyboard.enter(serial, &surface, Vec::new());
-            handles.keyboard_window = Some(window);
-            *self.keyboard_focus.lock().expect("keyboard focus poisoned") = Some((app_id, window));
+            handles.keyboard_window = Some(target);
+            *self.keyboard_focus.lock().expect("keyboard focus poisoned") = Some((app_id, target));
         }
         let mut apps = self.apps.lock().expect("app handles poisoned");
         let Some(handles) = apps.get_mut(&app_id) else {
@@ -315,7 +382,7 @@ impl CompositorState {
         };
         keyboard.key(serial, 0, keycode, state);
         tracing::debug!(
-            window,
+            window = target,
             app = app_id,
             keycode,
             pressed,
@@ -394,11 +461,21 @@ impl CompositorState {
         y: f32,
         button: Option<(u32, bool)>,
     ) {
-        let Some((app_id, pointer)) = self.ensure_pointer_focus(window, x, y) else {
+        // popup 已合成进父窗口；点在 popup 上时把事件转发给 popup
+        // surface，点在 popup 外则按 grab 语义关闭 popup 后再交给父窗口。
+        let (target, target_x, target_y) = if let Some(target) = self.popup_target(window, x, y) {
+            target
+        } else {
+            if button.is_some_and(|(_, pressed)| pressed) {
+                self.dismiss_popups_for_parent(window);
+            }
+            (window, x, y)
+        };
+        let Some((app_id, pointer)) = self.ensure_pointer_focus(target, target_x, target_y) else {
             return;
         };
         let serial = self.next_configure_serial();
-        pointer.motion(0, x as f64, y as f64);
+        pointer.motion(0, target_x as f64, target_y as f64);
         if let Some((button, pressed)) = button {
             let state = if pressed {
                 wl_pointer::ButtonState::Pressed
@@ -409,17 +486,24 @@ impl CompositorState {
         }
         pointer.frame();
         tracing::debug!(
-            window,
+            window = target,
             app = app_id,
-            x,
-            y,
+            x = target_x,
+            y = target_y,
             ?button,
             "injected pointer input"
         );
     }
 
     fn pointer_axis(&self, window: litway_protocol::WindowId, axis: u8, value: f32) {
-        let Some((app_id, pointer)) = self.ensure_pointer_focus(window, 0.0, 0.0) else {
+        // 滚轮跟随当前 pointer focus：popup 打开时应滚动 popup 内容。
+        let target = self
+            .pointer_focus
+            .lock()
+            .expect("pointer focus poisoned")
+            .map(|(_, window)| window)
+            .unwrap_or(window);
+        let Some((app_id, pointer)) = self.ensure_pointer_focus(target, 0.0, 0.0) else {
             return;
         };
         let axis = if axis == 0 {
@@ -473,6 +557,93 @@ impl CompositorState {
             fps = config.fps,
             "应用动态配置"
         );
+    }
+
+    /// 销毁一个 popup 并清理协议/输入/叠加层状态。
+    pub(super) fn destroy_popup(&self, window: litway_protocol::WindowId) {
+        self.window_surfaces
+            .lock()
+            .expect("window surfaces poisoned")
+            .remove(&window);
+        let record = self.popups.lock().expect("popups poisoned").remove(&window);
+        self.popup_resources
+            .lock()
+            .expect("popup resources poisoned")
+            .remove(&window);
+        if self
+            .pointer_focus
+            .lock()
+            .expect("pointer focus poisoned")
+            .is_some_and(|(_, focused)| focused == window)
+        {
+            *self.pointer_focus.lock().expect("pointer focus poisoned") = None;
+        }
+        if self
+            .keyboard_focus
+            .lock()
+            .expect("keyboard focus poisoned")
+            .is_some_and(|(_, focused)| focused == window)
+        {
+            *self.keyboard_focus.lock().expect("keyboard focus poisoned") = None;
+        }
+
+        // 子 popup 以当前 popup 为直接父对象，需要一起销毁。
+        let children: Vec<_> = self
+            .popups
+            .lock()
+            .expect("popups poisoned")
+            .iter()
+            .filter(|(_, popup)| popup.parent == window)
+            .map(|(child, _)| *child)
+            .collect();
+        for child in children {
+            self.destroy_popup(child);
+        }
+
+        // 移除父窗口上的叠加层，并让 writer 重发去掉 popup 的画面。
+        if let Some(record) = record
+            && let Some((_, parent)) = self.registry.find_window(record.root)
+            && parent.remove_popup_overlay(window)
+        {
+            self.registry.bump();
+        }
+    }
+
+    /// 点击 root 窗口上 popup 之外的区域时关闭所有 popup。
+    fn dismiss_popups_for_parent(&self, parent: litway_protocol::WindowId) {
+        let popups: Vec<_> = {
+            let records = self.popups.lock().expect("popups poisoned");
+            let resources = self
+                .popup_resources
+                .lock()
+                .expect("popup resources poisoned");
+            records
+                .iter()
+                .filter(|(_, popup)| popup.root == parent || popup.parent == parent)
+                .map(|(window, _)| (*window, resources.get(window).cloned()))
+                .collect()
+        };
+        for (window, popup) in popups {
+            if !self
+                .popups
+                .lock()
+                .expect("popups poisoned")
+                .contains_key(&window)
+            {
+                continue;
+            }
+            if let Some(popup) = popup
+                && popup.is_alive()
+            {
+                popup.popup_done();
+            }
+            self.destroy_popup(window);
+        }
+    }
+
+    /// root 窗口销毁时清理挂在其上的所有 popup（含嵌套子 popup）。
+    pub(super) fn destroy_popups_for_parent(&self, parent: litway_protocol::WindowId) {
+        self.dismiss_popups_for_parent(parent);
     }
 
     /// 清理已从 registry 消失的 app 对应的 surface 与资源句柄。
@@ -638,6 +809,24 @@ mod tests {
     }
 
     #[test]
+    fn popup_local_coords_clip_and_apply_geometry_offset() {
+        let popup = super::super::xdg::PopupRecord {
+            parent: 1,
+            root: 1,
+            position: (100, 50),
+            geometry: (2, 3, 80, 40),
+            grabbed: true,
+        };
+        // 点 (101,52) 在 popup 内，surface 坐标 = 叠加层坐标 + geometry 偏移。
+        assert_eq!(popup_local_coords(&popup, 101.0, 52.0), Some((3.0, 5.0)));
+        // 左下角 (179,89) 在范围内；(180,90) 已在右/下边界外。
+        assert_eq!(popup_local_coords(&popup, 179.0, 89.0), Some((81.0, 42.0)));
+        assert_eq!(popup_local_coords(&popup, 180.0, 89.0), None);
+        assert_eq!(popup_local_coords(&popup, 179.0, 90.0), None);
+        assert_eq!(popup_local_coords(&popup, 99.0, 50.0), None);
+    }
+
+    #[test]
     fn cleanup_removes_surfaces_and_handles_for_missing_apps() {
         let registry = Arc::new(AppRegistry::new());
         registry.add(1, AppConfig::default());
@@ -663,6 +852,8 @@ mod tests {
             dmabuf_slot: AtomicU64::new(1),
             pointer_focus: Mutex::new(None),
             keyboard_focus: Mutex::new(None),
+            popups: Mutex::new(HashMap::new()),
+            popup_resources: Mutex::new(HashMap::new()),
         };
 
         state.cleanup_missing();

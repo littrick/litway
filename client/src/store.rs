@@ -12,7 +12,8 @@ use std::time::Instant;
 use arc_swap::{ArcSwap, ArcSwapOption};
 
 use litway_protocol::{
-    AppConfig, AppId, AppMeta, ClientMsg, Frame, Metrics, PixelFormat, ServerEnv, Traffic, WindowId,
+    AppConfig, AppId, AppMeta, ClientMsg, Frame, Metrics, PixelFormat, ServerEnv, Traffic,
+    WindowId, WindowKind,
 };
 
 use crate::audio::AudioCommand;
@@ -98,6 +99,11 @@ pub struct WindowSlot {
     pub width: AtomicU32,
     pub height: AtomicU32,
     pub fps: AtomicU16,
+    /// popup 的父窗口；toplevel 为 None。
+    pub parent: Option<WindowId>,
+    /// popup 相对父窗口左上角的坐标。
+    pub position: (i32, i32),
+    pub kind: WindowKind,
     pub latest: ArcSwapOption<Frame>,
     /// 最新一帧已转换的 BGRA 像素，等待 UI 线程取走。
     prepared: Mutex<Option<PreparedFrame>>,
@@ -122,13 +128,24 @@ pub struct WindowSlot {
 }
 
 impl WindowSlot {
-    fn new(app: AppId, title: Option<String>, width: u32, height: u32) -> Self {
+    fn new(
+        app: AppId,
+        title: Option<String>,
+        width: u32,
+        height: u32,
+        parent: Option<WindowId>,
+        position: (i32, i32),
+        kind: WindowKind,
+    ) -> Self {
         Self {
             app,
             title: Mutex::new(title),
             width: AtomicU32::new(width),
             height: AtomicU32::new(height),
             fps: AtomicU16::new(0),
+            parent,
+            position,
+            kind,
             latest: ArcSwapOption::empty(),
             prepared: Mutex::new(None),
             render_times: Mutex::new(VecDeque::new()),
@@ -174,6 +191,18 @@ impl WindowSlot {
 
     pub fn fps(&self) -> u16 {
         self.fps.load(Ordering::Relaxed)
+    }
+
+    pub fn kind(&self) -> WindowKind {
+        self.kind
+    }
+
+    pub fn parent(&self) -> Option<WindowId> {
+        self.parent
+    }
+
+    pub fn position(&self) -> (i32, i32) {
+        self.position
     }
 
     pub fn record_received(&self, serial: u64) {
@@ -498,6 +527,31 @@ impl ClientState {
         width: u32,
         height: u32,
     ) -> Arc<WindowSlot> {
+        self.open_window_ext(
+            window,
+            app,
+            title,
+            width,
+            height,
+            None,
+            (0, 0),
+            WindowKind::Toplevel,
+        )
+    }
+
+    /// 带 popup 元数据的窗口创建入口。
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_window_ext(
+        &self,
+        window: WindowId,
+        app: AppId,
+        title: Option<String>,
+        width: u32,
+        height: u32,
+        parent: Option<WindowId>,
+        position: (i32, i32),
+        kind: WindowKind,
+    ) -> Arc<WindowSlot> {
         let mut windows = self.windows.write().expect("client state poisoned");
         if let Some(slot) = windows.get(&window) {
             *slot.title.lock().expect("window title poisoned") = title;
@@ -505,7 +559,9 @@ impl ClientState {
             slot.height.store(height, Ordering::Relaxed);
             return slot.clone();
         }
-        let slot = Arc::new(WindowSlot::new(app, title, width, height));
+        let slot = Arc::new(WindowSlot::new(
+            app, title, width, height, parent, position, kind,
+        ));
         windows.insert(window, slot.clone());
         slot
     }
@@ -926,7 +982,7 @@ mod tests {
 
     #[test]
     fn rolling_stage_averages_track_recent_samples() {
-        let slot = WindowSlot::new(7, None, 640, 480);
+        let slot = WindowSlot::new(7, None, 640, 480, None, (0, 0), WindowKind::Toplevel);
         slot.record_decode(1_000);
         slot.record_decode(3_000);
         assert_eq!(slot.decode_avg_us(), 2_000);
@@ -945,7 +1001,7 @@ mod tests {
 
     #[test]
     fn rate_chain_counters_are_distinct() {
-        let slot = WindowSlot::new(7, None, 640, 480);
+        let slot = WindowSlot::new(7, None, 640, 480, None, (0, 0), WindowKind::Toplevel);
         slot.record_arrival();
         std::thread::sleep(std::time::Duration::from_millis(10));
         slot.record_arrival();
@@ -981,6 +1037,17 @@ mod tests {
         slot.record_ui_work(1_000);
         slot.record_ui_work(3_000);
         assert_eq!(slot.ui_work_avg_us(), 2_000);
+    }
+
+    #[test]
+    fn popup_slot_keeps_parent_and_position() {
+        let state = ClientState::new();
+        let slot =
+            state.open_window_ext(9, 1, None, 200, 120, Some(2), (40, 60), WindowKind::Popup);
+        assert_eq!(slot.kind(), WindowKind::Popup);
+        assert_eq!(slot.parent(), Some(2));
+        assert_eq!(slot.position(), (40, 60));
+        assert_eq!(slot.size(), (200, 120));
     }
 
     #[test]

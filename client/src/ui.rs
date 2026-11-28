@@ -8,15 +8,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, ImageSource, IntoElement, KeyDownEvent,
-    KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
-    Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta, ScrollWheelEvent, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations, WindowHandle,
-    WindowKind as GpuiWindowKind, WindowOptions, canvas, div, img, point, prelude::*, px, rgb,
-    rgba, size,
+    App, Application, Bounds, Context, CursorStyle, FocusHandle, ImageSource, IntoElement,
+    KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta, ScrollWheelEvent,
+    SharedString, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations,
+    WindowHandle, WindowKind as GpuiWindowKind, WindowOptions, canvas, div, img, point, prelude::*,
+    px, rgb, rgba, size,
 };
 use litway_protocol::{
-    ClientMsg, WindowId, WindowKind as ProtocolWindowKind, format_latency, format_rate,
+    ClientMsg, CursorShape, WindowId, WindowKind as ProtocolWindowKind, format_latency, format_rate,
 };
 
 use crate::store::{ClientState, PreparedFrame, WindowRequest, WindowSlot};
@@ -656,6 +656,8 @@ struct WindowView {
     last_maximized: bool,
     /// HUD 文本刷新节流。
     last_hud_at: Instant,
+    /// 已应用到本地窗口的光标形状，避免每帧重复设置。
+    cursor_shape: CursorShape,
 }
 
 impl WindowView {
@@ -669,6 +671,7 @@ impl WindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         let title = window_title(window, &slot);
+        let cursor_shape = slot.cursor_shape();
         let mut view = Self {
             state,
             window,
@@ -697,6 +700,7 @@ impl WindowView {
             last_fullscreen: false,
             last_maximized: false,
             last_hud_at: Instant::now(),
+            cursor_shape,
         };
         // 首帧不受预算限制；否则窗口打开后会先空白 100ms。
         view.refresh(None, Duration::ZERO);
@@ -1345,6 +1349,18 @@ impl WindowView {
 
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // server 根据远端 pointer focus 下发形状；这里只在变化时更新
+        // 本地窗口光标，避免每帧重设。
+        let cursor_shape = self
+            .state
+            .window(self.window)
+            .map(|slot| slot.cursor_shape())
+            .unwrap_or_default();
+        if cursor_shape != self.cursor_shape {
+            self.cursor_shape = cursor_shape;
+            tracing::debug!(window = self.window, ?cursor_shape, "apply cursor shape");
+            apply_window_cursor(cursor_shape);
+        }
         let image = self.image.clone();
         let hud = self.hud_lines();
         let right_padding = header_right_padding(window);
@@ -1467,6 +1483,79 @@ impl Render for WindowView {
                             // HTCAPTION 的非客户区拖拽。
                             .track_focus(&self.focus_handle)
                             .size_full()
+                            // 远端 cursor-shape 映射到内容区 hitbox；鼠标在
+                            // 本地标题栏时该 hitbox 不命中，不会误用远端光标。
+                            .when(
+                                matches!(
+                                    cursor_shape,
+                                    CursorShape::Default
+                                        | CursorShape::Help
+                                        | CursorShape::Progress
+                                        | CursorShape::Wait
+                                        | CursorShape::ZoomIn
+                                        | CursorShape::ZoomOut
+                                ),
+                                |el| el.cursor_default(),
+                            )
+                            .when(cursor_shape == CursorShape::Pointer, |el| el.cursor_pointer())
+                            .when(cursor_shape == CursorShape::ContextMenu, |el| {
+                                el.cursor_context_menu()
+                            })
+                            .when(cursor_shape == CursorShape::Text, |el| el.cursor_text())
+                            .when(cursor_shape == CursorShape::VerticalText, |el| {
+                                el.cursor_vertical_text()
+                            })
+                            .when(
+                                matches!(cursor_shape, CursorShape::Cell | CursorShape::Crosshair),
+                                |el| el.cursor_crosshair(),
+                            )
+                            .when(cursor_shape == CursorShape::Alias, |el| el.cursor_alias())
+                            .when(cursor_shape == CursorShape::Copy, |el| el.cursor_copy())
+                            .when(
+                                matches!(
+                                    cursor_shape,
+                                    CursorShape::Move | CursorShape::AllScroll
+                                ),
+                                |el| el.cursor_move(),
+                            )
+                            .when(cursor_shape == CursorShape::NoDrop, |el| el.cursor_no_drop())
+                            .when(cursor_shape == CursorShape::NotAllowed, |el| {
+                                el.cursor_not_allowed()
+                            })
+                            .when(cursor_shape == CursorShape::Grab, |el| el.cursor_grab())
+                            .when(cursor_shape == CursorShape::Grabbing, |el| {
+                                el.cursor_grabbing()
+                            })
+                            .when(cursor_shape == CursorShape::EResize, |el| el.cursor_e_resize())
+                            .when(cursor_shape == CursorShape::NResize, |el| el.cursor_n_resize())
+                            .when(
+                                matches!(
+                                    cursor_shape,
+                                    CursorShape::NeResize
+                                        | CursorShape::SwResize
+                                        | CursorShape::NeswResize
+                                ),
+                                |el| el.cursor_nesw_resize(),
+                            )
+                            .when(
+                                matches!(
+                                    cursor_shape,
+                                    CursorShape::NwResize
+                                        | CursorShape::SeResize
+                                        | CursorShape::NwseResize
+                                ),
+                                |el| el.cursor_nwse_resize(),
+                            )
+                            .when(cursor_shape == CursorShape::SResize, |el| el.cursor_s_resize())
+                            .when(cursor_shape == CursorShape::WResize, |el| el.cursor_w_resize())
+                            .when(cursor_shape == CursorShape::EwResize, |el| el.cursor_ew_resize())
+                            .when(cursor_shape == CursorShape::NsResize, |el| el.cursor_ns_resize())
+                            .when(cursor_shape == CursorShape::ColResize, |el| {
+                                el.cursor_col_resize()
+                            })
+                            .when(cursor_shape == CursorShape::RowResize, |el| {
+                                el.cursor_row_resize()
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1894,6 +1983,103 @@ fn start_remote_window_move(window: &mut Window) {
     window.start_window_move();
 }
 
+/// 应用远端下发的光标形状。
+///
+/// GPUI 在 Windows 上更新 `current_cursor` 后只在 None↔Some 变化时调用
+/// `SetCursor`，图形之间切换不会立即生效；这里额外直接 SetCursor，
+/// 保证 hover 时马上变化。
+/// GPUI 在 Windows 上从 Some→Some 切换 cursor 时不会立即 SetCursor；
+/// 形状变化时直接调用 Win32，保证 hover 立刻生效。持续移动时的光标由
+/// 内容元素的 hitbox cursor style 维持。
+fn apply_window_cursor(shape: CursorShape) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO,
+            IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, LoadCursorW,
+            SetCursor,
+        };
+        let cursor = match shape {
+            CursorShape::Default
+            | CursorShape::ContextMenu
+            | CursorShape::ZoomIn
+            | CursorShape::ZoomOut => IDC_ARROW,
+            CursorShape::Help => IDC_HELP,
+            CursorShape::Pointer
+            | CursorShape::Alias
+            | CursorShape::Copy
+            | CursorShape::Grab
+            | CursorShape::Grabbing => IDC_HAND,
+            CursorShape::Text | CursorShape::VerticalText => IDC_IBEAM,
+            CursorShape::Cell | CursorShape::Crosshair => IDC_CROSS,
+            CursorShape::Progress => IDC_APPSTARTING,
+            CursorShape::Wait => IDC_WAIT,
+            CursorShape::Move | CursorShape::AllScroll => IDC_SIZEALL,
+            CursorShape::NoDrop | CursorShape::NotAllowed => IDC_NO,
+            CursorShape::EResize
+            | CursorShape::WResize
+            | CursorShape::EwResize
+            | CursorShape::ColResize => IDC_SIZEWE,
+            CursorShape::NResize
+            | CursorShape::SResize
+            | CursorShape::NsResize
+            | CursorShape::RowResize => IDC_SIZENS,
+            CursorShape::NeResize | CursorShape::SwResize | CursorShape::NeswResize => {
+                IDC_SIZENESW
+            }
+            CursorShape::NwResize | CursorShape::SeResize | CursorShape::NwseResize => {
+                IDC_SIZENWSE
+            }
+        };
+        if let Ok(cursor) = unsafe { LoadCursorW(None, cursor) } {
+            unsafe {
+                SetCursor(Some(cursor));
+            }
+        }
+    }
+    let _ = shape;
+}
+
+/// Wayland cursor-shape → GPUI 本地光标。GPUI 没有 Help/Wait/Zoom 等
+/// 变体，取最接近的形状；生产路径用元素 cursor_* 方法，本函数供映射测试。
+#[allow(dead_code)]
+fn cursor_style(shape: CursorShape) -> CursorStyle {
+    match shape {
+        CursorShape::Default
+        | CursorShape::Help
+        | CursorShape::Progress
+        | CursorShape::Wait
+        | CursorShape::Move
+        | CursorShape::AllScroll
+        | CursorShape::ZoomIn
+        | CursorShape::ZoomOut => CursorStyle::Arrow,
+        CursorShape::ContextMenu => CursorStyle::ContextualMenu,
+        CursorShape::Pointer => CursorStyle::PointingHand,
+        CursorShape::Cell | CursorShape::Crosshair => CursorStyle::Crosshair,
+        CursorShape::Text => CursorStyle::IBeam,
+        CursorShape::VerticalText => CursorStyle::IBeamCursorForVerticalLayout,
+        CursorShape::Alias => CursorStyle::DragLink,
+        CursorShape::Copy => CursorStyle::DragCopy,
+        CursorShape::NoDrop | CursorShape::NotAllowed => CursorStyle::OperationNotAllowed,
+        CursorShape::Grab => CursorStyle::OpenHand,
+        CursorShape::Grabbing => CursorStyle::ClosedHand,
+        CursorShape::EResize => CursorStyle::ResizeRight,
+        CursorShape::NResize => CursorStyle::ResizeUp,
+        CursorShape::NeResize => CursorStyle::ResizeUpLeftDownRight,
+        CursorShape::NwResize => CursorStyle::ResizeUpRightDownLeft,
+        CursorShape::SResize => CursorStyle::ResizeDown,
+        CursorShape::SeResize => CursorStyle::ResizeUpRightDownLeft,
+        CursorShape::SwResize => CursorStyle::ResizeUpLeftDownRight,
+        CursorShape::WResize => CursorStyle::ResizeLeft,
+        CursorShape::EwResize => CursorStyle::ResizeLeftRight,
+        CursorShape::NsResize => CursorStyle::ResizeUpDown,
+        CursorShape::NeswResize => CursorStyle::ResizeUpLeftDownRight,
+        CursorShape::NwseResize => CursorStyle::ResizeUpRightDownLeft,
+        CursorShape::ColResize => CursorStyle::ResizeColumn,
+        CursorShape::RowResize => CursorStyle::ResizeRow,
+    }
+}
+
 fn is_shifted_symbol(key: &str) -> bool {
     matches!(
         key,
@@ -2107,6 +2293,30 @@ mod tests {
     use litway_protocol::{AppId, Frame, PixelFormat};
 
     #[test]
+    fn maps_cursor_shapes_to_gpui_styles() {
+        assert_eq!(cursor_style(CursorShape::Default), CursorStyle::Arrow);
+        assert_eq!(
+            cursor_style(CursorShape::Pointer),
+            CursorStyle::PointingHand
+        );
+        assert_eq!(cursor_style(CursorShape::Text), CursorStyle::IBeam);
+        assert_eq!(cursor_style(CursorShape::Grab), CursorStyle::OpenHand);
+        assert_eq!(cursor_style(CursorShape::Grabbing), CursorStyle::ClosedHand);
+        assert_eq!(
+            cursor_style(CursorShape::NeswResize),
+            CursorStyle::ResizeUpLeftDownRight
+        );
+        assert_eq!(
+            cursor_style(CursorShape::NwseResize),
+            CursorStyle::ResizeUpRightDownLeft
+        );
+        assert_eq!(
+            cursor_style(CursorShape::NotAllowed),
+            CursorStyle::OperationNotAllowed
+        );
+    }
+
+    #[test]
     fn formats_server_env() {
         let env = litway_protocol::ServerEnv {
             gpu: true,
@@ -2175,13 +2385,7 @@ mod tests {
         assert_eq!(bytes, &[1, 2, 3, 255]);
     }
 
-    fn chain(
-        publish: f64,
-        encoded: f64,
-        arrived: f64,
-        decoded: f64,
-        displayed: f64,
-    ) -> RateChain {
+    fn chain(publish: f64, encoded: f64, arrived: f64, decoded: f64, displayed: f64) -> RateChain {
         RateChain {
             publish_fps: publish,
             encoded_fps: encoded,

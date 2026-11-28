@@ -9,7 +9,7 @@ use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use wayland_server::protocol::{wl_keyboard, wl_output, wl_pointer, wl_surface};
 
 use crate::registry::{AppConfig, AppRegistry, SessionId};
-use litway_protocol::AppId;
+use litway_protocol::{AppId, CursorShape};
 
 use super::CompositorCmd;
 use super::output;
@@ -300,6 +300,28 @@ impl CompositorState {
         }
     }
 
+    /// popup/subsurface 没有 WindowState；光标样式落到 root toplevel。
+    pub(super) fn cursor_root_window(
+        &self,
+        window: litway_protocol::WindowId,
+    ) -> litway_protocol::WindowId {
+        self.popups
+            .lock()
+            .expect("popups poisoned")
+            .get(&window)
+            .map(|popup| popup.root)
+            .unwrap_or(window)
+    }
+
+    fn reset_cursor_shape(&self, window: litway_protocol::WindowId) {
+        let root = self.cursor_root_window(window);
+        if let Some((_, window)) = self.registry.find_window(root)
+            && window.set_cursor_shape(CursorShape::Default)
+        {
+            self.registry.bump();
+        }
+    }
+
     /// 返回某个 toplevel 上最上层 popup 的 window id；没有时返回 None。
     fn popup_keyboard_target(
         &self,
@@ -474,6 +496,9 @@ impl CompositorState {
             pointer.enter(serial, &surface, x as f64, y as f64);
             handles.pointer_window = Some(window);
             *self.pointer_focus.lock().expect("pointer focus poisoned") = Some((app_id, window));
+            // 进入新 surface 时先恢复默认光标；APP 会在事件后重新发
+            // set_shape（cursor-shape 的 serial 也来自这次 enter）。
+            self.reset_cursor_shape(window);
         }
         let apps = self.apps.lock().expect("app handles poisoned");
         let pointer = apps.get(&app_id)?.pointer.clone()?;

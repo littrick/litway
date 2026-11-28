@@ -219,6 +219,12 @@ where
                             );
                         }
                     }
+                    ServerMsg::CursorShape { window, shape } => {
+                        tracing::debug!(window, ?shape, "cursor shape received");
+                        if let Some(slot) = state.window(window) {
+                            slot.set_cursor_shape(shape);
+                        }
+                    }
                     ServerMsg::WindowMeta { window, title } => {
                         if let Some(slot) = state.window(window) {
                             *slot.title.lock().expect("window title poisoned") = title;

@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 /// v6：新增 CloseWindow；v7：Launch 转发 TERM；v8：Traffic 增加速度；
 /// v9：移除 system IO 指标；v10：新增 per-session/app/window Metrics。
 /// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk；
-/// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent。
-pub const PROTOCOL_VERSION: u16 = 27;
+/// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent；
+/// v28：新增 CursorShape（wp_cursor_shape_v1 的标准化光标形状）。
+pub const PROTOCOL_VERSION: u16 = 28;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -35,6 +36,49 @@ pub enum WindowKind {
     #[default]
     Toplevel,
     Popup,
+}
+
+/// Wayland `wp_cursor_shape_v1` 的标准化光标形状。
+///
+/// 只承载形状名；Windows client 再映射到本地系统光标。自定义位图光标
+/// 仍需要 `wl_pointer.set_cursor`，不在本枚举内。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CursorShape {
+    #[default]
+    Default,
+    ContextMenu,
+    Help,
+    Pointer,
+    Progress,
+    Wait,
+    Cell,
+    Crosshair,
+    Text,
+    VerticalText,
+    Alias,
+    Copy,
+    Move,
+    NoDrop,
+    NotAllowed,
+    Grab,
+    Grabbing,
+    EResize,
+    NResize,
+    NeResize,
+    NwResize,
+    SResize,
+    SeResize,
+    SwResize,
+    WResize,
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
+    ColResize,
+    RowResize,
+    AllScroll,
+    ZoomIn,
+    ZoomOut,
 }
 
 /// 远端 PTY 的终端尺寸（字符行列）。
@@ -256,6 +300,11 @@ pub enum ServerMsg {
         x: i32,
         y: i32,
         kind: WindowKind,
+    },
+    /// 当前 pointer focus 上生效的光标形状。
+    CursorShape {
+        window: WindowId,
+        shape: CursorShape,
     },
     WindowMeta {
         window: WindowId,

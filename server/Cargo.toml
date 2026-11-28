@@ -24,7 +24,7 @@ nix = { version = "0.30", features = ["socket", "uio", "fs", "process", "signal"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-wayland-protocols = { version = "0.32", features = ["server"] }
+wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"] }
 wayland-server = "0.31"
 
 [target.'cfg(not(target_env = "musl"))'.dependencies]

@@ -14,8 +14,8 @@ use wayland_server::Resource as _;
 use crate::compositor::CompositorCmd;
 use crate::traffic::TrafficCounters;
 use litway_protocol::{
-    AppId, AppMetrics, FrameCodec, FrameMeta, Metrics, PixelFormat, ServerEnv, SessionMetrics,
-    WindowId, WindowKind, WindowMetrics,
+    AppId, AppMetrics, CursorShape, FrameCodec, FrameMeta, Metrics, PixelFormat, ServerEnv,
+    SessionMetrics, WindowId, WindowKind, WindowMetrics,
 };
 use litway_trace::TraceStreamHandle;
 use litway_video::{
@@ -242,6 +242,8 @@ pub struct WindowState {
     pub geometry: Mutex<(i32, i32, u32, u32)>,
     /// 最近发布帧左上角对应的 surface 坐标；client 输入要加回该偏移。
     frame_origin: Mutex<(i32, i32)>,
+    /// 当前 pointer focus 生效的光标形状（wp_cursor_shape_v1）。
+    cursor_shape: Mutex<CursorShape>,
     /// xdg_toplevel.set_min_size；0 表示无约束。
     min_size: Mutex<(u32, u32)>,
     /// xdg_toplevel.set_max_size；0 表示无约束。
@@ -282,6 +284,7 @@ impl WindowState {
             kind,
             geometry: Mutex::new((0, 0, config.width, config.height)),
             frame_origin: Mutex::new((0, 0)),
+            cursor_shape: Mutex::new(CursorShape::Default),
             min_size: Mutex::new((0, 0)),
             max_size: Mutex::new((0, 0)),
             toplevel_parent: Mutex::new(None),
@@ -315,6 +318,26 @@ impl WindowState {
             .frame_origin
             .lock()
             .expect("window frame origin poisoned") = origin;
+    }
+
+    pub fn cursor_shape(&self) -> CursorShape {
+        *self
+            .cursor_shape
+            .lock()
+            .expect("window cursor shape poisoned")
+    }
+
+    /// 更新光标形状；返回是否发生变化，供 registry 决定是否通知 writer。
+    pub fn set_cursor_shape(&self, shape: CursorShape) -> bool {
+        let mut current = self
+            .cursor_shape
+            .lock()
+            .expect("window cursor shape poisoned");
+        if *current == shape {
+            return false;
+        }
+        *current = shape;
+        true
     }
 
     pub fn set_min_size(&self, width: u32, height: u32) {
@@ -1384,6 +1407,11 @@ mod tests {
 
         window.set_frame_origin((12, 34));
         assert_eq!(window.frame_origin(), (12, 34));
+
+        assert_eq!(window.cursor_shape(), CursorShape::Default);
+        assert!(!window.set_cursor_shape(CursorShape::Default));
+        assert!(window.set_cursor_shape(CursorShape::Pointer));
+        assert_eq!(window.cursor_shape(), CursorShape::Pointer);
     }
 
     #[test]

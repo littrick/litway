@@ -9,19 +9,27 @@ use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
 
 use nix::sys::memfd::{MFdFlags, memfd_create};
+use wayland_protocols::wp::cursor_shape::v1::server::{
+    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+};
 use wayland_server::protocol::{
     wl_keyboard, wl_pointer, wl_seat, wl_subcompositor, wl_subsurface, wl_touch,
 };
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
-use litway_protocol::WindowId;
+use litway_protocol::{AppId, CursorShape, WindowId};
 
-use super::state::{CompositorState, SubsurfaceRecord};
+use super::state::{AppClientData, CompositorState, SubsurfaceRecord};
 use super::surface::{SurfaceRole, SurfaceState, set_role, set_window};
 
 pub(super) fn create_globals(handle: &DisplayHandle) {
     handle.create_global::<CompositorState, wl_seat::WlSeat, ()>(5, ());
     handle.create_global::<CompositorState, wl_subcompositor::WlSubcompositor, ()>(1, ());
+    handle
+        .create_global::<CompositorState, wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, ()>(
+            1,
+            (),
+        );
 }
 
 impl GlobalDispatch<wl_seat::WlSeat, ()> for CompositorState {
@@ -268,5 +276,139 @@ impl Dispatch<wl_subsurface::WlSubsurface, SubsurfaceState> for CompositorState 
             wl_subsurface::Request::Destroy => state.destroy_subsurface(data.window),
             _ => {}
         }
+    }
+}
+
+/// cursor-shape device 的上下文：记录它属于哪个 app，避免把别的 app 的
+/// set_shape 应用到当前 pointer focus。
+pub(super) struct CursorShapeDevice {
+    app_id: AppId,
+}
+
+impl GlobalDispatch<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, ()> for CompositorState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, ()> for CompositorState {
+    fn request(
+        _state: &mut Self,
+        client: &Client,
+        _resource: &wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        request: wp_cursor_shape_manager_v1::Request,
+        _data: &(),
+        _handle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wp_cursor_shape_manager_v1::Request::GetPointer {
+            cursor_shape_device,
+            ..
+        } = request
+        {
+            let app_id = client
+                .get_data::<AppClientData>()
+                .map(|data| data.app_id)
+                .unwrap_or(0);
+            data_init.init(cursor_shape_device, CursorShapeDevice { app_id });
+        }
+    }
+}
+
+impl Dispatch<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1, CursorShapeDevice>
+    for CompositorState
+{
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
+        request: wp_cursor_shape_device_v1::Request,
+        data: &CursorShapeDevice,
+        _handle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wp_cursor_shape_device_v1::Request::SetShape { shape, .. } = request {
+            let Some((app_id, focus)) =
+                *state.pointer_focus.lock().expect("pointer focus poisoned")
+            else {
+                return;
+            };
+            if app_id != data.app_id {
+                return;
+            }
+            // popup/submass 的 surface 没有 WindowState；光标样式作用于
+            // 最终承载画面的 root toplevel 本地窗口。
+            let root = state.cursor_root_window(focus);
+            let Some((_, window)) = state.registry.find_window(root) else {
+                return;
+            };
+            let shape = cursor_shape_from_wayland(shape.into());
+            if window.set_cursor_shape(shape) {
+                state.registry.bump();
+                tracing::debug!(window = root, ?shape, "wp_cursor_shape.set_shape");
+            }
+        }
+    }
+}
+
+/// `wp_cursor_shape_device_v1.shape` 枚举值 → litway 协议枚举。
+fn cursor_shape_from_wayland(value: u32) -> CursorShape {
+    match value {
+        2 => CursorShape::ContextMenu,
+        3 => CursorShape::Help,
+        4 => CursorShape::Pointer,
+        5 => CursorShape::Progress,
+        6 => CursorShape::Wait,
+        7 => CursorShape::Cell,
+        8 => CursorShape::Crosshair,
+        9 => CursorShape::Text,
+        10 => CursorShape::VerticalText,
+        11 => CursorShape::Alias,
+        12 => CursorShape::Copy,
+        13 => CursorShape::Move,
+        14 => CursorShape::NoDrop,
+        15 => CursorShape::NotAllowed,
+        16 => CursorShape::Grab,
+        17 => CursorShape::Grabbing,
+        18 => CursorShape::EResize,
+        19 => CursorShape::NResize,
+        20 => CursorShape::NeResize,
+        21 => CursorShape::NwResize,
+        22 => CursorShape::SResize,
+        23 => CursorShape::SeResize,
+        24 => CursorShape::SwResize,
+        25 => CursorShape::WResize,
+        26 => CursorShape::EwResize,
+        27 => CursorShape::NsResize,
+        28 => CursorShape::NeswResize,
+        29 => CursorShape::NwseResize,
+        30 => CursorShape::ColResize,
+        31 => CursorShape::RowResize,
+        32 => CursorShape::AllScroll,
+        33 => CursorShape::ZoomIn,
+        34 => CursorShape::ZoomOut,
+        _ => CursorShape::Default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wayland_cursor_shapes_map_to_protocol_enum() {
+        assert_eq!(cursor_shape_from_wayland(1), CursorShape::Default);
+        assert_eq!(cursor_shape_from_wayland(4), CursorShape::Pointer);
+        assert_eq!(cursor_shape_from_wayland(9), CursorShape::Text);
+        assert_eq!(cursor_shape_from_wayland(18), CursorShape::EResize);
+        assert_eq!(cursor_shape_from_wayland(34), CursorShape::ZoomOut);
+        assert_eq!(cursor_shape_from_wayland(0), CursorShape::Default);
     }
 }

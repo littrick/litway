@@ -12,8 +12,8 @@ use std::time::Instant;
 use arc_swap::{ArcSwap, ArcSwapOption};
 
 use litway_protocol::{
-    AppConfig, AppId, AppMeta, ClientMsg, Frame, Metrics, PixelFormat, ServerEnv, Traffic,
-    WindowId, WindowKind,
+    AppConfig, AppId, AppMeta, ClientMsg, CursorShape, Frame, Metrics, PixelFormat, ServerEnv,
+    Traffic, WindowId, WindowKind,
 };
 
 use crate::audio::AudioCommand;
@@ -104,6 +104,8 @@ pub struct WindowSlot {
     /// popup 相对父窗口左上角的坐标。
     pub position: (i32, i32),
     pub kind: WindowKind,
+    /// 当前 pointer focus 下 server 下发的光标形状。
+    cursor_shape: Mutex<CursorShape>,
     pub latest: ArcSwapOption<Frame>,
     /// 最新一帧已转换的 BGRA 像素，等待 UI 线程取走。
     prepared: Mutex<Option<PreparedFrame>>,
@@ -146,6 +148,7 @@ impl WindowSlot {
             parent,
             position,
             kind,
+            cursor_shape: Mutex::new(CursorShape::Default),
             latest: ArcSwapOption::empty(),
             prepared: Mutex::new(None),
             render_times: Mutex::new(VecDeque::new()),
@@ -195,6 +198,14 @@ impl WindowSlot {
 
     pub fn kind(&self) -> WindowKind {
         self.kind
+    }
+
+    pub fn cursor_shape(&self) -> CursorShape {
+        *self.cursor_shape.lock().expect("cursor shape poisoned")
+    }
+
+    pub fn set_cursor_shape(&self, shape: CursorShape) {
+        *self.cursor_shape.lock().expect("cursor shape poisoned") = shape;
     }
 
     pub fn parent(&self) -> Option<WindowId> {

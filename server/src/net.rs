@@ -66,8 +66,8 @@ use litway_protocol::codec::{
     write_control, write_frame, write_stdio,
 };
 use litway_protocol::{
-    AppId, AppSummary, AudioCodec, ClientMsg, ErrorCode, FrameMeta, PROTOCOL_VERSION, ServerMsg,
-    WindowId,
+    AppId, AppSummary, AudioCodec, ClientMsg, CursorShape, ErrorCode, FrameMeta, PROTOCOL_VERSION,
+    ServerMsg, WindowId,
 };
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -1305,6 +1305,7 @@ struct WindowSent {
     title: Option<String>,
     width: u32,
     height: u32,
+    cursor_shape: CursorShape,
 }
 
 /// 生成用于发送的 H264 FrameMeta。
@@ -2099,6 +2100,7 @@ where
                 .as_ref()
                 .map(|frame| frame.meta.serial)
                 .unwrap_or(0);
+            let cursor_shape = window.cursor_shape();
             let previous = known.get(&id).and_then(|sent| sent.windows.get(&window.id));
             match previous {
                 None => {
@@ -2128,6 +2130,16 @@ where
                         },
                     )
                     .await?;
+                    if cursor_shape != CursorShape::Default {
+                        write_control_locked(
+                            writer,
+                            &ServerMsg::CursorShape {
+                                window: window.id,
+                                shape: cursor_shape,
+                            },
+                        )
+                        .await?;
+                    }
                     if let Some(frame) = &window_latest {
                         queue_video_frame(
                             registry,
@@ -2157,6 +2169,16 @@ where
                                 window: window.id,
                                 width,
                                 height,
+                            },
+                        )
+                        .await?;
+                    }
+                    if previous.cursor_shape != cursor_shape {
+                        write_control_locked(
+                            writer,
+                            &ServerMsg::CursorShape {
+                                window: window.id,
+                                shape: cursor_shape,
                             },
                         )
                         .await?;
@@ -2199,6 +2221,7 @@ where
                     title,
                     width,
                     height,
+                    cursor_shape,
                 },
             );
         }

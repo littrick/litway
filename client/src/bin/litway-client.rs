@@ -12,6 +12,18 @@ use litway_protocol::{
     ClientMsg, CtlReq, CtlRes, Metrics, TerminalSize, format_bytes, format_latency, format_rate,
 };
 
+#[cfg(windows)]
+use windows::Win32::Foundation::HANDLE;
+#[cfg(windows)]
+use windows::Win32::System::Console::{
+    CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS,
+    ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleOutputCP,
+    GetConsoleScreenBufferInfo, GetStdHandle, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD,
+    LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW,
+    SHIFT_PRESSED, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, SetConsoleOutputCP,
+};
+
 #[derive(Debug, Parser)]
 #[command(
     name = "litway-client",
@@ -639,10 +651,101 @@ fn terminal_size() -> TerminalSize {
     }
 }
 
-#[cfg(not(unix))]
+/// raw 输入模式：关闭行输入/回显/本地信号，但保留 QuickEdit。
+///
+/// QuickEdit 决定 conhost 的鼠标选中、复制和右键粘贴；保留控制台原有
+/// 设置，cmd 默认开启时即可直接选中复制。
+#[cfg(windows)]
+fn raw_console_mode(original: CONSOLE_MODE) -> CONSOLE_MODE {
+    (original | ENABLE_EXTENDED_FLAGS)
+        & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)
+}
+
+/// Windows 控制台 raw 模式：关闭行输入/回显/本地信号处理，
+/// 让按键原样发给远端 PTY；同时把控制台输出切到 UTF-8 + VT。
+#[cfg(windows)]
+struct RawTerminal {
+    input: HANDLE,
+    original_input: CONSOLE_MODE,
+    output: Option<(HANDLE, CONSOLE_MODE)>,
+    original_output_cp: u32,
+}
+
+#[cfg(windows)]
+impl RawTerminal {
+    fn enable() -> Option<Self> {
+        // SAFETY: 句柄来自 GetStdHandle，模式读写配对。
+        unsafe {
+            let input = GetStdHandle(STD_INPUT_HANDLE).ok()?;
+            let mut original_input = CONSOLE_MODE(0);
+            GetConsoleMode(input, &mut original_input).ok()?;
+            let raw = raw_console_mode(original_input);
+            SetConsoleMode(input, raw).ok()?;
+
+            // 远端输出是 UTF-8 + ANSI 转义；控制台同步切到 UTF-8/VT。
+            let mut output = None;
+            if let Ok(handle) = GetStdHandle(STD_OUTPUT_HANDLE) {
+                let mut mode = CONSOLE_MODE(0);
+                if GetConsoleMode(handle, &mut mode).is_ok() {
+                    let vt = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+                    if SetConsoleMode(handle, vt).is_ok() {
+                        output = Some((handle, mode));
+                    }
+                }
+            }
+            let original_output_cp = GetConsoleOutputCP();
+            if original_output_cp != 0 {
+                let _ = SetConsoleOutputCP(65001);
+            }
+            Some(Self {
+                input,
+                original_input,
+                output,
+                original_output_cp,
+            })
+        }
+    }
+
+    fn size(&self) -> TerminalSize {
+        console_size().unwrap_or(TerminalSize::DEFAULT)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        // SAFETY: 恢复进入 raw 前保存的句柄模式与代码页。
+        unsafe {
+            let _ = SetConsoleMode(self.input, self.original_input);
+            if let Some((handle, mode)) = self.output {
+                let _ = SetConsoleMode(handle, mode);
+            }
+            if self.original_output_cp != 0 {
+                let _ = SetConsoleOutputCP(self.original_output_cp);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn console_size() -> Option<TerminalSize> {
+    // SAFETY: 只读取控制台窗口信息。
+    unsafe {
+        let output = GetStdHandle(STD_OUTPUT_HANDLE).ok()?;
+        let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+        GetConsoleScreenBufferInfo(output, &mut info).ok()?;
+        let cols =
+            (i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1).max(1) as u16;
+        let rows =
+            (i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1).max(1) as u16;
+        Some(TerminalSize { rows, cols })
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 struct RawTerminal;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl RawTerminal {
     fn enable() -> Option<Self> {
         None
@@ -677,39 +780,291 @@ fn spawn_resize_relay(tx: tokio::sync::mpsc::Sender<ClientMsg>) {
     });
 }
 
-#[cfg(not(unix))]
+/// Windows 控制台没有 SIGWINCH；轮询窗口尺寸变化后通知 server。
+#[cfg(windows)]
+fn spawn_resize_relay(tx: tokio::sync::mpsc::Sender<ClientMsg>) {
+    tokio::spawn(async move {
+        let mut last = console_size();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let size = console_size();
+            if size.is_none() || size == last {
+                continue;
+            }
+            last = size;
+            if let Some(size) = size {
+                if tx
+                    .send(ClientMsg::TerminalResize {
+                        rows: size.rows,
+                        cols: size.cols,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(any(unix, windows)))]
 fn spawn_resize_relay(_tx: tokio::sync::mpsc::Sender<ClientMsg>) {}
 
-/// 用独立线程读本地 stdin，避免 Tokio blocking 池阻塞进程退出。
+/// 按原始字节转发 stdin；Windows 非控制台（管道/重定向）走这里。
+fn stdin_relay_bytes(tx: &tokio::sync::mpsc::Sender<Vec<u8>>) {
+    let stdin = std::io::stdin();
+    let mut stdin = stdin.lock();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) => {
+                // 空 chunk 表示 EOF。
+                let _ = tx.blocking_send(Vec::new());
+                break;
+            }
+            Ok(n) => {
+                if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                tracing::debug!(%error, "stdin read ended");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn spawn_stdin_relay(tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
+    let spawned = std::thread::Builder::new()
+        .name("litway-client-stdin".into())
+        .spawn(move || stdin_relay_bytes(&tx));
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "failed to start stdin relay");
+    }
+}
+
+/// Windows 控制台用 ReadConsoleInputW 读按键并翻译成终端字节序列；
+/// 非控制台 stdin 退回原始字节转发。
+#[cfg(windows)]
 fn spawn_stdin_relay(tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
     let spawned = std::thread::Builder::new()
         .name("litway-client-stdin".into())
         .spawn(move || {
-            let stdin = std::io::stdin();
-            let mut stdin = stdin.lock();
-            let mut buf = [0u8; 8192];
+            // SAFETY: 只查询/读取 stdin 控制台输入。
+            let handle = match unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
+                Ok(handle) => handle,
+                Err(_) => {
+                    stdin_relay_bytes(&tx);
+                    return;
+                }
+            };
+            let mut mode = CONSOLE_MODE(0);
+            if unsafe { GetConsoleMode(handle, &mut mode) }.is_err() {
+                stdin_relay_bytes(&tx);
+                return;
+            }
+
+            let mut records = [INPUT_RECORD::default(); 64];
+            let mut translator = KeyTranslator::default();
             loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) => {
-                        // 空 chunk 表示 EOF。
-                        let _ = tx.blocking_send(Vec::new());
-                        break;
+                let mut count = 0u32;
+                // SAFETY: records 是合法的 INPUT_RECORD 缓冲区。
+                if unsafe { ReadConsoleInputW(handle, &mut records, &mut count) }.is_err() {
+                    break;
+                }
+                let mut out = Vec::new();
+                for record in records.iter().take(count as usize) {
+                    if u32::from(record.EventType) != KEY_EVENT {
+                        continue;
                     }
-                    Ok(n) => {
-                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        tracing::debug!(%error, "stdin read ended");
-                        break;
-                    }
+                    // SAFETY: EventType == KEY_EVENT 时 union 中是 KeyEvent。
+                    let key = unsafe { record.Event.KeyEvent };
+                    translator.handle(&key, &mut out);
+                }
+                if !out.is_empty() && tx.blocking_send(out).is_err() {
+                    break;
                 }
             }
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "failed to start stdin relay");
+    }
+}
+
+/// 把 Win32 按键事件翻译成远端终端需要的字节序列。
+#[cfg(windows)]
+#[derive(Default)]
+struct KeyTranslator {
+    /// 未配对的 UTF-16 高位代理。
+    pending_high: Option<u16>,
+    /// 上一个事件是 CR；用于吞掉粘贴 CRLF 中的 LF。
+    last_cr: bool,
+}
+
+#[cfg(windows)]
+impl KeyTranslator {
+    fn handle(&mut self, key: &KEY_EVENT_RECORD, out: &mut Vec<u8>) {
+        if !key.bKeyDown.as_bool() {
+            return;
+        }
+        let repeat = usize::from(key.wRepeatCount.clamp(1, 64));
+        let virtual_key = key.wVirtualKeyCode;
+        // SAFETY: 所有按键事件的 union 都是 UnicodeChar。
+        let unit = unsafe { key.uChar.UnicodeChar };
+        let mods = key.dwControlKeyState;
+        let shift = mods & SHIFT_PRESSED != 0;
+        let alt = mods & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0;
+        let ctrl = mods & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
+
+        // VK_BACK：readline 需要 DEL(0x7f)；Ctrl+H 会以 0x08 走下面控制字符路径。
+        if virtual_key == 0x08 {
+            for _ in 0..repeat {
+                out.push(0x7f);
+            }
+            self.last_cr = false;
+            return;
+        }
+        // Shift+Tab
+        if virtual_key == 0x09 && shift {
+            for _ in 0..repeat {
+                out.extend_from_slice(b"\x1b[Z");
+            }
+            self.last_cr = false;
+            return;
+        }
+
+        if unit != 0 {
+            // Windows 粘贴多行文本可能是 CRLF；PTY 的 ICRNL 会把 CR 变 LF，
+            // 这里再吞掉紧随其后的 LF，避免双换行。
+            if unit == 0x0a && self.last_cr {
+                self.last_cr = false;
+                return;
+            }
+            self.last_cr = unit == 0x0d;
+
+            let codepoint = if (0xdc00..=0xdfff).contains(&unit) {
+                match self.pending_high.take() {
+                    Some(high) => {
+                        0x10000 + (((u32::from(high) - 0xd800) << 10) | (u32::from(unit) - 0xdc00))
+                    }
+                    None => 0xfffd,
+                }
+            } else if (0xd800..=0xdbff).contains(&unit) {
+                self.pending_high = Some(unit);
+                return;
+            } else {
+                if self.pending_high.take().is_some() {
+                    push_char(out, '\u{fffd}', repeat);
+                }
+                u32::from(unit)
+            };
+            let ch = char::from_u32(codepoint).unwrap_or('\u{fffd}');
+            // Alt+可打印字符：发 ESC 前缀（readline 的 Meta 绑定）。
+            if alt && !ctrl && !ch.is_control() {
+                out.push(0x1b);
+            }
+            push_char(out, ch, repeat);
+            return;
+        }
+
+        if self.pending_high.take().is_some() {
+            push_char(out, '\u{fffd}', 1);
+        }
+        if let Some(sequence) = special_key(virtual_key, shift, alt, ctrl) {
+            for _ in 0..repeat {
+                out.extend_from_slice(sequence.as_bytes());
+            }
+        }
+        self.last_cr = false;
+    }
+}
+
+#[cfg(windows)]
+fn push_char(out: &mut Vec<u8>, ch: char, repeat: usize) {
+    let mut buf = [0u8; 4];
+    let encoded = ch.encode_utf8(&mut buf);
+    for _ in 0..repeat {
+        out.extend_from_slice(encoded.as_bytes());
+    }
+}
+
+/// 方向键/Home/End/Insert/Delete/PgUp/PgDn/F1–F12 的 xterm 序列。
+#[cfg(windows)]
+fn special_key(virtual_key: u16, shift: bool, alt: bool, ctrl: bool) -> Option<String> {
+    let modifier = match (shift, alt, ctrl) {
+        (false, false, false) => 1,
+        (true, false, false) => 2,
+        (false, true, false) => 3,
+        (true, true, false) => 4,
+        (false, false, true) => 5,
+        (true, false, true) => 6,
+        (false, true, true) => 7,
+        (true, true, true) => 8,
+    };
+    let letter = match virtual_key {
+        0x25 => Some('D'), // ←
+        0x26 => Some('A'), // ↑
+        0x27 => Some('C'), // →
+        0x28 => Some('B'), // ↓
+        0x24 => Some('H'), // Home
+        0x23 => Some('F'), // End
+        _ => None,
+    };
+    if let Some(letter) = letter {
+        return Some(if modifier == 1 {
+            format!("\x1b[{letter}")
+        } else {
+            format!("\x1b[1;{modifier}{letter}")
+        });
+    }
+    let tilde = match virtual_key {
+        0x2d => Some(2), // Insert
+        0x2e => Some(3), // Delete
+        0x21 => Some(5), // PgUp
+        0x22 => Some(6), // PgDn
+        _ => None,
+    };
+    if let Some(number) = tilde {
+        return Some(if modifier == 1 {
+            format!("\x1b[{number}~")
+        } else {
+            format!("\x1b[{number};{modifier}~")
+        });
+    }
+    match virtual_key {
+        0x1b => Some("\x1b".to_string()),
+        0x70..=0x73 => {
+            let letter = char::from(b'P' + (virtual_key - 0x70) as u8);
+            Some(if modifier == 1 {
+                format!("\x1bO{letter}")
+            } else {
+                format!("\x1b[1;{modifier}{letter}")
+            })
+        }
+        0x74..=0x7b => {
+            let number = match virtual_key {
+                0x74 => 15,
+                0x75 => 17,
+                0x76 => 18,
+                0x77 => 19,
+                0x78 => 20,
+                0x79 => 21,
+                0x7a => 23,
+                _ => 24,
+            };
+            Some(if modifier == 1 {
+                format!("\x1b[{number}~")
+            } else {
+                format!("\x1b[{number};{modifier}~")
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1058,5 +1413,95 @@ mod control_path_tests {
         let cli =
             Cli::try_parse_from(["litway-client", "run", "--connect", "127.0.0.1:1"]).unwrap();
         assert_eq!(cli.control, None);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_input_tests {
+    use super::*;
+    use windows::Win32::System::Console::KEY_EVENT_RECORD_0;
+
+    fn key(virtual_key: u16, unit: u16, mods: u32, repeat: u16) -> KEY_EVENT_RECORD {
+        KEY_EVENT_RECORD {
+            bKeyDown: true.into(),
+            wRepeatCount: repeat,
+            wVirtualKeyCode: virtual_key,
+            wVirtualScanCode: 0,
+            uChar: KEY_EVENT_RECORD_0 { UnicodeChar: unit },
+            dwControlKeyState: mods,
+        }
+    }
+
+    fn translate(events: &[KEY_EVENT_RECORD]) -> Vec<u8> {
+        let mut translator = KeyTranslator::default();
+        let mut out = Vec::new();
+        for event in events {
+            translator.handle(event, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn raw_mode_preserves_quick_edit() {
+        use windows::Win32::System::Console::ENABLE_QUICK_EDIT_MODE;
+
+        let original = ENABLE_EXTENDED_FLAGS
+            | ENABLE_QUICK_EDIT_MODE
+            | ENABLE_LINE_INPUT
+            | ENABLE_ECHO_INPUT
+            | ENABLE_PROCESSED_INPUT;
+        let raw = raw_console_mode(original);
+        assert!(raw.contains(ENABLE_QUICK_EDIT_MODE));
+        assert!(raw.contains(ENABLE_EXTENDED_FLAGS));
+        assert!(!raw.contains(ENABLE_LINE_INPUT));
+        assert!(!raw.contains(ENABLE_ECHO_INPUT));
+        assert!(!raw.contains(ENABLE_PROCESSED_INPUT));
+
+        // 原本关闭 QuickEdit 时保持关闭。
+        let raw = raw_console_mode(ENABLE_EXTENDED_FLAGS);
+        assert!(!raw.contains(ENABLE_QUICK_EDIT_MODE));
+    }
+
+    #[test]
+    fn translates_typing_and_enter() {
+        assert_eq!(translate(&[key(0x41, u16::from(b'a'), 0, 1)]), b"a");
+        assert_eq!(translate(&[key(0x0d, 0x0d, 0, 1)]), b"\r");
+        assert_eq!(translate(&[key(0x08, 0x08, 0, 1)]), b"\x7f");
+    }
+
+    #[test]
+    fn translates_control_and_alt_keys() {
+        assert_eq!(translate(&[key(0x43, 0x03, LEFT_CTRL_PRESSED, 1)]), b"\x03");
+        assert_eq!(
+            translate(&[key(0x42, u16::from(b'b'), LEFT_ALT_PRESSED, 1)]),
+            b"\x1bb"
+        );
+        assert_eq!(translate(&[key(0x09, 0x09, SHIFT_PRESSED, 1)]), b"\x1b[Z");
+    }
+
+    #[test]
+    fn translates_special_keys() {
+        assert_eq!(translate(&[key(0x26, 0, 0, 1)]), b"\x1b[A");
+        assert_eq!(translate(&[key(0x2e, 0, 0, 1)]), b"\x1b[3~");
+        assert_eq!(translate(&[key(0x70, 0, 0, 1)]), b"\x1bOP");
+        assert_eq!(translate(&[key(0x74, 0, 0, 1)]), b"\x1b[15~");
+    }
+
+    #[test]
+    fn translates_unicode_and_surrogates() {
+        assert_eq!(translate(&[key(0, 0x4e2d, 0, 1)]), "中".as_bytes());
+        assert_eq!(
+            translate(&[key(0, 0xd83d, 0, 1), key(0, 0xde00, 0, 1)]),
+            "😀".as_bytes()
+        );
+    }
+
+    #[test]
+    fn collapses_pasted_crlf_and_repeats() {
+        assert_eq!(
+            translate(&[key(0x0d, 0x0d, 0, 1), key(0, 0x0a, 0, 1)]),
+            b"\r"
+        );
+        assert_eq!(translate(&[key(0x41, u16::from(b'a'), 0, 3)]), b"aaa");
     }
 }

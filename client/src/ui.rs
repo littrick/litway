@@ -351,7 +351,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                                         maximized,
                                         fullscreen,
                                     } => apply_window_state(window, maximized, fullscreen),
-                                    WindowRequest::Move => window.start_window_move(),
+                                    WindowRequest::Move => start_remote_window_move(window),
                                 }
                             }
                             // 最大化/全屏切换后给窗口 400ms 稳定时间，避免把
@@ -1853,6 +1853,42 @@ fn begin_window_drag(_window: &mut Window, _cx: &mut App) {
     _window.start_window_move();
     #[cfg(windows)]
     _cx.propagate();
+}
+
+/// 远端 APP 通过 xdg_toplevel.move 请求拖动窗口。
+///
+/// Windows 的 GPUI 没有实现 `start_window_move`（默认 trait 空实现），
+/// 需要直接向 HWND 投递非客户区左键按下，让 DefWindowProc 进入系统
+/// 拖动循环。必须放在 mouse-down 处理之后、用户松开左键之前执行。
+#[cfg(windows)]
+fn start_remote_window_move(window: &mut Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
+    unsafe {
+        // 标准做法：先释放 GPUI 的鼠标捕获，再模拟点击标题栏。
+        let _ = ReleaseCapture();
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_NCLBUTTONDOWN,
+            WPARAM(HTCAPTION as usize),
+            LPARAM(0),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn start_remote_window_move(window: &mut Window) {
+    window.start_window_move();
 }
 
 fn is_shifted_symbol(key: &str) -> bool {

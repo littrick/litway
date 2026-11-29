@@ -131,9 +131,9 @@ pub(crate) fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
 
 /// RGBA → 补齐到 `dst_w × dst_h` 的 NV12。
 ///
-/// VA-API H.264 要求 16 对齐；超出源尺寸的部分补 0（黑），
-/// client 解码后再按 FrameMeta 的原始尺寸裁掉。
-#[allow(dead_code)] // 仅 vaapi feature 使用
+/// 旧的 VA-API 路径实现，现仅作为 `frame_to_nv12_padded_into` 的测试参照；
+/// 生产路径改用融合转换，避免中间 RGBA/I420 的整帧拷贝。
+#[cfg(test)]
 pub(crate) fn rgba_to_nv12_padded(
     rgba: &[u8],
     src_width: u32,

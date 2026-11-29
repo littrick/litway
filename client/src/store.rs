@@ -920,7 +920,17 @@ impl ClientState {
 
     /// 返回已有 slot；没有则创建。
     pub fn open(&self, app: AppId) -> Arc<AppSlot> {
+        // 帧热路径上 app 几乎总是已存在：先用读锁，缺失时才升级写锁。
+        if let Some(slot) = self
+            .apps
+            .read()
+            .expect("client state poisoned")
+            .get(&app)
+        {
+            return slot.clone();
+        }
         let mut apps = self.apps.write().expect("client state poisoned");
+        // 读锁释放到写锁之间可能已被其他线程创建，需要再查一次。
         if let Some(slot) = apps.get(&app) {
             return slot.clone();
         }

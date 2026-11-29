@@ -192,7 +192,9 @@ async fn app_frame_reaches_client_and_png() {
     let cmd_tx = handle.command_sender();
     let net = tokio::spawn(serve(tcp, registry.clone(), None, cmd_tx, None));
 
-    let stream = connect(&addr.to_string(), None).await.unwrap();
+    let stream = connect(&addr.to_string(), None, Default::default())
+        .await
+        .unwrap();
     let client_state = Arc::new(ClientState::new());
     let reader = tokio::spawn(read_loop(stream, client_state.clone()));
 

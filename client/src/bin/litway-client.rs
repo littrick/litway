@@ -1503,10 +1503,19 @@ mod tests {
 mod control_path_tests {
     use super::*;
 
+    /// 控制 socket 的默认文件名随平台不同（Windows 用 TCP 端口文件）。
+    fn default_name() -> &'static str {
+        if cfg!(windows) {
+            "litway-client.port"
+        } else {
+            "litway-client.sock"
+        }
+    }
+
     #[test]
     fn no_flag_disables_control_but_defaults_for_queries() {
         assert_eq!(run_control_path(&None), None);
-        assert!(query_control_path(&None).ends_with("litway-client.sock"));
+        assert!(query_control_path(&None).ends_with(default_name()));
     }
 
     #[test]
@@ -1515,13 +1524,13 @@ mod control_path_tests {
         assert!(
             run_control_path(&sentinel)
                 .expect("default")
-                .ends_with("litway-client.sock")
+                .ends_with(default_name())
         );
         let empty = Some(PathBuf::new());
         assert!(
             run_control_path(&empty)
                 .expect("default")
-                .ends_with("litway-client.sock")
+                .ends_with(default_name())
         );
     }
 

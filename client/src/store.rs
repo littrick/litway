@@ -389,85 +389,62 @@ impl WindowSlot {
     }
 }
 
-fn push_gap(samples: &Mutex<VecDeque<(Instant, u32)>>, gap: u32) {
-    let mut samples = samples.lock().expect("gap queue poisoned");
+/// 滑动窗口长度与样本上限。
+const SLIDING_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+const SLIDING_MAX: usize = 512;
+
+/// 把带时间戳的样本放入 2 秒滑动窗口并裁剪。
+fn push_sliding<T>(queue: &Mutex<VecDeque<T>>, item: T, at: impl Fn(&T) -> Instant) {
+    let mut queue = queue.lock().expect("sliding queue poisoned");
     let now = Instant::now();
-    samples.push_back((now, gap));
-    let cutoff = now - std::time::Duration::from_secs(2);
-    while samples.front().is_some_and(|(at, _)| *at < cutoff) {
-        samples.pop_front();
+    queue.push_back(item);
+    let cutoff = now - SLIDING_WINDOW;
+    while queue.front().is_some_and(|item| at(item) < cutoff) {
+        queue.pop_front();
     }
-    while samples.len() > 512 {
-        samples.pop_front();
+    while queue.len() > SLIDING_MAX {
+        queue.pop_front();
     }
 }
 
-fn push_tick(ticks: &Mutex<VecDeque<Instant>>) {
-    let mut ticks = ticks.lock().expect("tick queue poisoned");
+/// 由 2 秒窗口内的到达时间估算帧率。
+fn window_fps<T>(queue: &Mutex<VecDeque<T>>, at: impl Fn(&T) -> Instant) -> f32 {
+    let mut queue = queue.lock().expect("sliding queue poisoned");
     let now = Instant::now();
-    ticks.push_back(now);
-    let cutoff = now - std::time::Duration::from_secs(2);
-    while ticks.front().is_some_and(|at| *at < cutoff) {
-        ticks.pop_front();
-    }
-    while ticks.len() > 512 {
-        ticks.pop_front();
-    }
-}
-
-fn tick_fps(ticks: &Mutex<VecDeque<Instant>>) -> f32 {
-    let mut ticks = ticks.lock().expect("tick queue poisoned");
-    let now = Instant::now();
-    let cutoff = now - std::time::Duration::from_secs(2);
-    ticks.retain(|at| *at >= cutoff);
-    if ticks.len() < 2 {
+    let cutoff = now - SLIDING_WINDOW;
+    queue.retain(|item| at(item) >= cutoff);
+    if queue.len() < 2 {
         return 0.0;
     }
-    let span = ticks
-        .back()
-        .expect("ticks not empty")
-        .duration_since(*ticks.front().expect("ticks not empty"))
+    let span = at(queue.back().expect("non-empty"))
+        .duration_since(at(queue.front().expect("non-empty")))
         .as_secs_f32();
     if span <= 0.0 {
         0.0
     } else {
-        (ticks.len() - 1) as f32 / span
+        (queue.len() - 1) as f32 / span
     }
+}
+
+fn push_gap(samples: &Mutex<VecDeque<(Instant, u32)>>, gap: u32) {
+    push_sliding(samples, (Instant::now(), gap), |(at, _)| *at);
+}
+
+fn push_tick(ticks: &Mutex<VecDeque<Instant>>) {
+    push_sliding(ticks, Instant::now(), |at| *at);
+}
+
+fn tick_fps(ticks: &Mutex<VecDeque<Instant>>) -> f32 {
+    window_fps(ticks, |at| *at)
 }
 
 /// 用 `receive_gaps` 的到达时间戳计算最近 2 秒解码完成帧率。
 fn gap_fps(samples: &Mutex<VecDeque<(Instant, u32)>>) -> f32 {
-    let mut samples = samples.lock().expect("gap queue poisoned");
-    let now = Instant::now();
-    let cutoff = now - std::time::Duration::from_secs(2);
-    samples.retain(|(at, _)| *at >= cutoff);
-    if samples.len() < 2 {
-        return 0.0;
-    }
-    let span = samples
-        .back()
-        .expect("samples not empty")
-        .0
-        .duration_since(samples.front().expect("samples not empty").0)
-        .as_secs_f32();
-    if span <= 0.0 {
-        0.0
-    } else {
-        (samples.len() - 1) as f32 / span
-    }
+    window_fps(samples, |(at, _)| *at)
 }
 
 fn push_sample(samples: &Mutex<VecDeque<(Instant, u64)>>, value: u64) {
-    let mut samples = samples.lock().expect("sample queue poisoned");
-    let now = Instant::now();
-    samples.push_back((now, value));
-    let cutoff = now - std::time::Duration::from_secs(2);
-    while samples.front().is_some_and(|(at, _)| *at < cutoff) {
-        samples.pop_front();
-    }
-    while samples.len() > 512 {
-        samples.pop_front();
-    }
+    push_sliding(samples, (Instant::now(), value), |(at, _)| *at);
 }
 
 fn sample_average(samples: &Mutex<VecDeque<(Instant, u64)>>) -> u64 {

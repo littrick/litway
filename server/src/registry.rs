@@ -1342,9 +1342,12 @@ impl AppRegistry {
     }
 
     pub fn find_window(&self, window: WindowId) -> Option<(Arc<AppState>, Arc<WindowState>)> {
-        for app in self.list() {
+        // 直接在 registry 读锁下遍历，避免 `list()` 把所有 app clone 成 Vec；
+        // 只 clone 命中的那个 app。
+        let apps = self.apps.read().expect("app registry poisoned");
+        for app in apps.values() {
             if let Some(window_state) = app.window(window) {
-                return Some((app, window_state));
+                return Some((app.clone(), window_state));
             }
         }
         None

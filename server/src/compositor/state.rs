@@ -691,7 +691,9 @@ impl CompositorState {
         button: Option<(u32, bool)>,
     ) {
         // 记录指针位置：Chromium tooltip 不提供位置，由 server 按指针摆放。
-        if let Some((app, _)) = self.registry.find_window(window) {
+        // 同一次 motion 后面还要读 frame_origin，合并为一次查找。
+        let found = self.registry.find_window(window);
+        if let Some((app, _)) = &found {
             app.set_last_pointer(window, x, y);
         }
         // popup 已合成进父窗口；点在 popup 上时把事件转发给 popup
@@ -707,9 +709,8 @@ impl CompositorState {
             }
             // client 看到的是按 window geometry 裁剪后的帧；转发给父
             // surface 时必须加回裁剪偏移，否则鼠标会偏左上。
-            let origin = self
-                .registry
-                .find_window(window)
+            let origin = found
+                .as_ref()
                 .map(|(_, window)| window.frame_origin())
                 .unwrap_or((0, 0));
             let (surface_x, surface_y) = surface_pointer_coords(origin, x, y);

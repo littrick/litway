@@ -646,6 +646,9 @@ struct WindowView {
     last_maximized: bool,
     /// HUD 文本刷新节流。
     last_hud_at: Instant,
+    /// 缓存的 HUD 文本；每 250ms 重建一次，render 只做克隆/排版。
+    hud: Vec<HudLine>,
+    hud_built_at: Option<Instant>,
     /// 已应用到本地窗口的光标形状，避免每帧重复设置。
     cursor_shape: CursorShape,
     /// 本地 IME 组词状态；InputHandler 与键盘转发共用。
@@ -698,6 +701,8 @@ impl WindowView {
             last_fullscreen: false,
             last_maximized: false,
             last_hud_at: Instant::now(),
+            hud: Vec::new(),
+            hud_built_at: None,
             cursor_shape,
             ime_local: Arc::new(Mutex::new(ImeLocal::default())),
             forwarded_keys: Mutex::new(HashSet::new()),
@@ -1445,7 +1450,15 @@ impl Render for WindowView {
         };
         let ime_focus = self.focus_handle.clone();
         let image = self.image.clone();
-        let hud = self.hud_lines();
+        // HUD 统计按 250ms 刷新即可；每帧重建会深克隆 Metrics 并产生约
+        // 20 条 format! 字符串。
+        if self
+            .hud_built_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+        {
+            self.hud = self.hud_lines();
+            self.hud_built_at = Some(Instant::now());
+        }
         let right_padding = header_right_padding(window);
         let action_state = self.state.clone();
         let action_window = self.window;
@@ -1756,7 +1769,7 @@ impl Render for WindowView {
                                     .into_any_element(),
                             }),
                     )
-                    .when(!hud.is_empty(), |el| {
+                    .when(!self.hud.is_empty(), |el| {
                         el.child(
                             div()
                                 .id("hud")
@@ -1771,10 +1784,10 @@ impl Render for WindowView {
                                 .bg(rgba(0x0000004d))
                                 .text_size(px(11.))
                                 .text_color(rgb(0xffffff))
-                                .children(hud.into_iter().map(|line| {
+                                .children(self.hud.iter().map(|line| {
                                     div()
                                         .text_color(rgb(line.severity.color()))
-                                        .child(line.text)
+                                        .child(line.text.clone())
                                 })),
                         )
                     })

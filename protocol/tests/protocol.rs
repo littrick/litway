@@ -74,7 +74,6 @@ fn client_msgs() -> Vec<ClientMsg> {
             value: -15.0,
         },
         ClientMsg::CloseWindow { window: 1 },
-        ClientMsg::ListApps,
         ClientMsg::GetTraffic,
         ClientMsg::SetAudio {
             enabled: true,
@@ -87,7 +86,6 @@ fn client_msgs() -> Vec<ClientMsg> {
         ClientMsg::TraceStart {
             server_base_ns: 1_700_000_000_123_456_789,
         },
-        ClientMsg::TraceStop,
     ]
 }
 
@@ -120,18 +118,6 @@ fn server_msgs() -> Vec<ServerMsg> {
             maximized: true,
         },
         ServerMsg::WindowMove { window: 1 },
-        ServerMsg::Apps {
-            apps: vec![AppSummary {
-                app: 1,
-                app_id: Some("demo".into()),
-                title: Some("Demo".into()),
-                width: 1280,
-                height: 720,
-                fps: 30,
-                has_frame: true,
-                last_serial: 7,
-            }],
-        },
         ServerMsg::Traffic {
             traffic: Traffic {
                 app_to_server: 1,
@@ -362,7 +348,7 @@ async fn oversized_length_is_rejected() {
 
 #[test]
 fn control_trailing_bytes_are_rejected() {
-    let mut body = postcard::to_stdvec(&ClientMsg::ListApps).unwrap();
+    let mut body = postcard::to_stdvec(&ClientMsg::GetTraffic).unwrap();
     body.push(0);
 
     let err = decode_control::<ClientMsg>(&body).unwrap_err();

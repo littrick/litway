@@ -138,19 +138,6 @@ async fn tcp_handshake_snapshot_and_control() {
     assert_eq!(frame_meta.width, 4);
     assert_eq!(pixels, vec![7u8; 64]);
 
-    write_control(&mut stream, &ClientMsg::ListApps)
-        .await
-        .unwrap();
-    let apps = next_msg(&mut stream, |msg| matches!(msg, ServerMsg::Apps { .. })).await;
-    match apps {
-        ServerMsg::Apps { apps } => {
-            assert_eq!(apps.len(), 1);
-            assert_eq!(apps[0].app, 1);
-            assert!(apps[0].has_frame);
-        }
-        _ => unreachable!(),
-    }
-
     write_control(
         &mut stream,
         &ClientMsg::Ping {

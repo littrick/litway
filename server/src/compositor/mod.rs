@@ -75,11 +75,6 @@ pub enum CompositorCmd {
         window: litway_protocol::WindowId,
         text: String,
     },
-    ImeDeleteSurrounding {
-        window: litway_protocol::WindowId,
-        before: u32,
-        after: u32,
-    },
     /// client 本地窗口状态变化（用户最大化/全屏）；同步 configure 给 APP。
     SyncWindowState {
         window: litway_protocol::WindowId,

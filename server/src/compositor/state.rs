@@ -305,11 +305,6 @@ impl CompositorState {
             CompositorCmd::ImeCommit { window, text } => {
                 super::text_input::send_commit(self, window, text)
             }
-            CompositorCmd::ImeDeleteSurrounding {
-                window,
-                before,
-                after,
-            } => super::text_input::send_delete(self, window, before, after),
             CompositorCmd::SyncWindowState {
                 window,
                 maximized,

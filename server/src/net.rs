@@ -66,7 +66,7 @@ use litway_protocol::codec::{
     write_control, write_frame, write_stdio,
 };
 use litway_protocol::{
-    AppId, AppSummary, AudioCodec, ClientMsg, CursorShape, ErrorCode, FrameMeta, ImeState,
+    AppId, AudioCodec, ClientMsg, CursorShape, ErrorCode, FrameMeta, ImeState,
     PROTOCOL_VERSION, ServerMsg, WindowId,
 };
 
@@ -754,22 +754,6 @@ where
                     sessions.send_cmd(client_id, CompositorCmd::ImeCommit { window, text });
                 }
             }
-            ClientMsg::ImeDeleteSurrounding {
-                window,
-                before,
-                after,
-            } => {
-                if let Some(sessions) = &sessions {
-                    sessions.send_cmd(
-                        client_id,
-                        CompositorCmd::ImeDeleteSurrounding {
-                            window,
-                            before,
-                            after,
-                        },
-                    );
-                }
-            }
             ClientMsg::ClipboardSet { mime, data } => {
                 // client 的本地剪贴板成为新的 selection（owner 为 None 表示
                 // 来自 client）。内容未变化时不递增版本号，避免双向回声。
@@ -1003,10 +987,6 @@ where
                     tracing::debug!(%error, "failed to resize pty");
                 }
             }
-            ClientMsg::ListApps => {
-                let apps = registry.list().into_iter().map(summary).collect();
-                let _ = control_tx.send(ServerMsg::Apps { apps }).await;
-            }
             ClientMsg::SetAudio { enabled, opus } => {
                 // 本地 unix socket 默认不走网络，音频强制 raw，省掉 Opus 编码。
                 let use_opus = opus && !raw_only;
@@ -1050,12 +1030,6 @@ where
                     });
                 stream.start(client_id, server_base_ns, sink);
                 tracing::info!(session = client_id, "trace streaming enabled");
-            }
-            ClientMsg::TraceStop => {
-                if let Some(stream) = registry.trace_stream() {
-                    stream.stop_if_owner(client_id);
-                    tracing::info!(session = client_id, "trace streaming disabled");
-                }
             }
             ClientMsg::SessionFps { fps } => {
                 if !(1..=240).contains(&fps) {
@@ -1446,22 +1420,6 @@ where
                 break;
             }
         }
-    }
-}
-
-fn summary(app: Arc<AppState>) -> AppSummary {
-    let meta = app.meta.lock().expect("app meta poisoned").clone();
-    let config = *app.config.lock().expect("app config poisoned");
-    let latest = app.latest.load_full();
-    AppSummary {
-        app: app.id,
-        app_id: meta.app_id,
-        title: meta.title,
-        width: config.width,
-        height: config.height,
-        fps: config.fps,
-        has_frame: latest.is_some(),
-        last_serial: latest.map(|frame| frame.meta.serial).unwrap_or(0),
     }
 }
 

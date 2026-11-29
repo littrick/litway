@@ -22,8 +22,10 @@ use serde::{Deserialize, Serialize};
 /// v22：Ping/Pong 携带时钟戳；新增 TraceStart/TraceStop/TraceChunk；
 /// v23：WindowMetrics 增加编码阶段耗时；新增 FrameSent；
 /// v28：新增 CursorShape（wp_cursor_shape_v1 的标准化光标形状）；
-/// v29：新增 IME 状态与 preedit/commit/delete 消息。
-pub const PROTOCOL_VERSION: u16 = 32;
+/// v29：新增 IME 状态与 preedit/commit/delete 消息；
+/// v33：移除无生产端的 ListApps/Apps、TraceStop、ImeDeleteSurrounding，
+/// 以及只写不读的 `ImeState::content_hint/content_purpose`。
+pub const PROTOCOL_VERSION: u16 = 33;
 
 /// Stable per-connection application identifier assigned by the server.
 pub type AppId = u64;
@@ -100,8 +102,6 @@ pub struct ImeState {
     pub surrounding: Option<String>,
     pub cursor: i32,
     pub anchor: i32,
-    pub content_hint: u32,
-    pub content_purpose: u32,
 }
 
 /// 远端 PTY 的终端尺寸（字符行列）。
@@ -220,12 +220,6 @@ pub enum ClientMsg {
     },
     /// 本地 IME 最终上屏文本。
     ImeCommit { window: WindowId, text: String },
-    /// 本地 IME 删除远端上下文。
-    ImeDeleteSurrounding {
-        window: WindowId,
-        before: u32,
-        after: u32,
-    },
     /// client 本地系统剪贴板变化（当前只同步文本）。
     ClipboardSet { mime: String, data: Vec<u8> },
     /// Suggest a size/fps for an app. The app may ignore it.
@@ -278,7 +272,6 @@ pub enum ClientMsg {
         fullscreen: bool,
         minimized: bool,
     },
-    ListApps,
     /// 请求 server 立即回一份流量快照。
     GetTraffic,
     /// 开启/关闭 APP 音频推流；client 有本地播放器时才开启。
@@ -298,7 +291,6 @@ pub enum ClientMsg {
         /// 由 client 的 trace base + clock offset 计算。
         server_base_ns: u64,
     },
-    TraceStop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,9 +402,6 @@ pub enum ServerMsg {
     /// APP 请求移动窗口（拖动自身标题栏/菜单栏）。
     WindowMove {
         window: WindowId,
-    },
-    Apps {
-        apps: Vec<AppSummary>,
     },
     /// 三类双向流量快照；server 每秒推送一次，也可由 GetTraffic 触发。
     Traffic {

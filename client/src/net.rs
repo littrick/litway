@@ -409,20 +409,6 @@ where
                         state.remove(app);
                         state.remove_app_windows(app);
                     }
-                    ServerMsg::Apps { apps } => {
-                        for summary in apps {
-                            let slot = state.open(summary.app);
-                            let mut meta = slot.meta.lock().expect("app meta poisoned");
-                            meta.app_id = summary.app_id;
-                            meta.title = summary.title;
-                            drop(meta);
-                            *slot.config.lock().expect("app config poisoned") = AppConfig {
-                                width: summary.width,
-                                height: summary.height,
-                                fps: summary.fps,
-                            };
-                        }
-                    }
                     ServerMsg::LaunchAccepted { session } => {
                         state.set_session(session);
                         // --fps 指定的上限随 Launch 一起告诉 server；

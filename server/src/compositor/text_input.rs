@@ -22,8 +22,6 @@ pub(super) struct ImeRequest {
     pub enabled: bool,
     pub surrounding: Option<(String, i32, i32)>,
     pub cursor_rect: Option<(i32, i32, u32, u32)>,
-    pub content_hint: u32,
-    pub content_purpose: u32,
 }
 
 pub(super) struct TextInputState {
@@ -183,10 +181,8 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, Arc<Mutex<TextInputState>>> for
                 text_state.pending.surrounding = Some((text, cursor, anchor));
             }
             zwp_text_input_v3::Request::SetTextChangeCause { .. } => {}
-            zwp_text_input_v3::Request::SetContentType { hint, purpose } => {
-                text_state.pending.content_hint = hint.into();
-                text_state.pending.content_purpose = purpose.into();
-            }
+            // 内容类型（hint/purpose）只影响 APP 侧输入法候选，litway 不消费。
+            zwp_text_input_v3::Request::SetContentType { .. } => {}
             zwp_text_input_v3::Request::SetCursorRectangle {
                 x,
                 y,
@@ -296,8 +292,6 @@ fn apply_committed(
             .surrounding
             .as_ref()
             .map_or(0, |(_, _, anchor)| *anchor),
-        content_hint: committed.content_hint,
-        content_purpose: committed.content_purpose,
     };
 
     state
@@ -448,27 +442,6 @@ pub(super) fn send_commit(state: &CompositorState, window: WindowId, text: Strin
         .commit_serial();
     if handle.resource.is_alive() {
         handle.resource.commit_string(Some(text));
-        handle.resource.done(serial);
-    }
-}
-
-pub(super) fn send_delete(state: &CompositorState, window: WindowId, before: u32, after: u32) {
-    let Some(handle) = state
-        .ime_targets
-        .lock()
-        .expect("ime targets poisoned")
-        .get(&window)
-        .cloned()
-    else {
-        return;
-    };
-    let serial = handle
-        .state
-        .lock()
-        .expect("text input state poisoned")
-        .commit_serial();
-    if handle.resource.is_alive() {
-        handle.resource.delete_surrounding_text(before, after);
         handle.resource.done(serial);
     }
 }

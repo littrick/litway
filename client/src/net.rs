@@ -168,15 +168,20 @@ pub async fn connect(
     }
 }
 
+/// 解码任务：整包 body 直接移交（payload 在 `start` 之后），避免每帧复制码流。
 #[cfg(not(target_env = "musl"))]
-fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<u8>)> {
-    let (tx, mut rx) = mpsc::channel::<(FrameMeta, Vec<u8>)>(120);
+type DecodeJob = (FrameMeta, Vec<u8>, usize);
+
+#[cfg(not(target_env = "musl"))]
+fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<DecodeJob> {
+    let (tx, mut rx) = mpsc::channel::<DecodeJob>(120);
     tokio::spawn(async move {
         let Some(mut decoder) = H264Decoder::new() else {
             tracing::warn!("failed to start h264 decoder");
             return;
         };
-        while let Some((meta, data)) = rx.recv().await {
+        while let Some((meta, body, start)) = rx.recv().await {
+            let data = &body[start..];
             let started = std::time::Instant::now();
             let span = tracing::trace_span!(
                 target: "litway.trace",
@@ -185,7 +190,7 @@ fn spawn_decode_worker(state: Arc<ClientState>) -> mpsc::Sender<(FrameMeta, Vec<
                 serial = meta.serial,
                 bytes = data.len()
             );
-            let decoded = span.in_scope(|| decoder.decode(&meta, &data));
+            let decoded = span.in_scope(|| decoder.decode(&meta, data));
             let elapsed = started.elapsed();
             if let Some(window) = state.window(meta.window) {
                 window.record_decode(elapsed.as_micros() as u64);
@@ -240,8 +245,7 @@ where
     R: AsyncRead + Unpin,
 {
     #[cfg(not(target_env = "musl"))]
-    let mut decoders: HashMap<litway_protocol::WindowId, mpsc::Sender<(FrameMeta, Vec<u8>)>> =
-        HashMap::new();
+    let mut decoders: HashMap<litway_protocol::WindowId, mpsc::Sender<DecodeJob>> = HashMap::new();
     let mut audio_decoder: Option<litway_protocol::opus::OpusDecoder> = None;
     let mut audio_chunks = 0u64;
     let mut last_audio = std::time::Instant::now();
@@ -504,6 +508,8 @@ where
             }
             KIND_FRAME => {
                 let (meta, pixels) = split_frame(&framed.body).context("bad frame")?;
+                // payload 在 body 中的起点；H.264 路径直接移交整个 body。
+                let payload_start = framed.body.len() - pixels.len();
                 frame_recv.insert((meta.window, meta.serial), litway_trace::now_ns());
                 if frame_recv.len() > 4096 {
                     frame_recv.clear();
@@ -531,7 +537,7 @@ where
                             }
                         };
                         let serial = meta.serial;
-                        if tx.try_send((meta, pixels.to_vec())).is_err() {
+                        if tx.try_send((meta, framed.body, payload_start)).is_err() {
                             // 解码器跟不上时丢视频，但音频/控制流继续处理。
                             if let Some(slot) = state.window(window) {
                                 slot.record_decode_queue_drop();

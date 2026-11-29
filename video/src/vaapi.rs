@@ -630,9 +630,15 @@ fn import_dmabuf(
     desc.height = dmabuf.height;
     desc.num_objects = dmabuf.planes.len() as u32;
     desc.num_layers = 1;
+    // 每个 plane 只做一次 dup+seek；单 plane 路径下面还会再用到同一结果。
+    let sizes = dmabuf
+        .planes
+        .iter()
+        .map(|plane| plane_size(plane, dmabuf.height))
+        .collect::<Result<Vec<_>, String>>()?;
     for (index, plane) in dmabuf.planes.iter().enumerate() {
         desc.objects[index].fd = plane.fd.as_raw_fd();
-        desc.objects[index].size = plane_size(plane, dmabuf.height)?;
+        desc.objects[index].size = sizes[index];
         desc.objects[index].drm_format_modifier = plane.modifier;
         desc.layers[0].object_index[index] = index as u32;
         desc.layers[0].offset[index] = plane.offset;
@@ -662,7 +668,7 @@ fn import_dmabuf(
             pixel_format: fourcc,
             width: dmabuf.width,
             height: dmabuf.height,
-            data_size: plane_size(plane, dmabuf.height)?,
+            data_size: sizes[0],
             num_planes: 1,
             pitches: [plane.stride, 0, 0, 0],
             offsets: [plane.offset, 0, 0, 0],

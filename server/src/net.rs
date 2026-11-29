@@ -335,6 +335,8 @@ where
 
     // client 显式指定 encode 时优先，否则本地 socket 默认 raw、TCP 默认编码。
     let raw_only = session_raw_only(local, client_encode);
+    // 软编时的 APP 输出限制跟随 session：raw 会话不降分辨率/帧率。
+    registry.set_session_raw_only(client_id, raw_only);
     tracing::info!(
         apps = registry.len(),
         local,
@@ -406,6 +408,7 @@ where
         sessions.remove(client_id);
     }
     registry_cleanup.remove_session_traffic(client_id);
+    registry_cleanup.remove_session_raw_only(client_id);
     result
 }
 
@@ -780,8 +783,11 @@ where
                     continue;
                 };
 
-                *app_state.config.lock().expect("app config poisoned") =
-                    AppConfig { width, height, fps };
+                // 软编时把 APP 输出限制在 1080p30；回给 client 的是
+                // 实际生效的配置。
+                let config =
+                    registry.limit_app_output_for(app_state.owner, AppConfig { width, height, fps });
+                *app_state.config.lock().expect("app config poisoned") = config;
                 registry.bump();
                 if let Some(cmd_tx) = &app_state.cmd_tx {
                     let _ = cmd_tx.send(CompositorCmd::ApplyConfig(app));
@@ -791,9 +797,9 @@ where
                 let _ = control_tx
                     .send(ServerMsg::AppConfig {
                         app,
-                        width,
-                        height,
-                        fps,
+                        width: config.width,
+                        height: config.height,
+                        fps: config.fps,
                     })
                     .await;
             }
@@ -829,22 +835,24 @@ where
                 };
                 // APP 通过 xdg_toplevel 声明的 min/max 同样约束显式配置。
                 let (width, height) = window_state.clamp_size(width, height);
-                *window_state.config.lock().expect("window config poisoned") =
-                    AppConfig { width, height, fps };
+                // 软编时窗口配置同样压到 1080p30，回包按实际生效值。
+                let config =
+                    registry.limit_app_output_for(app.owner, AppConfig { width, height, fps });
+                *window_state.config.lock().expect("window config poisoned") = config;
                 if let Some(cmd_tx) = &app.cmd_tx {
                     let _ = cmd_tx.send(CompositorCmd::ApplyWindowConfig {
                         window,
-                        width,
-                        height,
-                        fps,
+                        width: config.width,
+                        height: config.height,
+                        fps: config.fps,
                     });
                 }
                 let _ = control_tx
                     .send(ServerMsg::WindowConfig {
                         window,
-                        width,
-                        height,
-                        fps,
+                        width: config.width,
+                        height: config.height,
+                        fps: config.fps,
                     })
                     .await;
             }

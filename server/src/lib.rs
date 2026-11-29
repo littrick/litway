@@ -14,5 +14,7 @@ pub mod session;
 pub mod traffic;
 
 pub use compositor::{WaylandHandle, start, start_with_dmabuf};
-pub use registry::{AppConfig, AppMeta, AppRegistry, AppState, Frame, SOFTWARE_VIDEO_MAX};
+pub use registry::{
+    AppConfig, AppMeta, AppRegistry, AppState, Frame, SOFTWARE_VIDEO_FPS, SOFTWARE_VIDEO_MAX,
+};
 pub use traffic::TrafficCounters;

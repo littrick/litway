@@ -27,9 +27,13 @@ pub type SessionId = u64;
 
 /// 软件编码（OpenH264）的输出分辨率上限。
 ///
-/// 无 GPU 时 `auto` 会解析到 OpenH264；超过上限的窗口先由 server 等比
-/// 缩小编码，client 再按窗口尺寸放大显示，避免软编直接吃 4K 像素。
+/// 无 GPU 时 `auto` 会解析到 OpenH264；APP 的窗口配置与帧回调都会被
+/// 限制在这个尺寸内（见 [`AppRegistry::limit_app_output`]），避免 APP
+/// 先按 4K 渲染再被编码器丢掉 3/4 像素。编码器侧仍保留同一上限兜底。
 pub const SOFTWARE_VIDEO_MAX: (u32, u32) = (1920, 1080);
+
+/// 软件编码（OpenH264）时 APP 输出的帧率上限。
+pub const SOFTWARE_VIDEO_FPS: u16 = 30;
 
 // 兼容旧调用点：共享类型已经下沉到 protocol，但 server 内部与测试仍可从
 // registry 引用。
@@ -852,6 +856,8 @@ pub struct AppRegistry {
     epoch: watch::Sender<u64>,
     pub traffic: Arc<TrafficCounters>,
     sessions: Mutex<BTreeMap<SessionId, Arc<SessionTrafficCounters>>>,
+    /// 每个 session 是否跳过编码；软编限制只作用于真正编码的 session。
+    session_raw_only: Mutex<BTreeMap<SessionId, bool>>,
     video_codec: Mutex<FrameCodec>,
     video_encoder: Mutex<BackendChoice>,
     /// P3 零拷贝状态：0 未探测，1 启用，2 禁用。
@@ -875,6 +881,7 @@ impl AppRegistry {
             epoch,
             traffic: Arc::new(TrafficCounters::default()),
             sessions: Mutex::new(BTreeMap::new()),
+            session_raw_only: Mutex::new(BTreeMap::new()),
             video_codec: Mutex::new(FrameCodec::Raw),
             video_encoder: Mutex::new(BackendChoice::OpenH264),
             zero_copy: AtomicU8::new(0),
@@ -1058,6 +1065,72 @@ impl AppRegistry {
         }
     }
 
+    /// 记录某个 session 是否跳过编码（本地 unix socket / client `--encode false`）。
+    ///
+    /// 软编限制只作用于真正编码的 session；本地 raw 会话仍可按请求输出
+    /// 4K60，不会被无 GPU 的编码上限拖慢。
+    pub fn set_session_raw_only(&self, session: SessionId, raw_only: bool) {
+        self.session_raw_only
+            .lock()
+            .expect("session raw_only poisoned")
+            .insert(session, raw_only);
+    }
+
+    pub fn remove_session_raw_only(&self, session: SessionId) {
+        self.session_raw_only
+            .lock()
+            .expect("session raw_only poisoned")
+            .remove(&session);
+    }
+
+    /// 该 owner 的 APP 是否真的走软件编码。
+    fn session_uses_software_encode(&self, owner: Option<SessionId>) -> bool {
+        if !self.software_video() {
+            return false;
+        }
+        match owner {
+            // 未知 session 按“会编码”处理，避免漏掉限制。
+            Some(owner) => !self
+                .session_raw_only
+                .lock()
+                .expect("session raw_only poisoned")
+                .get(&owner)
+                .copied()
+                .unwrap_or(false),
+            None => true,
+        }
+    }
+
+    /// 按后端与所属 session 限制 APP 输出：走软编时压到 1080p30。
+    ///
+    /// 这样 APP 直接按 1080p/30Hz 渲染，合成拷贝和帧回调都少 3/4 的
+    /// 工作量；硬件编码与 raw 会话保持调用方请求的尺寸/帧率。
+    pub fn limit_app_output_for(
+        &self,
+        owner: Option<SessionId>,
+        config: AppConfig,
+    ) -> AppConfig {
+        if !self.session_uses_software_encode(owner) {
+            return config;
+        }
+        let (width, height) = fit_dimensions(
+            config.width,
+            config.height,
+            SOFTWARE_VIDEO_MAX.0,
+            SOFTWARE_VIDEO_MAX.1,
+        );
+        AppConfig {
+            width,
+            height,
+            fps: config.fps.min(SOFTWARE_VIDEO_FPS),
+        }
+    }
+
+    /// 全局（无 owner）版本的输出限制。
+    pub fn limit_app_output(&self, config: AppConfig) -> AppConfig {
+        self.limit_app_output_for(None, config)
+    }
+
     /// 为窗口创建编码器；尺寸/fps 来自窗口当前配置。
     pub fn new_video_encoder(
         &self,
@@ -1124,9 +1197,15 @@ impl AppRegistry {
             if owner.is_some() && app.owner != owner {
                 continue;
             }
-            app.config.lock().expect("app config poisoned").fps = fps;
+            // 走软编的 APP 输出帧率同样受 30Hz 上限约束。
+            let app_fps = if self.session_uses_software_encode(app.owner) {
+                fps.min(SOFTWARE_VIDEO_FPS)
+            } else {
+                fps
+            };
+            app.config.lock().expect("app config poisoned").fps = app_fps;
             for window in app.windows() {
-                window.config.lock().expect("window config poisoned").fps = fps;
+                window.config.lock().expect("window config poisoned").fps = app_fps;
             }
             updated += 1;
         }
@@ -1154,6 +1233,9 @@ impl AppRegistry {
         owner: Option<SessionId>,
         cmd_tx: Option<calloop::channel::Sender<CompositorCmd>>,
     ) -> Arc<AppState> {
+        // 该 session 走软编时 APP 直接按 1080p30 输出，避免客户端先渲染
+        // 4K 再让编码器丢像素；raw 会话不受影响。
+        let config = self.limit_app_output_for(owner, config);
         let state = Arc::new(AppState::new(id, config, owner, cmd_tx));
         self.apps
             .write()
@@ -1389,6 +1471,112 @@ mod tests {
         registry.set_video_encoder(BackendChoice::OpenH264);
         assert!(!registry.software_video());
         assert_eq!(registry.video_output_dimensions(3840, 2160), (3840, 2160));
+    }
+
+    /// 软编时 APP 输出直接限制为 1080p30；新建 APP 与 session fps 都生效。
+    #[test]
+    fn software_video_limits_app_output_to_1080p30() {
+        let registry = AppRegistry::new();
+        registry.set_video_codec(FrameCodec::H264);
+        registry.set_video_encoder(BackendChoice::OpenH264);
+        assert!(registry.software_video());
+
+        assert_eq!(
+            registry.limit_app_output(AppConfig {
+                width: 3840,
+                height: 2160,
+                fps: 60,
+            }),
+            AppConfig {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+            }
+        );
+        // 未超限的配置保持原样（仅偶数对齐）。
+        assert_eq!(
+            registry.limit_app_output(AppConfig {
+                width: 1280,
+                height: 720,
+                fps: 30,
+            }),
+            AppConfig {
+                width: 1280,
+                height: 720,
+                fps: 30,
+            }
+        );
+
+        let app = registry.add(
+            1,
+            AppConfig {
+                width: 3840,
+                height: 2160,
+                fps: 60,
+            },
+        );
+        assert_eq!(
+            *app.config.lock().expect("app config poisoned"),
+            AppConfig {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+            }
+        );
+
+        // session fps 也不能突破 30。
+        registry.set_session_fps(None, 60);
+        assert_eq!(app.config.lock().expect("app config poisoned").fps, 30);
+
+        // raw 会话的 APP 不受软编上限影响。
+        registry.set_session_raw_only(7, true);
+        let raw_app = registry.add_owned(
+            2,
+            AppConfig {
+                width: 3840,
+                height: 2160,
+                fps: 60,
+            },
+            Some(7),
+            None,
+        );
+        assert_eq!(
+            *raw_app.config.lock().expect("app config poisoned"),
+            AppConfig {
+                width: 3840,
+                height: 2160,
+                fps: 60,
+            }
+        );
+
+        // raw 与硬件编码不受限制。
+        registry.set_video_codec(FrameCodec::Raw);
+        assert_eq!(
+            registry.limit_app_output(AppConfig {
+                width: 3840,
+                height: 2160,
+                fps: 60,
+            }),
+            AppConfig {
+                width: 3840,
+                height: 2160,
+                fps: 60,
+            }
+        );
+        registry.set_video_codec(FrameCodec::H264);
+        registry.set_video_encoder(BackendChoice::Vaapi);
+        assert_eq!(
+            registry.limit_app_output(AppConfig {
+                width: 3840,
+                height: 2160,
+                fps: 60,
+            }),
+            AppConfig {
+                width: 3840,
+                height: 2160,
+                fps: 60,
+            }
+        );
     }
 
     #[test]

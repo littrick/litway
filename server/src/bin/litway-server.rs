@@ -10,7 +10,9 @@ use tokio::net::TcpListener;
 
 use litway_protocol::FrameCodec;
 use litway_server::session::SessionManager;
-use litway_server::{AppConfig, AppRegistry, SOFTWARE_VIDEO_MAX, WaylandHandle, start};
+use litway_server::{
+    AppConfig, AppRegistry, SOFTWARE_VIDEO_FPS, SOFTWARE_VIDEO_MAX, WaylandHandle, start,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -166,13 +168,14 @@ fn start_wayland(
         // new_encoder 仍会回退 OpenH264。
         litway_video::auto_backend();
     }
-    // 软编（无 GPU 时 auto 会落到 OpenH264）统一限制输出分辨率；
-    // client 窗口仍按原始尺寸显示，由 client 放大。
+    // 软编（无 GPU 时 auto 会落到 OpenH264）把 APP 输出限制为 1080p30：
+    // 窗口配置、帧回调、编码尺寸都按上限生效。
     if registry.software_video() {
         tracing::info!(
             max_width = SOFTWARE_VIDEO_MAX.0,
             max_height = SOFTWARE_VIDEO_MAX.1,
-            "software video resolution capped"
+            max_fps = SOFTWARE_VIDEO_FPS,
+            "software video output capped"
         );
     }
     let config = AppConfig {

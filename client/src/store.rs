@@ -69,17 +69,22 @@ impl PreparedFrame {
             return None;
         }
         let mut bgra = Vec::with_capacity(expected);
-        for pixel in frame.pixels.as_chunks::<4>().0 {
-            match frame.meta.format {
-                PixelFormat::Xrgb8888 => {
-                    bgra.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255])
+        match frame.meta.format {
+            // H.264 解码恒为 Argb8888，字节布局已一致，一次 memcpy 即可。
+            PixelFormat::Argb8888 => bgra.extend_from_slice(&frame.pixels),
+            PixelFormat::Xrgb8888 => {
+                for pixel in frame.pixels.as_chunks::<4>().0 {
+                    bgra.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
                 }
-                PixelFormat::Argb8888 => bgra.extend_from_slice(&pixel[0..4]),
-                PixelFormat::Xbgr8888 => {
-                    bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255])
+            }
+            PixelFormat::Xbgr8888 => {
+                for pixel in frame.pixels.as_chunks::<4>().0 {
+                    bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
                 }
-                PixelFormat::Abgr8888 => {
-                    bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]])
+            }
+            PixelFormat::Abgr8888 => {
+                for pixel in frame.pixels.as_chunks::<4>().0 {
+                    bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
                 }
             }
         }
@@ -962,6 +967,27 @@ mod tests {
             slot.record_received(serial);
         }
         assert!((slot.drop_rate_percent() - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn prepared_argb_is_identity_copy() {
+        let frame = Frame {
+            meta: litway_protocol::FrameMeta {
+                app: 1,
+                window: 1,
+                serial: 7,
+                width: 2,
+                height: 1,
+                format: PixelFormat::Argb8888,
+                transform: 0,
+                scale: 1,
+                pixel_len: 8,
+                codec: litway_protocol::FrameCodec::Raw,
+            },
+            pixels: Arc::from(vec![1u8, 2, 3, 4, 5, 6, 7, 8]),
+        };
+        let prepared = PreparedFrame::from_frame(&frame).expect("prepared");
+        assert_eq!(prepared.bgra, vec![1u8, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

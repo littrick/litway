@@ -1284,6 +1284,8 @@ async fn capture_audio(tx: mpsc::Sender<AudioEvent>, mut start_rx: mpsc::Receive
         .then(|| litway_protocol::opus::OpusEncoder::new(96_000))
         .flatten();
     let mut buffer = vec![0u8; AUDIO_CHUNK_BYTES];
+    // 复用 Opus 输入的 i16 缓冲，避免每个 10ms chunk 重新分配。
+    let mut pcm = Vec::with_capacity(AUDIO_CHUNK_BYTES / 2);
     let mut gate = SilenceGate::new(silence_rms_threshold(), SILENCE_HANGOVER_CHUNKS);
     let mut read_chunks = 0u64;
     let mut sent_chunks = 0u64;
@@ -1321,12 +1323,14 @@ async fn capture_audio(tx: mpsc::Sender<AudioEvent>, mut start_rx: mpsc::Receive
                     continue;
                 }
                 let event = if let Some(encoder) = encoder.as_mut() {
-                    let pcm: Vec<i16> = buffer
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|bytes| i16::from_le_bytes(*bytes))
-                        .collect();
+                    pcm.clear();
+                    pcm.extend(
+                        buffer
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|bytes| i16::from_le_bytes(*bytes)),
+                    );
                     match encoder.encode(&pcm) {
                         Some(packet) => AudioChunk {
                             codec: AudioCodec::Opus,

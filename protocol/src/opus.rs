@@ -50,6 +50,8 @@ pub struct OpusEncoder {
     encode: Encode,
     ctl: Ctl,
     destroy: Destroy,
+    /// 复用的输出暂存区，避免每包都分配/清零 4 KB。
+    scratch: Vec<u8>,
 }
 
 // SAFETY: encoder 只在单个音频任务里使用；libopus 的 encoder 允许跨线程
@@ -76,6 +78,7 @@ impl OpusEncoder {
                 encode,
                 ctl,
                 destroy,
+                scratch: vec![0u8; 4000],
             };
             let _ = (this.ctl)(this.encoder, OPUS_SET_BITRATE_REQUEST, bitrate.max(16_000));
             let _ = (this.ctl)(this.encoder, OPUS_SET_VBR_REQUEST, 1);
@@ -91,22 +94,21 @@ impl OpusEncoder {
         if frame_size <= 0 {
             return None;
         }
-        let mut output = vec![0u8; 4000];
         // SAFETY: 输入/输出缓冲区长度由调用方和 libopus 约定。
         let len = unsafe {
             (self.encode)(
                 self.encoder,
                 pcm.as_ptr(),
                 frame_size,
-                output.as_mut_ptr(),
-                output.len() as i32,
+                self.scratch.as_mut_ptr(),
+                self.scratch.len() as i32,
             )
         };
         if len <= 0 {
             return None;
         }
-        output.truncate(len as usize);
-        Some(output)
+        // 只分配实际包长，避免复用 scratch 后仍复制整块 4 KB。
+        Some(self.scratch[..len as usize].to_vec())
     }
 }
 
@@ -124,6 +126,8 @@ pub struct OpusDecoder {
     decoder: *mut c_void,
     decode: Decode,
     destroy: Destroy,
+    /// 复用的 PCM 暂存区（max 120ms 立体声）。
+    scratch: Vec<i16>,
 }
 
 // SAFETY: 同 OpusEncoder。
@@ -147,20 +151,20 @@ impl OpusDecoder {
                 decoder,
                 decode,
                 destroy,
+                scratch: vec![0i16; 5760 * 2],
             })
         }
     }
 
     /// 解码一个 Opus 包，返回交错立体声 PCM（最多 120ms）。
     pub fn decode(&mut self, packet: &[u8]) -> Option<Vec<i16>> {
-        let mut pcm = vec![0i16; 5760 * 2];
         // SAFETY: 输出缓冲区长度为 libopus 允许的最大帧。
         let samples = unsafe {
             (self.decode)(
                 self.decoder,
                 packet.as_ptr(),
                 packet.len() as i32,
-                pcm.as_mut_ptr(),
+                self.scratch.as_mut_ptr(),
                 5760,
                 0,
             )
@@ -168,8 +172,7 @@ impl OpusDecoder {
         if samples <= 0 {
             return None;
         }
-        pcm.truncate(samples as usize * 2);
-        Some(pcm)
+        Some(self.scratch[..samples as usize * 2].to_vec())
     }
 }
 

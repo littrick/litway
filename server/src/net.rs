@@ -1425,7 +1425,9 @@ where
 #[derive(Clone, PartialEq)]
 struct SentState {
     serial: u64,
-    meta: AppMeta,
+    /// 用 Arc 缓存上一轮快照：meta 未变化时每轮直接克隆 Arc，不再复制
+    /// `app_id`/`title` 字符串。
+    meta: Arc<AppMeta>,
     config: AppConfig,
     windows: HashMap<WindowId, WindowSent>,
 }
@@ -2163,7 +2165,15 @@ where
 
     for app in apps {
         let id = app.id;
-        let meta = app.meta.lock().expect("app meta poisoned").clone();
+        let (meta, meta_changed) = {
+            let guard = app.meta.lock().expect("app meta poisoned");
+            match known.get(&id) {
+                // 未变化时复用上一轮 Arc，避免每轮克隆 app_id/title。
+                Some(sent) if *sent.meta == *guard => (sent.meta.clone(), false),
+                Some(_) => (Arc::new(guard.clone()), true),
+                None => (Arc::new(guard.clone()), *guard != AppMeta::default()),
+            }
+        };
         let config = *app.config.lock().expect("app config poisoned");
         let latest: Option<Arc<Frame>> = app.latest.load_full();
         let serial = latest.as_ref().map(|frame| frame.meta.serial).unwrap_or(0);
@@ -2173,7 +2183,7 @@ where
         match known.get(&id) {
             None => {
                 write_control_locked(writer, &ServerMsg::AppOpened { app: id }).await?;
-                if meta != AppMeta::default() {
+                if meta_changed {
                     write_control_locked(
                         writer,
                         &ServerMsg::AppMeta {
@@ -2209,7 +2219,7 @@ where
                 }
             }
             Some(sent) => {
-                if sent.meta != meta {
+                if meta_changed {
                     write_control_locked(
                         writer,
                         &ServerMsg::AppMeta {

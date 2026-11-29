@@ -138,7 +138,7 @@ async fn bench_case(width: u32, height: u32, fps: u16, seconds: f64) -> anyhow::
     let _: ServerMsg = decode_control(&welcome.body)?;
 
     let published = Arc::new(AtomicU64::new(0));
-    let pixels: Arc<[u8]> = vec![0u8; pixel_len].into();
+    let pixels: Arc<Vec<u8>> = Arc::new(vec![0u8; pixel_len]);
     let publisher = {
         let registry = registry.clone();
         let app = app.clone();

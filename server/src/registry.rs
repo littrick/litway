@@ -97,7 +97,9 @@ impl Drop for FrameRelease {
 /// server 侧帧：CPU 像素或 dmabuf，dmabuf 帧额外持有 buffer 释放句柄。
 pub struct Frame {
     pub meta: FrameMeta,
-    pub pixels: Arc<[u8]>,
+    /// CPU 像素。用 `Arc<Vec<u8>>` 而不是 `Arc<[u8]>`，避免从 `Vec` 转换时
+    /// 再分配并整帧复制一次（1080p 约 8 MB/帧）。
+    pub pixels: Arc<Vec<u8>>,
     /// P3：dmabuf 直连；非空时 pixels 为空。
     pub dmabuf: Option<Arc<litway_video::DmaBufFrame>>,
     /// 编码完成后由 net 取走并 drop，触发 `wl_buffer.release`。
@@ -106,7 +108,7 @@ pub struct Frame {
 
 impl Frame {
     /// CPU 像素帧（wl_shm 或 dmabuf 读回）。
-    pub fn cpu(meta: FrameMeta, pixels: Arc<[u8]>) -> Self {
+    pub fn cpu(meta: FrameMeta, pixels: Arc<Vec<u8>>) -> Self {
         Self {
             meta,
             pixels,
@@ -123,7 +125,7 @@ impl Frame {
     ) -> Self {
         Self {
             meta,
-            pixels: Arc::from([]),
+            pixels: Arc::new(Vec::new()),
             dmabuf: Some(dmabuf),
             release: Mutex::new(release),
         }

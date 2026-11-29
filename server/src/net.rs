@@ -40,7 +40,7 @@ type VideoJob = tokio::task::JoinHandle<(Box<dyn VideoEncoder>, EncodeOutput)>;
 enum PendingVideo {
     Raw {
         meta: FrameMeta,
-        pixels: Arc<[u8]>,
+        pixels: Arc<Vec<u8>>,
         window: Option<Arc<WindowState>>,
     },
     #[cfg(not(target_env = "musl"))]

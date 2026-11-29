@@ -399,6 +399,7 @@ fn init(
             cmd_tx,
             default_config,
             configure_serial: AtomicU32::new(0),
+            tick_count: AtomicU64::new(0),
             session_fps: AtomicU16::new(0),
             #[cfg(not(target_env = "musl"))]
             egl,

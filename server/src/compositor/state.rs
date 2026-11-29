@@ -49,6 +49,8 @@ pub(super) struct CompositorState {
     pub session_fps: AtomicU16,
     /// xdg-shell configure 使用的单调 serial。
     pub configure_serial: AtomicU32,
+    /// 1ms timer 的 tick 计数；用于把 cleanup 等慢操作降到 250ms 一次。
+    pub tick_count: AtomicU64,
     /// 所有存活 surface，供定时器发送 frame callback。
     pub surfaces: Mutex<Vec<Arc<Mutex<SurfaceState>>>>,
     /// app → 动态配置需要的资源句柄。
@@ -103,6 +105,10 @@ pub(super) struct CompositorState {
 
 /// 编码耗时的采样间隔；1ms tick 不必每次都加锁读滑动均值。
 const PACING_SAMPLE: Duration = Duration::from_millis(250);
+/// 存活对象清理间隔（以 1ms tick 计）。
+const CLEANUP_INTERVAL_TICKS: u64 = 250;
+/// 每窗口 fps 的重新采样间隔；配置变化最迟 250ms 后生效于帧节奏。
+const FPS_SAMPLE: Duration = Duration::from_millis(250);
 /// 自适应节流给编码单帧耗时留的余量：耗时 × 11/10。
 const PACING_MARGIN_NUM: u32 = 11;
 const PACING_MARGIN_DEN: u32 = 10;
@@ -1039,7 +1045,12 @@ impl CompositorState {
 
     /// 按每个 app 的 fps 发布 pending 帧并发送 frame callback。
     pub(super) fn tick_surfaces(&self) {
-        self.cleanup_missing();
+        // 存活对象变化很慢；每 250 个 1ms tick 清理一次即可，避免每毫秒
+        // 遍历 6 个 map 并逐个 registry.get。
+        let tick = self.tick_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if tick == 1 || tick.is_multiple_of(CLEANUP_INTERVAL_TICKS) {
+            self.cleanup_missing();
+        }
         let surfaces = self.surfaces.lock().expect("surfaces poisoned").clone();
 
         for surface in surfaces {
@@ -1054,14 +1065,23 @@ impl CompositorState {
                 continue;
             };
 
-            let fps = state
-                .window
-                .and_then(|window| app.window(window))
-                .map(|window| window.config.lock().expect("window config poisoned").fps)
-                .unwrap_or_else(|| app.config.lock().expect("app config poisoned").fps)
-                .max(1);
-            let publish_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
             let now = Instant::now();
+            // fps 由配置决定、变化很少；每 250ms 重新读一次，避免每毫秒
+            // 锁 window/app config。
+            if state
+                .fps_sampled_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= FPS_SAMPLE)
+            {
+                state.fps = state
+                    .window
+                    .and_then(|window| app.window(window))
+                    .map(|window| window.config.lock().expect("window config poisoned").fps)
+                    .unwrap_or_else(|| app.config.lock().expect("app config poisoned").fps)
+                    .max(1);
+                state.fps_sampled_at = Some(now);
+            }
+            let fps = state.fps.max(1);
+            let publish_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
 
             // 每 250ms 采样一次 convert+encode 单帧耗时：APP 若快于编码
             // 吞吐，就按编码节奏放行 frame callback，避免渲染会被丢弃的帧。
@@ -1251,6 +1271,7 @@ mod tests {
             cmd_tx,
             default_config: AppConfig::default(),
             configure_serial: AtomicU32::new(0),
+            tick_count: AtomicU64::new(0),
             session_fps: AtomicU16::new(0),
             #[cfg(not(target_env = "musl"))]
             egl: None,
@@ -1315,6 +1336,7 @@ mod tests {
             cmd_tx,
             default_config: AppConfig::default(),
             configure_serial: AtomicU32::new(0),
+            tick_count: AtomicU64::new(0),
             session_fps: AtomicU16::new(0),
             #[cfg(not(target_env = "musl"))]
             egl: None,

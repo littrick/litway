@@ -52,6 +52,9 @@ pub(super) struct SurfaceState {
     pub pacing_frame_time: Option<Duration>,
     /// 最近一次记录的节流间隔（毫秒），避免均值抖动导致重复日志。
     pub pacing_logged_ms: Option<u128>,
+    /// 缓存的每秒帧数（来自 window/app config），每 250ms 重新采样。
+    pub fps: u16,
+    pub fps_sampled_at: Option<Instant>,
 }
 
 /// 已拷贝（或 dmabuf 直连）但尚未到发布时间的帧；新帧会覆盖旧帧。
@@ -87,6 +90,8 @@ impl SurfaceState {
             pacing_sampled_at: None,
             pacing_frame_time: None,
             pacing_logged_ms: None,
+            fps: 60,
+            fps_sampled_at: None,
         }
     }
 }

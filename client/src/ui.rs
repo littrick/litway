@@ -81,9 +81,6 @@ pub fn run(
         if let Some(error) = state.connection_error() {
             anyhow::bail!(error);
         }
-        if let Some(error) = state.launch_error() {
-            anyhow::bail!(error);
-        }
         if exit_when_empty
             && state.launch_exited()
             && !state.has_open_windows()
@@ -107,11 +104,6 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
             loop {
                 let current = state.windows();
                 state.record_ui_tick();
-                if exit_when_empty && let Some(error) = state.launch_error() {
-                    tracing::error!(%error, "launch failed; exiting client");
-                    let _ = cx.update(|cx| cx.quit());
-                    return;
-                }
                 // Launch 进程先退出但仍有窗口时继续显示（code/browser 等
                 // launcher 会在 GUI 窗口创建后立刻 exit 0）；等最后一个窗口
                 // 关闭后再退出。
@@ -446,9 +438,6 @@ fn wait_for_window(state: &ClientState, exit_when_empty: bool) -> bool {
         }
         if state.has_open_windows() {
             return true;
-        }
-        if exit_when_empty && state.launch_error().is_some() {
-            return false;
         }
         if exit_when_empty && state.launch_exited() && state.launch_exit_grace_elapsed() {
             return false;

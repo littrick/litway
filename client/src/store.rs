@@ -479,7 +479,6 @@ pub struct ClientState {
     /// Launch 进程退出时刻；用于给“launcher 退出后 GUI 才建窗口”留缓冲。
     launch_exited_at: Mutex<Option<Instant>>,
     launch_notify: tokio::sync::Notify,
-    launch_error: Mutex<Option<String>>,
     /// LaunchAccepted 返回的 session id；未 Launch 时为 0。
     session: AtomicU64,
     /// 最近一次发出、尚未收到 Pong 的 nonce、发送时刻和 client 时钟。
@@ -519,7 +518,6 @@ impl Default for ClientState {
             launch_code: AtomicI32::new(0),
             launch_exited_at: Mutex::new(None),
             launch_notify: tokio::sync::Notify::new(),
-            launch_error: Mutex::new(None),
             session: AtomicU64::new(0),
             ping: Mutex::new(None),
             rtt_us: AtomicU64::new(0),
@@ -747,18 +745,6 @@ impl ClientState {
             .lock()
             .expect("launch exited_at poisoned")
             .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(2))
-    }
-
-    pub fn set_launch_error(&self, error: String) {
-        *self.launch_error.lock().expect("launch error poisoned") = Some(error);
-        self.launch_notify.notify_one();
-    }
-
-    pub fn launch_error(&self) -> Option<String> {
-        self.launch_error
-            .lock()
-            .expect("launch error poisoned")
-            .clone()
     }
 
     pub fn launch_exited(&self) -> bool {

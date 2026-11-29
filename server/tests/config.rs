@@ -196,6 +196,9 @@ async fn configure_reaches_output_and_toplevel() {
             version: PROTOCOL_VERSION,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await

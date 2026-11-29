@@ -75,6 +75,9 @@ async fn app_stdio_is_relayed_both_ways() {
             version: PROTOCOL_VERSION,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await

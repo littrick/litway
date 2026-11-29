@@ -82,6 +82,14 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         fps: u16,
 
+        /// 显式请求 APP 输出宽度（最高优先级，覆盖 server 上限）。
+        #[arg(long)]
+        width: Option<u32>,
+
+        /// 显式请求 APP 输出高度（最高优先级，覆盖 server 上限）。
+        #[arg(long)]
+        height: Option<u32>,
+
         /// 是否请求 server 编码本会话：缺省按传输决定（unix socket 不编码，
         /// TCP 编码）；显式 `--encode false/true` 覆盖默认。
         #[arg(long, value_name = "true|false")]
@@ -488,7 +496,7 @@ async fn run_network(
     launch: bool,
     audio: AudioMode,
     fps: u16,
-    encode: Option<bool>,
+    request: litway_client::net::SessionRequest,
 ) -> anyhow::Result<()> {
     let result = run_network_loop(
         connect,
@@ -499,7 +507,7 @@ async fn run_network(
         launch,
         audio,
         fps,
-        encode,
+        request,
     )
     .await;
     if !state.launch_exited() {
@@ -524,14 +532,14 @@ async fn run_network_loop(
     launch: bool,
     audio: AudioMode,
     fps: u16,
-    encode: Option<bool>,
+    request: litway_client::net::SessionRequest,
 ) -> anyhow::Result<()> {
     if fps > 240 {
         bail!("--fps must be 0..=240");
     }
     state.set_fps_cap(fps);
     state.set_process_path(command.first().cloned());
-    let stream = litway_client::net::connect(connect, token, encode).await?;
+    let stream = litway_client::net::connect(connect, token, request).await?;
 
     // 交互式终端才启用 PTY；管道/重定向/--no-launch 保持原样。
     let terminal = if launch { RawTerminal::enable() } else { None };
@@ -1124,7 +1132,7 @@ fn spawn_network_thread(
     launch: bool,
     audio: AudioMode,
     fps: u16,
-    encode: Option<bool>,
+    request: litway_client::net::SessionRequest,
 ) -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("litway-client-net".into())
@@ -1148,7 +1156,7 @@ fn spawn_network_thread(
                 launch,
                 audio,
                 fps,
-                encode,
+                request,
             )) {
                 tracing::error!(%error, "client 网络循环退出");
             }
@@ -1216,10 +1224,19 @@ async fn async_main() -> anyhow::Result<()> {
             titlebar,
             audio,
             fps,
+            width,
+            height,
             encode,
             command,
         } => {
             let gui = !*headless;
+            // 客户端显式配置：优先级最高，server 不再套用默认上限。
+            let request = litway_client::net::SessionRequest {
+                encode: *encode,
+                width: *width,
+                height: *height,
+                fps: (*fps > 0).then_some(*fps),
+            };
             tracing::info!(
                 connect = %connect,
                 token = token.is_some(),
@@ -1227,6 +1244,8 @@ async fn async_main() -> anyhow::Result<()> {
                 titlebar = *titlebar,
                 audio = ?audio,
                 fps = *fps,
+                width = ?width,
+                height = ?height,
                 encode = ?encode,
                 command = ?command,
                 control = ?run_control,
@@ -1244,7 +1263,7 @@ async fn async_main() -> anyhow::Result<()> {
                     !*no_launch,
                     *audio,
                     *fps,
-                    *encode,
+                    request,
                 )?;
                 return litway_client::ui::run(state, !*no_launch, *titlebar);
             }
@@ -1259,7 +1278,7 @@ async fn async_main() -> anyhow::Result<()> {
                 !*no_launch,
                 *audio,
                 *fps,
-                *encode,
+                request,
             )
             .await?;
         }

@@ -12,6 +12,9 @@ fn client_msgs() -> Vec<ClientMsg> {
             version: PROTOCOL_VERSION,
             token: Some("secret".into()),
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
         ClientMsg::Configure {
             app: 1,

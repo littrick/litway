@@ -11,7 +11,8 @@ use tokio::net::TcpListener;
 use litway_protocol::FrameCodec;
 use litway_server::session::SessionManager;
 use litway_server::{
-    AppConfig, AppRegistry, SOFTWARE_VIDEO_FPS, SOFTWARE_VIDEO_MAX, WaylandHandle, start,
+    AppConfig, AppRegistry, DEFAULT_OUTPUT_MAX, DEFAULT_OUTPUT_MAX_FPS, SOFTWARE_VIDEO_FPS,
+    SOFTWARE_VIDEO_MAX, WaylandHandle, start,
 };
 
 #[derive(Debug, Parser)]
@@ -31,17 +32,17 @@ struct Cli {
     #[arg(long)]
     token: Option<String>,
 
-    /// Suggested frame width for new apps.
-    #[arg(long, default_value_t = 1280)]
-    width: u32,
+    /// 显式指定新 APP 的输出宽度（优先级低于 client，高于默认策略）。
+    #[arg(long)]
+    width: Option<u32>,
 
-    /// Suggested frame height for new apps.
-    #[arg(long, default_value_t = 720)]
-    height: u32,
+    /// 显式指定新 APP 的输出高度。
+    #[arg(long)]
+    height: Option<u32>,
 
-    /// Suggested frame rate for new apps.
-    #[arg(long, default_value_t = 60)]
-    fps: u16,
+    /// 显式指定新 APP 的输出帧率。
+    #[arg(long)]
+    fps: Option<u16>,
 
     /// Wayland socket name under $XDG_RUNTIME_DIR.
     #[arg(long, default_value = "litway-0")]
@@ -178,10 +179,16 @@ fn start_wayland(
             "software video output capped"
         );
     }
-    let config = AppConfig {
+    // 命令行显式值优先于默认策略上限；未指定时默认请求 4K60。
+    registry.set_server_output(litway_server::ServerOutput {
         width: cli.width,
         height: cli.height,
         fps: cli.fps,
+    });
+    let config = AppConfig {
+        width: cli.width.unwrap_or(DEFAULT_OUTPUT_MAX.0),
+        height: cli.height.unwrap_or(DEFAULT_OUTPUT_MAX.1),
+        fps: cli.fps.unwrap_or(DEFAULT_OUTPUT_MAX_FPS),
     };
     let handle = start(listener, registry.clone(), config)?;
 
@@ -267,9 +274,9 @@ async fn main() -> Result<()> {
     tracing::info!(
         listen = %cli.listen,
         token = cli.token.is_some(),
-        width = cli.width,
-        height = cli.height,
-        fps = cli.fps,
+        width = ?cli.width,
+        height = ?cli.height,
+        fps = ?cli.fps,
         "litway-server starting"
     );
 
@@ -330,9 +337,9 @@ async fn main() -> Result<()> {
         runtime_dir.clone(),
         registry.clone(),
         AppConfig {
-            width: cli.width,
-            height: cli.height,
-            fps: cli.fps,
+            width: cli.width.unwrap_or(DEFAULT_OUTPUT_MAX.0),
+            height: cli.height.unwrap_or(DEFAULT_OUTPUT_MAX.1),
+            fps: cli.fps.unwrap_or(DEFAULT_OUTPUT_MAX_FPS),
         },
         dmabuf_enabled,
         vec![cli.default_command.clone().unwrap_or_else(default_shell)],

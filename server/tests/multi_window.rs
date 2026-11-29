@@ -60,6 +60,9 @@ async fn two_windows_are_sent_independently() {
             version: PROTOCOL_VERSION,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await
@@ -120,6 +123,9 @@ async fn window_config_and_resize_roundtrip() {
             version: PROTOCOL_VERSION,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await

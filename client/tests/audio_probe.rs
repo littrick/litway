@@ -54,7 +54,7 @@ async fn audio_stream_is_continuous() {
         .map(|value| value != "0")
         .unwrap_or(true);
 
-    let mut stream = connect(&addr, None).await.expect("connect to server");
+    let mut stream = connect(&addr, None, litway_client::net::SessionRequest::default()).await.expect("connect to server");
     write_control(
         &mut stream,
         &ClientMsg::SetAudio {

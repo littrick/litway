@@ -67,6 +67,9 @@ async fn launch_spawns_command_and_acknowledges() {
             version: PROTOCOL_VERSION,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await
@@ -134,6 +137,9 @@ async fn launch_is_rejected_when_disabled() {
             version: PROTOCOL_VERSION,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await

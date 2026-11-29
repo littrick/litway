@@ -108,6 +108,9 @@ async fn tcp_handshake_snapshot_and_control() {
             version: PROTOCOL_VERSION,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await
@@ -223,6 +226,9 @@ async fn tcp_rejects_bad_version_and_token() {
             version: PROTOCOL_VERSION + 1,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await
@@ -243,6 +249,9 @@ async fn tcp_rejects_bad_version_and_token() {
             version: PROTOCOL_VERSION,
             token: Some("wrong".into()),
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await
@@ -263,6 +272,9 @@ async fn tcp_rejects_bad_version_and_token() {
             version: PROTOCOL_VERSION,
             token: Some("secret".into()),
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await

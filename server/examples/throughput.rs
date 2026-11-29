@@ -128,6 +128,9 @@ async fn bench_case(width: u32, height: u32, fps: u16, seconds: f64) -> anyhow::
             version: PROTOCOL_VERSION,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await?;

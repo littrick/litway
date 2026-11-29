@@ -53,8 +53,8 @@ enum PendingVideo {
 
 use crate::metrics;
 use crate::registry::{
-    AppConfig, AppMeta, AppRegistry, AppState, Frame, SessionId, SessionTrafficCounters,
-    WindowRequest, WindowState, WindowSyncState,
+    AppConfig, AppMeta, AppRegistry, AppState, Frame, SessionId, SessionOutput,
+    SessionTrafficCounters, WindowRequest, WindowState, WindowSyncState,
 };
 use crate::session::SessionManager;
 use crate::traffic::TrafficCounters;
@@ -282,6 +282,9 @@ where
         version,
         token: client_token,
         encode: client_encode,
+        width: client_width,
+        height: client_height,
+        fps: client_fps,
     }) = decode_control::<ClientMsg>(&hello.body)
     else {
         send_error(
@@ -333,10 +336,37 @@ where
             .map_err(io_err)?;
     }
 
+    // client 显式给出的尺寸/帧率必须合法；越界直接拒绝，避免把
+    // 尺寸为 0 的配置带进合成器。
+    let bad_dimension = |value: Option<u32>| {
+        value.is_some_and(|value| value == 0 || value > litway_protocol::codec::MAX_DIMENSION)
+    };
+    let fps_out_of_range = |value: Option<u16>| value.is_some_and(|value| !(1..=240).contains(&value));
+    if bad_dimension(client_width) || bad_dimension(client_height) || fps_out_of_range(client_fps) {
+        send_error(
+            &mut stream,
+            &ServerMsg::Error {
+                code: litway_protocol::ErrorCode::BadMessage,
+                message: "invalid Hello output config".into(),
+            },
+        )
+        .await;
+        return Ok(());
+    }
+
     // client 显式指定 encode 时优先，否则本地 socket 默认 raw、TCP 默认编码。
     let raw_only = session_raw_only(local, client_encode);
-    // 软编时的 APP 输出限制跟随 session：raw 会话不降分辨率/帧率。
-    registry.set_session_raw_only(client_id, raw_only);
+    // 记录会话配置：client 显式尺寸/帧率、传输类型与编码路径。
+    registry.set_session_output(
+        client_id,
+        SessionOutput {
+            local,
+            raw_only,
+            width: client_width,
+            height: client_height,
+            fps: client_fps,
+        },
+    );
     tracing::info!(
         apps = registry.len(),
         local,
@@ -408,7 +438,7 @@ where
         sessions.remove(client_id);
     }
     registry_cleanup.remove_session_traffic(client_id);
-    registry_cleanup.remove_session_raw_only(client_id);
+    registry_cleanup.remove_session_output(client_id);
     result
 }
 
@@ -783,11 +813,9 @@ where
                     continue;
                 };
 
-                // 软编时把 APP 输出限制在 1080p30；回给 client 的是
-                // 实际生效的配置。
-                let config =
-                    registry.limit_app_output_for(app_state.owner, AppConfig { width, height, fps });
-                *app_state.config.lock().expect("app config poisoned") = config;
+                // client 显式配置优先级最高：原样生效，不套用默认上限。
+                *app_state.config.lock().expect("app config poisoned") =
+                    AppConfig { width, height, fps };
                 registry.bump();
                 if let Some(cmd_tx) = &app_state.cmd_tx {
                     let _ = cmd_tx.send(CompositorCmd::ApplyConfig(app));
@@ -797,9 +825,9 @@ where
                 let _ = control_tx
                     .send(ServerMsg::AppConfig {
                         app,
-                        width: config.width,
-                        height: config.height,
-                        fps: config.fps,
+                        width,
+                        height,
+                        fps,
                     })
                     .await;
             }
@@ -835,24 +863,23 @@ where
                 };
                 // APP 通过 xdg_toplevel 声明的 min/max 同样约束显式配置。
                 let (width, height) = window_state.clamp_size(width, height);
-                // 软编时窗口配置同样压到 1080p30，回包按实际生效值。
-                let config =
-                    registry.limit_app_output_for(app.owner, AppConfig { width, height, fps });
-                *window_state.config.lock().expect("window config poisoned") = config;
+                // client 显式配置优先级最高：原样生效。
+                *window_state.config.lock().expect("window config poisoned") =
+                    AppConfig { width, height, fps };
                 if let Some(cmd_tx) = &app.cmd_tx {
                     let _ = cmd_tx.send(CompositorCmd::ApplyWindowConfig {
                         window,
-                        width: config.width,
-                        height: config.height,
-                        fps: config.fps,
+                        width,
+                        height,
+                        fps,
                     });
                 }
                 let _ = control_tx
                     .send(ServerMsg::WindowConfig {
                         window,
-                        width: config.width,
-                        height: config.height,
-                        fps: config.fps,
+                        width,
+                        height,
+                        fps,
                     })
                     .await;
             }

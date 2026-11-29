@@ -122,6 +122,9 @@ async fn unix_handshake_sends_raw_frame() {
             version: PROTOCOL_VERSION,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await

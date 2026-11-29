@@ -343,11 +343,18 @@ impl CompositorState {
                 width,
                 height,
             } => {
-                let fps = self
+                let (fps, owner) = self
                     .registry
                     .find_window(window)
-                    .map(|(_, window)| window.config.lock().expect("window config poisoned").fps)
-                    .unwrap_or(60);
+                    .map(|(app, window)| {
+                        (
+                            window.config.lock().expect("window config poisoned").fps,
+                            app.owner,
+                        )
+                    })
+                    .unwrap_or((60, None));
+                // 最大化/全屏是 server 触发的 resize，按默认策略上限收紧。
+                let (width, height, fps) = self.registry.cap_resize(owner, width, height, fps);
                 self.apply_window_config(window, width, height, fps);
             }
             CompositorCmd::CloseWindow { window } => {
@@ -620,29 +627,13 @@ impl CompositorState {
         // xdg_toplevel.set_min_size/set_max_size 约束由客户端发起 resize
         // 时也要生效，避免 APP 被配置到违反自身约束的尺寸。
         let (width, height) = window_state.clamp_size(width, height);
-        // 无 GPU 软编时限制 APP 输出（含最大化/全屏触发的 resize）；
-        // raw session 不受影响。
-        let config = self
-            .registry
-            .limit_app_output_for(app.owner, AppConfig { width, height, fps });
-        *window_state.config.lock().expect("window config poisoned") = config;
+        // 这里的调用方要么是 client 显式配置，要么已由 cap_resize 收紧。
+        *window_state.config.lock().expect("window config poisoned") =
+            AppConfig { width, height, fps };
         let maximized = self.window_is_maximized(window);
         let fullscreen = self.window_is_fullscreen(window);
-        self.configure_toplevel(
-            window,
-            config.width as i32,
-            config.height as i32,
-            maximized,
-            fullscreen,
-        );
-        tracing::info!(
-            window,
-            app = app.id,
-            width = config.width,
-            height = config.height,
-            fps = config.fps,
-            "应用窗口配置"
-        );
+        self.configure_toplevel(window, width as i32, height as i32, maximized, fullscreen);
+        tracing::info!(window, app = app.id, width, height, fps, "应用窗口配置");
     }
 
     /// 确保 pointer focus 在目标 window，按 Wayland 要求先 leave 再 enter。

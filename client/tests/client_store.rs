@@ -80,7 +80,7 @@ async fn client_stores_frames_and_cleans_up_on_app_closed() {
             .unwrap();
     });
 
-    let stream = connect(&addr.to_string(), None).await.unwrap();
+    let stream = connect(&addr.to_string(), None, litway_client::net::SessionRequest::default()).await.unwrap();
     let state = Arc::new(ClientState::new());
     let reader = tokio::spawn(read_loop(stream, state.clone()));
 

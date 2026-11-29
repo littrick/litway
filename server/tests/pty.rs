@@ -74,6 +74,9 @@ async fn ctrl_c_is_delivered_to_app_process_group() {
             version: PROTOCOL_VERSION,
             token: None,
             encode: None,
+            width: None,
+            height: None,
+            fps: None,
         },
     )
     .await

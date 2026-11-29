@@ -25,19 +25,45 @@ use litway_video::{
 /// server 内部 client 标识；每个 TCP 连接一个。
 pub type SessionId = u64;
 
-/// 软件编码（OpenH264）的输出分辨率上限。
+/// 软件编码（OpenH264）场景下的默认 APP 输出分辨率上限。
 ///
-/// 无 GPU 时 `auto` 会解析到 OpenH264；APP 的窗口配置与帧回调都会被
-/// 限制在这个尺寸内（见 [`AppRegistry::limit_app_output`]），避免 APP
-/// 先按 4K 渲染再被编码器丢掉 3/4 像素。编码器侧仍保留同一上限兜底。
+/// 无 GPU 时 `auto` 会解析到 OpenH264；未显式配置时 APP 的窗口配置与
+/// 帧回调按这个上限（见 [`AppRegistry::resolve_app_output`]）约束，
+/// 避免 APP 先按 4K 渲染再被丢掉 3/4 像素。显式配置可突破该上限。
 pub const SOFTWARE_VIDEO_MAX: (u32, u32) = (1920, 1080);
 
 /// 软件编码（OpenH264）时 APP 输出的帧率上限。
 pub const SOFTWARE_VIDEO_FPS: u16 = 30;
 
+/// 非软编场景（raw / 硬件编码 / 本地 socket）的默认输出上限。
+pub const DEFAULT_OUTPUT_MAX: (u32, u32) = (3840, 2160);
+/// 非软编场景的默认输出帧率上限。
+pub const DEFAULT_OUTPUT_MAX_FPS: u16 = 60;
+
 // 兼容旧调用点：共享类型已经下沉到 protocol，但 server 内部与测试仍可从
 // registry 引用。
 pub use litway_protocol::{AppConfig, AppMeta};
+
+/// server 命令行显式给出的输出配置；`None` 表示该项未显式指定。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServerOutput {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<u16>,
+}
+
+/// 单个 client session 的显式配置与传输属性。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionOutput {
+    /// 是否本地 unix socket。
+    pub local: bool,
+    /// 是否跳过编码。
+    pub raw_only: bool,
+    /// client 显式请求的尺寸/帧率（最高优先级）。
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<u16>,
+}
 
 /// 全 app 共享的剪贴板内容。
 ///
@@ -856,8 +882,10 @@ pub struct AppRegistry {
     epoch: watch::Sender<u64>,
     pub traffic: Arc<TrafficCounters>,
     sessions: Mutex<BTreeMap<SessionId, Arc<SessionTrafficCounters>>>,
-    /// 每个 session 是否跳过编码；软编限制只作用于真正编码的 session。
-    session_raw_only: Mutex<BTreeMap<SessionId, bool>>,
+    /// 每个 session 的显式输出配置与传输属性。
+    session_output: Mutex<BTreeMap<SessionId, SessionOutput>>,
+    /// server 命令行的显式输出配置（覆盖默认策略上限）。
+    server_output: Mutex<ServerOutput>,
     video_codec: Mutex<FrameCodec>,
     video_encoder: Mutex<BackendChoice>,
     /// P3 零拷贝状态：0 未探测，1 启用，2 禁用。
@@ -881,7 +909,8 @@ impl AppRegistry {
             epoch,
             traffic: Arc::new(TrafficCounters::default()),
             sessions: Mutex::new(BTreeMap::new()),
-            session_raw_only: Mutex::new(BTreeMap::new()),
+            session_output: Mutex::new(BTreeMap::new()),
+            server_output: Mutex::new(ServerOutput::default()),
             video_codec: Mutex::new(FrameCodec::Raw),
             video_encoder: Mutex::new(BackendChoice::OpenH264),
             zero_copy: AtomicU8::new(0),
@@ -1054,81 +1083,127 @@ impl AppRegistry {
             && self.resolved_video_backend() == BackendChoice::OpenH264
     }
 
-    /// 编码输出尺寸：软编限制在 1080p 内，硬件编码保持源尺寸。
+    /// 编码输出尺寸。
     ///
-    /// client 的窗口尺寸仍来自原始帧，由 client 负责放大显示。
+    /// 软编只保留 4K 安全上限兜底；1080p30 的下采样策略已经前移到 APP
+    /// 输出（`resolve_app_output`），显式配置可以真正得到更高的编码尺寸。
     pub fn video_output_dimensions(&self, width: u32, height: u32) -> (u32, u32) {
         if self.software_video() {
-            fit_dimensions(width, height, SOFTWARE_VIDEO_MAX.0, SOFTWARE_VIDEO_MAX.1)
+            fit_dimensions(width, height, DEFAULT_OUTPUT_MAX.0, DEFAULT_OUTPUT_MAX.1)
         } else {
             (width, height)
         }
     }
 
-    /// 记录某个 session 是否跳过编码（本地 unix socket / client `--encode false`）。
-    ///
-    /// 软编限制只作用于真正编码的 session；本地 raw 会话仍可按请求输出
-    /// 4K60，不会被无 GPU 的编码上限拖慢。
-    pub fn set_session_raw_only(&self, session: SessionId, raw_only: bool) {
-        self.session_raw_only
-            .lock()
-            .expect("session raw_only poisoned")
-            .insert(session, raw_only);
+    /// 记录 server 命令行的显式输出配置。
+    pub fn set_server_output(&self, output: ServerOutput) {
+        *self.server_output.lock().expect("server output poisoned") = output;
     }
 
-    pub fn remove_session_raw_only(&self, session: SessionId) {
-        self.session_raw_only
+    /// 记录某个 session 的显式配置与传输属性。
+    pub fn set_session_output(&self, session: SessionId, output: SessionOutput) {
+        self.session_output
             .lock()
-            .expect("session raw_only poisoned")
+            .expect("session output poisoned")
+            .insert(session, output);
+    }
+
+    pub fn remove_session_output(&self, session: SessionId) {
+        self.session_output
+            .lock()
+            .expect("session output poisoned")
             .remove(&session);
     }
 
-    /// 该 owner 的 APP 是否真的走软件编码。
-    fn session_uses_software_encode(&self, owner: Option<SessionId>) -> bool {
-        if !self.software_video() {
-            return false;
-        }
-        match owner {
-            // 未知 session 按“会编码”处理，避免漏掉限制。
-            Some(owner) => !self
-                .session_raw_only
-                .lock()
-                .expect("session raw_only poisoned")
-                .get(&owner)
-                .copied()
-                .unwrap_or(false),
-            None => true,
+    fn session_output(&self, owner: Option<SessionId>) -> SessionOutput {
+        owner
+            .and_then(|owner| {
+                self.session_output
+                    .lock()
+                    .expect("session output poisoned")
+                    .get(&owner)
+                    .copied()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 默认策略上限：软编且非本地 socket 为 1080p30，其余 4K60。
+    ///
+    /// 只约束“client 与 server 都没有显式指定”的字段。
+    pub fn default_output_max(&self, owner: Option<SessionId>) -> (u32, u32, u16) {
+        let local = self.session_output(owner).local;
+        if self.software_video() && !local {
+            (
+                SOFTWARE_VIDEO_MAX.0,
+                SOFTWARE_VIDEO_MAX.1,
+                SOFTWARE_VIDEO_FPS,
+            )
+        } else {
+            (
+                DEFAULT_OUTPUT_MAX.0,
+                DEFAULT_OUTPUT_MAX.1,
+                DEFAULT_OUTPUT_MAX_FPS,
+            )
         }
     }
 
-    /// 按后端与所属 session 限制 APP 输出：走软编时压到 1080p30。
+    /// 解析 APP 输出配置，优先级：
+    /// client 显式 > server 显式 > 默认策略上限。
     ///
-    /// 这样 APP 直接按 1080p/30Hz 渲染，合成拷贝和帧回调都少 3/4 的
-    /// 工作量；硬件编码与 raw 会话保持调用方请求的尺寸/帧率。
-    pub fn limit_app_output_for(
+    /// `requested` 是 server 的默认配置（CLI 未显式指定时即 4K60）。
+    pub fn resolve_app_output(&self, owner: Option<SessionId>, requested: AppConfig) -> AppConfig {
+        let session = self.session_output(owner);
+        let server = *self.server_output.lock().expect("server output poisoned");
+
+        let mut width = session
+            .width
+            .or(server.width)
+            .unwrap_or(requested.width);
+        let mut height = session
+            .height
+            .or(server.height)
+            .unwrap_or(requested.height);
+        let mut fps = session.fps.or(server.fps).unwrap_or(requested.fps);
+
+        let width_explicit = session.width.is_some() || server.width.is_some();
+        let height_explicit = session.height.is_some() || server.height.is_some();
+        let fps_explicit = session.fps.is_some() || server.fps.is_some();
+        let (max_w, max_h, max_fps) = self.default_output_max(owner);
+
+        // 尺寸：两项都未显式时等比缩进上限；只有一项未显式时单独夹紧，
+        // 避免把显式值一起缩放。
+        if !width_explicit && !height_explicit {
+            (width, height) = fit_dimensions(width, height, max_w, max_h);
+        } else {
+            if !width_explicit {
+                width = width.min(max_w);
+            }
+            if !height_explicit {
+                height = height.min(max_h);
+            }
+        }
+        if !fps_explicit {
+            fps = fps.min(max_fps);
+        }
+
+        AppConfig {
+            width: width.max(1),
+            height: height.max(1),
+            fps: fps.max(1),
+        }
+    }
+
+    /// 服务端自己发起的 resize（最大化/全屏）按默认策略上限收紧。
+    pub fn cap_resize(
         &self,
         owner: Option<SessionId>,
-        config: AppConfig,
-    ) -> AppConfig {
-        if !self.session_uses_software_encode(owner) {
-            return config;
-        }
-        let (width, height) = fit_dimensions(
-            config.width,
-            config.height,
-            SOFTWARE_VIDEO_MAX.0,
-            SOFTWARE_VIDEO_MAX.1,
-        );
-        AppConfig {
-            width,
-            height,
-            fps: config.fps.min(SOFTWARE_VIDEO_FPS),
-        }
-    }
-
-    /// 全局（无 owner）版本的输出限制。
-    pub fn limit_app_output(&self, config: AppConfig) -> AppConfig {
-        self.limit_app_output_for(None, config)
+        width: u32,
+        height: u32,
+        fps: u16,
+    ) -> (u32, u32, u16) {
+        let (max_w, max_h, max_fps) = self.default_output_max(owner);
+        let (width, height) = fit_dimensions(width, height, max_w, max_h);
+        (width, height, fps.min(max_fps))
     }
 
     /// 为窗口创建编码器；尺寸/fps 来自窗口当前配置。
@@ -1148,7 +1223,9 @@ impl AppRegistry {
             self.video_encoder(),
         );
         if self.software_video() {
-            config = config.with_max_dimensions(SOFTWARE_VIDEO_MAX);
+            // 1080p 策略已经作用在 APP 输出上；编码器只保留 4K 兜底，
+            // 显式配置高于 1080p 时不再被静默降采样。
+            config = config.with_max_dimensions(DEFAULT_OUTPUT_MAX);
         }
         let encoder = new_encoder(config);
         if let Some(encoder) = &encoder {
@@ -1191,21 +1268,18 @@ impl AppRegistry {
 
     /// 把某个 client session 下所有 APP/窗口的 fps 上限设为 `fps`。
     /// `owner=None` 表示所有 APP（legacy/global compositor）。
+    /// 把某个 client session 下所有 APP/窗口的 fps 设为 `fps`。
+    ///
+    /// 这是 client 的显式配置（`--fps`），优先级最高，不再套用默认上限。
     pub fn set_session_fps(&self, owner: Option<SessionId>, fps: u16) -> usize {
         let mut updated = 0;
         for app in self.list() {
             if owner.is_some() && app.owner != owner {
                 continue;
             }
-            // 走软编的 APP 输出帧率同样受 30Hz 上限约束。
-            let app_fps = if self.session_uses_software_encode(app.owner) {
-                fps.min(SOFTWARE_VIDEO_FPS)
-            } else {
-                fps
-            };
-            app.config.lock().expect("app config poisoned").fps = app_fps;
+            app.config.lock().expect("app config poisoned").fps = fps;
             for window in app.windows() {
-                window.config.lock().expect("window config poisoned").fps = app_fps;
+                window.config.lock().expect("window config poisoned").fps = fps;
             }
             updated += 1;
         }
@@ -1233,9 +1307,8 @@ impl AppRegistry {
         owner: Option<SessionId>,
         cmd_tx: Option<calloop::channel::Sender<CompositorCmd>>,
     ) -> Arc<AppState> {
-        // 该 session 走软编时 APP 直接按 1080p30 输出，避免客户端先渲染
-        // 4K 再让编码器丢像素；raw 会话不受影响。
-        let config = self.limit_app_output_for(owner, config);
+        // 按 client 显式 > server 显式 > 默认策略上限解析 APP 输出。
+        let config = self.resolve_app_output(owner, config);
         let state = Arc::new(AppState::new(id, config, owner, cmd_tx));
         self.apps
             .write()
@@ -1451,12 +1524,17 @@ mod tests {
         registry.set_video_codec(FrameCodec::H264);
         registry.set_video_encoder(BackendChoice::OpenH264);
         assert!(registry.software_video());
-        // 超过 1080p 的窗口等比缩小，未超过的保持原尺寸。
+        // 软编只保留 4K 兜底：1080p 限制已前移到 APP 输出，显式配置
+        // 高于 1080p 时编码尺寸不再被静默降采样。
         assert_eq!(
             registry.video_output_dimensions(3840, 2160),
-            SOFTWARE_VIDEO_MAX
+            (3840, 2160)
         );
         assert_eq!(registry.video_output_dimensions(1280, 720), (1280, 720));
+        assert_eq!(
+            registry.video_output_dimensions(7680, 4320),
+            DEFAULT_OUTPUT_MAX
+        );
 
         // 硬件编码不缩放。
         registry.set_video_encoder(BackendChoice::Vaapi);
@@ -1474,47 +1552,85 @@ mod tests {
     }
 
     /// 软编时 APP 输出直接限制为 1080p30；新建 APP 与 session fps 都生效。
+    /// 优先级：client 显式 > server 显式 > 默认策略上限。
     #[test]
-    fn software_video_limits_app_output_to_1080p30() {
+    fn output_priority_client_then_server_then_policy() {
         let registry = AppRegistry::new();
         registry.set_video_codec(FrameCodec::H264);
         registry.set_video_encoder(BackendChoice::OpenH264);
         assert!(registry.software_video());
+        let requested = AppConfig {
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        };
 
+        // 默认策略：软编 + 非本地 socket → 1080p30。
+        registry.set_session_output(
+            1,
+            SessionOutput {
+                local: false,
+                ..Default::default()
+            },
+        );
         assert_eq!(
-            registry.limit_app_output(AppConfig {
-                width: 3840,
-                height: 2160,
-                fps: 60,
-            }),
+            registry.resolve_app_output(Some(1), requested),
             AppConfig {
                 width: 1920,
                 height: 1080,
                 fps: 30,
             }
         );
-        // 未超限的配置保持原样（仅偶数对齐）。
+        // 软编 + 本地 socket → 默认 4K60。
+        registry.set_session_output(
+            2,
+            SessionOutput {
+                local: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(registry.resolve_app_output(Some(2), requested), requested);
+        // 未知/legacy owner 按非本地处理。
         assert_eq!(
-            registry.limit_app_output(AppConfig {
-                width: 1280,
-                height: 720,
-                fps: 30,
-            }),
+            registry.resolve_app_output(None, requested),
             AppConfig {
-                width: 1280,
-                height: 720,
+                width: 1920,
+                height: 1080,
                 fps: 30,
             }
         );
 
-        let app = registry.add(
-            1,
-            AppConfig {
-                width: 3840,
-                height: 2160,
-                fps: 60,
+        // client 显式优先于默认策略（软编非本地也保留 4K60）。
+        registry.set_session_output(
+            3,
+            SessionOutput {
+                local: false,
+                width: Some(3840),
+                height: Some(2160),
+                fps: Some(60),
+                raw_only: false,
             },
         );
+        assert_eq!(registry.resolve_app_output(Some(3), requested), requested);
+
+        // server 显式优先于默认策略。
+        registry.set_server_output(ServerOutput {
+            width: Some(2560),
+            height: Some(1440),
+            fps: Some(50),
+        });
+        assert_eq!(
+            registry.resolve_app_output(Some(1), requested),
+            AppConfig {
+                width: 2560,
+                height: 1440,
+                fps: 50,
+            }
+        );
+        registry.set_server_output(ServerOutput::default());
+
+        // APP 创建时按同一优先级解析。
+        let app = registry.add_owned(10, requested, Some(1), None);
         assert_eq!(
             *app.config.lock().expect("app config poisoned"),
             AppConfig {
@@ -1524,59 +1640,25 @@ mod tests {
             }
         );
 
-        // session fps 也不能突破 30。
-        registry.set_session_fps(None, 60);
-        assert_eq!(app.config.lock().expect("app config poisoned").fps, 30);
+        // client --fps 是显式配置，不套默认上限。
+        assert_eq!(registry.set_session_fps(Some(1), 45), 1);
+        assert_eq!(app.config.lock().expect("app config poisoned").fps, 45);
 
-        // raw 会话的 APP 不受软编上限影响。
-        registry.set_session_raw_only(7, true);
-        let raw_app = registry.add_owned(
-            2,
-            AppConfig {
-                width: 3840,
-                height: 2160,
-                fps: 60,
-            },
-            Some(7),
-            None,
+        // 最大化/全屏 resize 由 server 触发，按默认策略收紧。
+        assert_eq!(
+            registry.cap_resize(Some(1), 3840, 2160, 60),
+            (1920, 1080, 30)
         );
         assert_eq!(
-            *raw_app.config.lock().expect("app config poisoned"),
-            AppConfig {
-                width: 3840,
-                height: 2160,
-                fps: 60,
-            }
+            registry.cap_resize(Some(2), 3840, 2160, 60),
+            (3840, 2160, 60)
         );
 
-        // raw 与硬件编码不受限制。
-        registry.set_video_codec(FrameCodec::Raw);
-        assert_eq!(
-            registry.limit_app_output(AppConfig {
-                width: 3840,
-                height: 2160,
-                fps: 60,
-            }),
-            AppConfig {
-                width: 3840,
-                height: 2160,
-                fps: 60,
-            }
-        );
-        registry.set_video_codec(FrameCodec::H264);
+        // 非软编（硬件/raw）默认上限 4K60。
         registry.set_video_encoder(BackendChoice::Vaapi);
-        assert_eq!(
-            registry.limit_app_output(AppConfig {
-                width: 3840,
-                height: 2160,
-                fps: 60,
-            }),
-            AppConfig {
-                width: 3840,
-                height: 2160,
-                fps: 60,
-            }
-        );
+        assert_eq!(registry.resolve_app_output(Some(1), requested), requested);
+        registry.set_video_codec(FrameCodec::Raw);
+        assert_eq!(registry.resolve_app_output(Some(1), requested), requested);
     }
 
     #[test]

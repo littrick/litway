@@ -90,13 +90,23 @@ impl AsyncWrite for Transport {
     }
 }
 
-/// 连接 server 并完成 Hello/Welcome；返回已握手的传输。
+/// 握手时带给 server 的会话级显式配置。
 ///
-/// `encode` 为 `None` 时由 server 按传输类型决定（unix 不编码、TCP 编码）。
+/// 字段为 `None` 表示客户端未指定，由 server 的显式配置或默认策略决定；
+/// 显式值优先级最高（会绕过 server 的软编默认上限）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionRequest {
+    pub encode: Option<bool>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<u16>,
+}
+
+/// 连接 server 并完成 Hello/Welcome；返回已握手的传输。
 pub async fn connect(
     addr: &str,
     token: Option<String>,
-    encode: Option<bool>,
+    request: SessionRequest,
 ) -> anyhow::Result<Transport> {
     let mut stream = if let Some(path) = addr.strip_prefix("unix:") {
         #[cfg(unix)]
@@ -127,7 +137,10 @@ pub async fn connect(
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             token,
-            encode,
+            encode: request.encode,
+            width: request.width,
+            height: request.height,
+            fps: request.fps,
         },
     )
     .await

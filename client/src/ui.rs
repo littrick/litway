@@ -1249,11 +1249,10 @@ impl WindowView {
             tracing::debug!(key, "unmapped key");
             return;
         };
-        let ime = self
+        let ime_enabled = self
             .state
             .window(self.window)
-            .map(|slot| slot.ime_state())
-            .unwrap_or_default();
+            .is_some_and(|slot| slot.ime_enabled());
         let composing = !self
             .ime_local
             .lock()
@@ -1261,7 +1260,7 @@ impl WindowView {
             .preedit
             .is_empty();
         let shortcut = modifiers.control || modifiers.alt || modifiers.platform;
-        if ime.enabled && !shortcut {
+        if ime_enabled && !shortcut {
             // 组词期间所有普通按键交给本地 IME；非组词时字母/数字也可能
             // 是组词的第一个键，同样不能先转给远端，否则远端会收到
             // keydown 而 keyup 被 IME 吃掉，表现为一直 ssssss。
@@ -1409,11 +1408,11 @@ impl Render for WindowView {
             tracing::debug!(window = self.window, ?cursor_shape, "apply cursor shape");
             apply_window_cursor(cursor_shape);
         }
-        let ime_state = self
+        let (ime_enabled, ime_cursor_rect) = self
             .state
             .window(self.window)
-            .map(|slot| slot.ime_state())
-            .unwrap_or_default();
+            .map(|slot| slot.ime_view())
+            .unwrap_or((false, None));
         let header = if self.show_titlebar { HEADER_HEIGHT } else { 0.0 };
         let logical_width = f32::from(window.viewport_size().width);
         let ime_scale = if logical_width > 0.0 && self.size.0 > 0 {
@@ -1421,8 +1420,8 @@ impl Render for WindowView {
         } else {
             self.display_scale.max(0.01)
         };
-        if ime_state.enabled {
-            if let Some(rect) = ime_state.cursor_rect
+        if ime_enabled {
+            if let Some(rect) = ime_cursor_rect
                 && self.applied_ime_rect != Some(rect)
             {
                 self.applied_ime_rect = Some(rect);
@@ -1433,7 +1432,7 @@ impl Render for WindowView {
         } else {
             self.applied_ime_rect = None;
         }
-        let ime_handler = if ime_state.enabled {
+        let ime_handler = if ime_enabled {
             Some(RemoteImeHandler {
                 state: self.state.clone(),
                 window: self.window,
@@ -2299,7 +2298,7 @@ impl RemoteImeHandler {
             y,
             width,
             height,
-        }) = self.ime_state().cursor_rect
+        }) = self.state.window(self.window).and_then(|slot| slot.ime_cursor_rect())
         {
             let scale = self.scale.max(0.01);
             return Some(Bounds::new(

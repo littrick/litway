@@ -12,8 +12,8 @@ use std::time::Instant;
 use arc_swap::{ArcSwap, ArcSwapOption};
 
 use litway_protocol::{
-    AppConfig, AppId, AppMeta, ClientMsg, CursorShape, Frame, ImeState, Metrics, PixelFormat,
-    ServerEnv, Traffic, WindowId, WindowKind,
+    AppConfig, AppId, AppMeta, ClientMsg, CursorShape, Frame, ImeRect, ImeState, Metrics,
+    PixelFormat, ServerEnv, Traffic, WindowId, WindowKind,
 };
 
 use crate::audio::AudioCommand;
@@ -218,6 +218,25 @@ impl WindowSlot {
         self.ime_state
             .lock()
             .expect("ime state poisoned")
+            .clone()
+    }
+
+    /// 热路径用的轻量视图：只复制 enabled/cursor_rect，避免克隆
+    /// `surrounding` 字符串（每次按键、每帧渲染都会读）。
+    pub fn ime_view(&self) -> (bool, Option<ImeRect>) {
+        let state = self.ime_state.lock().expect("ime state poisoned");
+        (state.enabled, state.cursor_rect.clone())
+    }
+
+    pub fn ime_enabled(&self) -> bool {
+        self.ime_state.lock().expect("ime state poisoned").enabled
+    }
+
+    pub fn ime_cursor_rect(&self) -> Option<ImeRect> {
+        self.ime_state
+            .lock()
+            .expect("ime state poisoned")
+            .cursor_rect
             .clone()
     }
 

@@ -196,7 +196,30 @@ fn fill_f32(data: &mut [f32], channels: usize, queue: &AudioBuffer) {
     }
 }
 
-fn fill_i16(data: &mut [i16], channels: usize, queue: &AudioBuffer) {
+/// WASAPI 整数 PCM 样本格式。
+trait PcmSample: Sized {
+    fn from_sample(value: f32) -> Self;
+}
+
+impl PcmSample for i16 {
+    fn from_sample(value: f32) -> Self {
+        (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+    }
+}
+
+impl PcmSample for u16 {
+    fn from_sample(value: f32) -> Self {
+        ((i16::from_sample(value) as i32) + 32768) as u16
+    }
+}
+
+impl PcmSample for u8 {
+    fn from_sample(value: f32) -> Self {
+        ((value.clamp(-1.0, 1.0) * 0.5 + 0.5) * u8::MAX as f32) as u8
+    }
+}
+
+fn fill_integer<T: PcmSample>(data: &mut [T], channels: usize, queue: &AudioBuffer) {
     for frame in data.chunks_mut(channels.max(1)) {
         let (left, right) = queue.pop_frame().unwrap_or((0.0, 0.0));
         for (index, out) in frame.iter_mut().enumerate() {
@@ -205,36 +228,19 @@ fn fill_i16(data: &mut [i16], channels: usize, queue: &AudioBuffer) {
                 1 => right,
                 _ => 0.0,
             };
-            *out = (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            *out = T::from_sample(value);
         }
     }
+}
+
+fn fill_i16(data: &mut [i16], channels: usize, queue: &AudioBuffer) {
+    fill_integer(data, channels, queue);
 }
 
 fn fill_u16(data: &mut [u16], channels: usize, queue: &AudioBuffer) {
-    for frame in data.chunks_mut(channels.max(1)) {
-        let (left, right) = queue.pop_frame().unwrap_or((0.0, 0.0));
-        for (index, out) in frame.iter_mut().enumerate() {
-            let value = match index {
-                0 => left,
-                1 => right,
-                _ => 0.0,
-            };
-            let sample = (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-            *out = (sample as i32 + 32768) as u16;
-        }
-    }
+    fill_integer(data, channels, queue);
 }
 
 fn fill_u8(data: &mut [u8], channels: usize, queue: &AudioBuffer) {
-    for frame in data.chunks_mut(channels.max(1)) {
-        let (left, right) = queue.pop_frame().unwrap_or((0.0, 0.0));
-        for (index, out) in frame.iter_mut().enumerate() {
-            let value = match index {
-                0 => left,
-                1 => right,
-                _ => 0.0,
-            };
-            *out = ((value.clamp(-1.0, 1.0) * 0.5 + 0.5) * u8::MAX as f32) as u8;
-        }
-    }
+    fill_integer(data, channels, queue);
 }

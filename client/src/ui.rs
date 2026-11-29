@@ -103,7 +103,6 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
             loop {
                 let current = state.windows();
-                state.record_ui_tick();
                 // Launch 进程先退出但仍有窗口时继续显示（code/browser 等
                 // launcher 会在 GUI 窗口创建后立刻 exit 0）；等最后一个窗口
                 // 关闭后再退出。

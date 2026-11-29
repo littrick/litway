@@ -116,7 +116,6 @@ pub struct WindowSlot {
     arrival_times: Mutex<VecDeque<Instant>>,
     receive_gaps: Mutex<VecDeque<(Instant, u32)>>,
     received: AtomicU64,
-    arrived: AtomicU64,
     decode_queue_dropped: AtomicU64,
     prepared_overwritten: AtomicU64,
     rendered: AtomicU64,
@@ -158,7 +157,6 @@ impl WindowSlot {
             arrival_times: Mutex::new(VecDeque::new()),
             receive_gaps: Mutex::new(VecDeque::new()),
             received: AtomicU64::new(0),
-            arrived: AtomicU64::new(0),
             decode_queue_dropped: AtomicU64::new(0),
             prepared_overwritten: AtomicU64::new(0),
             rendered: AtomicU64::new(0),
@@ -246,7 +244,6 @@ impl WindowSlot {
 
     /// 记录一帧从 TCP 到达（解码前）；用于到达速率。
     pub fn record_arrival(&self) {
-        self.arrived.fetch_add(1, Ordering::Relaxed);
         push_tick(&self.arrival_times);
     }
 
@@ -499,7 +496,6 @@ pub struct ClientState {
     traffic: ArcSwap<Traffic>,
     traffic_epoch: AtomicU64,
     metrics: ArcSwap<Metrics>,
-    ui_ticks: Mutex<VecDeque<Instant>>,
     change: tokio::sync::Notify,
     process_path: Mutex<Option<String>>,
 }
@@ -530,7 +526,6 @@ impl Default for ClientState {
             traffic: ArcSwap::from_pointee(Traffic::default()),
             traffic_epoch: AtomicU64::new(0),
             metrics: ArcSwap::from_pointee(Metrics::default()),
-            ui_ticks: Mutex::new(VecDeque::new()),
             change: tokio::sync::Notify::new(),
             process_path: Mutex::new(None),
         }
@@ -851,40 +846,6 @@ impl ClientState {
         self.change.notified().await;
     }
 
-    pub fn record_ui_tick(&self) {
-        let mut ticks = self.ui_ticks.lock().expect("ui ticks poisoned");
-        let now = Instant::now();
-        ticks.push_back(now);
-        let cutoff = now - std::time::Duration::from_secs(2);
-        while ticks.front().is_some_and(|at| *at < cutoff) {
-            ticks.pop_front();
-        }
-        while ticks.len() > 512 {
-            ticks.pop_front();
-        }
-    }
-
-    /// 最近 2 秒 client UI loop 的实际 tick 率。
-    pub fn ui_fps(&self) -> f32 {
-        let mut ticks = self.ui_ticks.lock().expect("ui ticks poisoned");
-        let now = Instant::now();
-        let cutoff = now - std::time::Duration::from_secs(2);
-        ticks.retain(|at| *at >= cutoff);
-        if ticks.len() < 2 {
-            return 0.0;
-        }
-        let span = ticks
-            .back()
-            .expect("ticks not empty")
-            .duration_since(*ticks.front().expect("ticks not empty"))
-            .as_secs_f32();
-        if span <= 0.0 {
-            0.0
-        } else {
-            (ticks.len() - 1) as f32 / span
-        }
-    }
-
     pub fn set_fps_cap(&self, fps: u16) {
         self.fps_cap.store(fps, Ordering::Relaxed);
     }
@@ -958,13 +919,6 @@ impl ClientState {
             .collect()
     }
 
-    pub fn len(&self) -> usize {
-        self.apps.read().expect("client state poisoned").len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 #[cfg(test)]
@@ -1110,12 +1064,4 @@ mod tests {
         assert!(state.window(3).is_some());
     }
 
-    #[test]
-    fn ui_fps_tracks_recent_ticks() {
-        let state = ClientState::new();
-        state.record_ui_tick();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        state.record_ui_tick();
-        assert!(state.ui_fps() > 0.0);
-    }
 }

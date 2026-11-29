@@ -28,6 +28,9 @@ const QP: u8 = 26;
 
 pub(crate) struct VaapiEncoder {
     tx: mpsc::Sender<Job>,
+    /// 复用的编码结果 channel；每帧只 clone 发送端，避免新建 sync_channel。
+    reply_tx: mpsc::SyncSender<EncodeReply>,
+    reply_rx: mpsc::Receiver<EncodeReply>,
     width: u32,
     height: u32,
     padded: (u32, u32),
@@ -326,8 +329,11 @@ impl VaapiEncoder {
                 );
                 let y_len = (padded_width * padded_height) as usize;
                 let uv_len = y_len / 2;
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                 Some(Self {
                     tx,
+                    reply_tx,
+                    reply_rx,
                     width,
                     height,
                     padded: (padded_width, padded_height),
@@ -357,7 +363,7 @@ impl VaapiEncoder {
             serial
         );
         let _guard = span.enter();
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let reply_tx = self.reply_tx.clone();
         if let Err(error) = self.tx.send(Job::EncodeDmabuf {
             dmabuf,
             serial,
@@ -368,7 +374,7 @@ impl VaapiEncoder {
             self.failed = true;
             return EncodeOutput::Skipped;
         }
-        match reply_rx.recv() {
+        match self.reply_rx.recv() {
             Ok((Ok(output), _, _)) => output,
             Ok((Err(error), _, _)) => {
                 // 单帧导入/转换失败不回退软编：窗口下一帧继续尝试。
@@ -465,14 +471,13 @@ impl VideoEncoder for VaapiEncoder {
         );
         let _guard = span.enter();
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let job = Job::Encode {
             y,
             uv,
             padded: (padded_width, padded_height),
             serial: frame.serial,
             prepare_us,
-            reply: reply_tx,
+            reply: self.reply_tx.clone(),
         };
         if let Err(error) = self.tx.send(job) {
             let Job::Encode { y, uv, .. } = error.0 else {
@@ -483,7 +488,7 @@ impl VideoEncoder for VaapiEncoder {
             self.failed = true;
             return EncodeOutput::Skipped;
         }
-        match reply_rx.recv() {
+        match self.reply_rx.recv() {
             Ok((Ok(output), y, uv)) => {
                 self.buffers.push((y, uv));
                 output

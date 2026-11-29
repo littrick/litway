@@ -23,8 +23,6 @@ pub(super) struct SubsurfaceRecord {
     pub root: litway_protocol::WindowId,
     /// `wl_subsurface.set_position`，相对父 surface 原点。
     pub position: (i32, i32),
-    /// sync 子表面应随父 commit 生效；当前实现立即生效，仅记录状态。
-    pub sync: bool,
 }
 
 /// 每个 app 需要用于动态配置的资源句柄。
@@ -1204,7 +1202,6 @@ mod tests {
             root: 1,
             position: (100, 50),
             geometry: (2, 3, 80, 40),
-            grabbed: true,
         };
         // 点 (101,52) 在 popup 内，surface 坐标 = 叠加层坐标 + geometry 偏移。
         assert_eq!(popup_local_coords(&popup, 101.0, 52.0), Some((3.0, 5.0)));
@@ -1289,7 +1286,6 @@ mod tests {
                 parent: 1,
                 root: 1,
                 position: (5, 6),
-                sync: true,
             },
         );
         assert_eq!(state.subsurface_root(2), Some((1, (-5, -14))));
@@ -1302,7 +1298,6 @@ mod tests {
                 root: 1,
                 position: (40, 50),
                 geometry: (4, 6, 30, 20),
-                grabbed: false,
             },
         );
         assert_eq!(state.subsurface_root(3), Some((1, (36, 44))));

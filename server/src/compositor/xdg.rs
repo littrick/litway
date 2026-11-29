@@ -47,7 +47,6 @@ pub(super) struct PositionerState {
 /// popup 的对象上下文，用于关闭时清理窗口。
 pub(super) struct PopupState {
     pub window: WindowId,
-    pub parent: WindowId,
 }
 
 /// popup 的呈现与输入状态；不再对应独立 client 窗口。
@@ -60,8 +59,6 @@ pub(super) struct PopupRecord {
     pub position: (i32, i32),
     /// xdg_surface.set_window_geometry：surface buffer 内的可见区域。
     pub geometry: (i32, i32, u32, u32),
-    /// 是否调用过 xdg_popup.grab；grab 期间键盘焦点在 popup 上。
-    pub grabbed: bool,
 }
 
 /// 水平镜像 anchor/gravity：left ↔ right，center/top/bottom 不变。
@@ -488,7 +485,6 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                         root,
                         position: (x, y),
                         geometry: (0, 0, width as u32, height as u32),
-                        grabbed: false,
                     },
                 );
 
@@ -496,7 +492,6 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceState> for CompositorState {
                     id,
                     PopupState {
                         window: window_id,
-                        parent: parent_window.unwrap_or(0),
                     },
                 );
                 state
@@ -834,18 +829,8 @@ impl Dispatch<xdg_popup::XdgPopup, PopupState> for CompositorState {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
-            // 显式 grab：键盘焦点转到 popup，点击 popup 外时由 compositor
-            // 发送 popup_done 并关闭。
-            xdg_popup::Request::Grab { .. } if data.parent != 0 => {
-                if let Some(popup) = state
-                    .popups
-                    .lock()
-                    .expect("popups poisoned")
-                    .get_mut(&data.window)
-                {
-                    popup.grabbed = true;
-                }
-            }
+            // grab 的“点击外部关闭”由 compositor 的 hit-test 实现，无需记录状态。
+            xdg_popup::Request::Grab { .. } => {}
             xdg_popup::Request::Destroy => state.destroy_popup(data.window),
             _ => {}
         }

@@ -57,8 +57,6 @@ pub struct ServerOutput {
 pub struct SessionOutput {
     /// 是否本地 unix socket。
     pub local: bool,
-    /// 是否跳过编码。
-    pub raw_only: bool,
     /// client 显式请求的尺寸/帧率（最高优先级）。
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -763,7 +761,6 @@ pub struct AppState {
     pub meta: Mutex<AppMeta>,
     pub config: Mutex<AppConfig>,
     pub latest: ArcSwapOption<Frame>,
-    pub serial: AtomicU64,
     pub app_to_server: AtomicU64,
     pub server_to_app: AtomicU64,
     pub windows: Mutex<BTreeMap<WindowId, Arc<WindowState>>>,
@@ -785,16 +782,11 @@ impl AppState {
             meta: Mutex::new(AppMeta::default()),
             config: Mutex::new(config),
             latest: ArcSwapOption::empty(),
-            serial: AtomicU64::new(0),
             app_to_server: AtomicU64::new(0),
             server_to_app: AtomicU64::new(0),
             windows: Mutex::new(BTreeMap::new()),
             last_pointer: Mutex::new(None),
         }
-    }
-
-    pub fn next_serial(&self) -> u64 {
-        self.serial.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn set_last_pointer(&self, window: WindowId, x: f32, y: f32) {
@@ -1608,7 +1600,6 @@ mod tests {
                 width: Some(3840),
                 height: Some(2160),
                 fps: Some(60),
-                raw_only: false,
             },
         );
         assert_eq!(registry.resolve_app_output(Some(3), requested), requested);

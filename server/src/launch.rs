@@ -1,7 +1,6 @@
 //! server 侧 APP 启动配置。
 
 use std::io;
-use std::sync::Arc;
 
 use litway_protocol::TerminalSize;
 
@@ -56,5 +55,3 @@ impl LaunchContext {
         spawn(&spec, tty).await
     }
 }
-
-pub type SharedLaunchContext = Arc<LaunchContext>;

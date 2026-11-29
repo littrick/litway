@@ -71,8 +71,7 @@ pub(super) struct BufferData {
     pub format: Option<PixelFormat>,
 }
 
-/// 通过校验的紧凑布局，供 SF-2.2.4 拷贝像素使用。
-#[allow(dead_code)] // SF-2.2.4 读取这些字段
+/// 通过校验的紧凑布局，供拷贝像素和 dmabuf 读回使用。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Layout {
     pub offset: usize,

@@ -493,8 +493,6 @@ impl DmabufData {
     /// fd 用 `try_clone` 复制，描述的生命周期与 `DmabufData` 独立：后者
     /// 随 wl_buffer 销毁，描述随编码完成释放。导入失败（无 mmap 也无
     /// plane）返回 None。
-    // P3 编码路径（SF-36.16.4）接入前只被单测使用。
-    #[allow(dead_code)]
     pub(super) fn descriptor(&self) -> Option<DmaBufFrame> {
         let format = self.format?;
         if self.width == 0 || self.height == 0 {
@@ -767,7 +765,6 @@ fn wait_and_sync_read(fd: i32, begin: bool) {
 }
 
 /// legacy INVALID modifier 等价于线性布局，VA-API 只认识 LINEAR(0)。
-#[allow(dead_code)]
 fn normalize_modifier(modifier: u64) -> u64 {
     if modifier == DRM_FORMAT_MOD_INVALID {
         DRM_FORMAT_MOD_LINEAR

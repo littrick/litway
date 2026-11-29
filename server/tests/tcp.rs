@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use litway_protocol::codec::{
@@ -88,7 +87,6 @@ fn seed_registry(registry: &AppRegistry) {
     };
     app.latest
         .store(Some(Arc::new(Frame::cpu(meta, vec![7u8; 64].into()))));
-    app.serial.store(1, Ordering::SeqCst);
     registry.bump();
 }
 

@@ -211,7 +211,6 @@ impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for CompositorState {
                             parent: parent_window,
                             root,
                             position: (0, 0),
-                            sync: true,
                         },
                     );
             } else {
@@ -257,26 +256,8 @@ impl Dispatch<wl_subsurface::WlSubsurface, SubsurfaceState> for CompositorState 
                     subsurface.position = (x, y);
                 }
             }
-            wl_subsurface::Request::SetSync => {
-                if let Some(subsurface) = state
-                    .subsurfaces
-                    .lock()
-                    .expect("subsurfaces poisoned")
-                    .get_mut(&data.window)
-                {
-                    subsurface.sync = true;
-                }
-            }
-            wl_subsurface::Request::SetDesync => {
-                if let Some(subsurface) = state
-                    .subsurfaces
-                    .lock()
-                    .expect("subsurfaces poisoned")
-                    .get_mut(&data.window)
-                {
-                    subsurface.sync = false;
-                }
-            }
+            // 当前实现立即生效，sync/desync 对呈现没有区别。
+            wl_subsurface::Request::SetSync | wl_subsurface::Request::SetDesync => {}
             // 叠放顺序暂按创建顺序；popup/subsurface 的常见用法不依赖显式
             // place_above/below。
             wl_subsurface::Request::PlaceAbove { .. }

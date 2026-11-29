@@ -53,7 +53,7 @@ enum PendingVideo {
 
 use crate::metrics;
 use crate::registry::{
-    AppConfig, AppMeta, AppRegistry, AppState, Frame, SessionId, SessionOutput,
+    AppConfig, AppMeta, AppRegistry, Frame, SessionId, SessionOutput,
     SessionTrafficCounters, WindowRequest, WindowState, WindowSyncState,
 };
 use crate::session::SessionManager;
@@ -361,7 +361,6 @@ where
         client_id,
         SessionOutput {
             local,
-            raw_only,
             width: client_width,
             height: client_height,
             fps: client_fps,

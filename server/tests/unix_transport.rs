@@ -1,7 +1,6 @@
 //! 本地 unix socket 传输：握手可用，且不走视频编码（直接发原始像素）。
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use litway_protocol::codec::{
@@ -109,7 +108,6 @@ async fn unix_handshake_sends_raw_frame() {
     };
     app.latest
         .store(Some(Arc::new(Frame::cpu(meta, vec![9u8; 64].into()))));
-    app.serial.store(1, Ordering::SeqCst);
     registry.bump();
 
     let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();

@@ -102,7 +102,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
         cx.spawn(async move |cx| {
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
             loop {
-                let current = state.windows();
+                let current = state.window_ids();
                 // Launch 进程先退出但仍有窗口时继续显示（code/browser 等
                 // launcher 会在 GUI 窗口创建后立刻 exit 0）；等最后一个窗口
                 // 关闭后再退出。
@@ -124,18 +124,17 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                     return;
                 }
 
-                for (id, slot) in &current {
-                    // current 是循环开始时的快照；server 可能已发 WindowClosed，
+                for id in &current {
+                    // current 是循环开始时的 id 快照；server 可能已发 WindowClosed，
                     // 不能只靠 closed 标记，必须确认 slot 仍然存在，否则会从
                     // 旧快照重新打开一个没有后续帧的静态窗口。
-                    if windows.contains_key(id)
-                        || state.is_window_closed(*id)
-                        || state.window(*id).is_none()
-                    {
+                    if windows.contains_key(id) || state.is_window_closed(*id) {
                         continue;
                     }
+                    let Some(slot) = state.window(*id) else {
+                        continue;
+                    };
                     let id = *id;
-                    let slot = slot.clone();
                     let view_state = state.clone();
                     let (width, height) = slot.size();
                     let is_popup = slot.kind() == ProtocolWindowKind::Popup;
@@ -402,7 +401,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                 let removed: Vec<WindowId> = windows
                     .keys()
                     .copied()
-                    .filter(|id| !current.iter().any(|(window, _)| window == id))
+                    .filter(|id| !current.contains(id))
                     .collect();
                 for id in removed {
                     if let Some(handle) = windows.remove(&id) {
@@ -797,12 +796,11 @@ impl WindowView {
         );
         self.serial = serial;
         self.image = Some(image);
-        if let Some(slot) = self.state.window(self.window) {
-            // UI 线程 CPU 工作：取 prepared + 创建 RenderImage + 释放旧图。
-            // GPUI 的绘制/上传不在这里，HUD 单列为 paint/display。
-            slot.record_ui_work(work_start.elapsed().as_micros() as u64);
-            slot.record_rendered();
-        }
+        // 复用函数开头取到的 slot，避免每帧再锁一次窗口表。
+        // UI 线程 CPU 工作：取 prepared + 创建 RenderImage + 释放旧图。
+        // GPUI 的绘制/上传不在这里，HUD 单列为 paint/display。
+        slot.record_ui_work(work_start.elapsed().as_micros() as u64);
+        slot.record_rendered();
         true
     }
 

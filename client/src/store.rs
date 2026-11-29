@@ -606,6 +606,16 @@ impl ClientState {
             .collect()
     }
 
+    /// 只取窗口 id；UI 循环用它判断新增窗口，避免每轮克隆所有 slot。
+    pub fn window_ids(&self) -> Vec<WindowId> {
+        self.windows
+            .read()
+            .expect("client state poisoned")
+            .keys()
+            .copied()
+            .collect()
+    }
+
     pub fn remove_window(&self, window: WindowId) -> Option<Arc<WindowSlot>> {
         // 服务端 WindowClosed 之后不能再把 closed 标记清掉：否则关闭窗口时
         // 已经在途的帧/WindowOpened 会重新 open_window，UI 循环再创建一个

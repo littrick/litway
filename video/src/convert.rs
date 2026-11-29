@@ -5,6 +5,8 @@
 
 #![cfg_attr(target_env = "musl", allow(dead_code))]
 
+use std::borrow::Cow;
+
 use litway_protocol::PixelFormat;
 
 pub(crate) fn even_dimensions(width: u32, height: u32) -> (u32, u32) {
@@ -34,17 +36,19 @@ pub fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) 
 }
 
 /// 把 RGBA 裁到偶数尺寸；奇数行/列直接丢掉。
-pub(crate) fn crop_to_even(
-    rgba: &[u8],
+///
+/// 尺寸已经匹配时直接借用输入，不分配/复制整帧。
+pub(crate) fn crop_to_even<'a>(
+    rgba: &'a [u8],
     source_width: usize,
     source_height: usize,
     width: u32,
     height: u32,
-) -> Vec<u8> {
+) -> Cow<'a, [u8]> {
     let width = width as usize;
     let height = height as usize;
     if width == source_width && height == source_height {
-        return rgba.to_vec();
+        return Cow::Borrowed(rgba);
     }
     let mut out = vec![0u8; width * height * 4];
     for row in 0..height {
@@ -52,31 +56,35 @@ pub(crate) fn crop_to_even(
         let dst = row * width * 4;
         out[dst..dst + width * 4].copy_from_slice(&rgba[src..src + width * 4]);
     }
-    out
+    Cow::Owned(out)
 }
 
-pub(crate) fn frame_to_rgba(
+/// 把传输像素转成 RGBA；`Argb8888` 字节布局已一致，直接借用。
+pub(crate) fn frame_to_rgba<'a>(
     width: u32,
     height: u32,
-    pixels: &[u8],
+    pixels: &'a [u8],
     format: PixelFormat,
-) -> Option<Vec<u8>> {
+) -> Option<Cow<'a, [u8]>> {
     let expected = width as usize * height as usize * 4;
     if pixels.len() != expected {
         return None;
+    }
+    if format == PixelFormat::Argb8888 {
+        return Some(Cow::Borrowed(pixels));
     }
     let mut rgba = Vec::with_capacity(expected);
     for pixel in pixels.as_chunks::<4>().0 {
         match format {
             PixelFormat::Xrgb8888 => rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]),
-            PixelFormat::Argb8888 => rgba.extend_from_slice(&pixel[0..4]),
+            PixelFormat::Argb8888 => unreachable!("Argb8888 已在上面借用返回"),
             PixelFormat::Xbgr8888 => rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]),
             PixelFormat::Abgr8888 => {
                 rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]])
             }
         }
     }
-    Some(rgba)
+    Some(Cow::Owned(rgba))
 }
 
 /// RGBA → I420（BT.709 limited range）。
@@ -535,6 +543,16 @@ mod tests {
     #[test]
     fn rejects_wrong_pixel_length() {
         assert!(frame_to_rgba(2, 2, &[0; 3], PixelFormat::Argb8888).is_none());
+    }
+
+    #[test]
+    fn argb_and_noop_crop_are_borrowed() {
+        let pixels = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let rgba = frame_to_rgba(2, 1, &pixels, PixelFormat::Argb8888).unwrap();
+        assert!(matches!(rgba, Cow::Borrowed(_)), "Argb8888 应直接借用");
+        let cropped = crop_to_even(&rgba, 2, 1, 2, 1);
+        assert!(matches!(cropped, Cow::Borrowed(_)), "尺寸相同不应复制");
+        assert_eq!(&*cropped, pixels.as_slice());
     }
 
     #[test]

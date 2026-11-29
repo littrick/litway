@@ -3,7 +3,7 @@
 //! Wayland 线程写、TCP task 读；这里只放可廉价克隆的句柄，像素数据在 `Arc` 后面。
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -276,6 +276,8 @@ pub struct WindowState {
     popup_overlays: Mutex<BTreeMap<WindowId, PopupOverlay>>,
     /// 当前叠加在父窗口上的 wl_subsurface；绘制在 popup 下方。
     subsurface_overlays: Mutex<BTreeMap<WindowId, PopupOverlay>>,
+    /// 两类叠加层总数；用于无外层时快速跳过 recompose 的加锁与遍历。
+    overlay_count: AtomicUsize,
     /// popup 的父窗口；toplevel 为 None。
     pub parent: Option<WindowId>,
     /// popup 相对父窗口左上角的坐标。
@@ -326,6 +328,7 @@ impl WindowState {
             base: ArcSwapOption::empty(),
             popup_overlays: Mutex::new(BTreeMap::new()),
             subsurface_overlays: Mutex::new(BTreeMap::new()),
+            overlay_count: AtomicUsize::new(0),
             parent,
             position,
             kind,
@@ -483,23 +486,7 @@ impl WindowState {
 
     /// 当前是否有 popup 或 subsurface 叠加在窗口上。
     pub fn has_overlays(&self) -> bool {
-        self.has_popup_overlays() || self.has_subsurface_overlays()
-    }
-
-    pub fn has_popup_overlays(&self) -> bool {
-        !self
-            .popup_overlays
-            .lock()
-            .expect("popup overlays poisoned")
-            .is_empty()
-    }
-
-    pub fn has_subsurface_overlays(&self) -> bool {
-        !self
-            .subsurface_overlays
-            .lock()
-            .expect("subsurface overlays poisoned")
-            .is_empty()
+        self.overlay_count.load(Ordering::Relaxed) > 0
     }
 
     /// 发布父窗口的基础画面；存在叠加层时立刻合成出新帧。
@@ -513,10 +500,15 @@ impl WindowState {
 
     /// 更新一个 popup 叠加层并重新合成父窗口画面。
     pub fn set_popup_overlay(&self, popup: WindowId, overlay: PopupOverlay) {
-        self.popup_overlays
+        let added = self
+            .popup_overlays
             .lock()
             .expect("popup overlays poisoned")
-            .insert(popup, overlay);
+            .insert(popup, overlay)
+            .is_none();
+        if added {
+            self.overlay_count.fetch_add(1, Ordering::Relaxed);
+        }
         self.recompose(true);
     }
 
@@ -529,6 +521,8 @@ impl WindowState {
             .remove(&popup)
             .is_some();
         if removed {
+            let previous = self.overlay_count.fetch_sub(1, Ordering::Relaxed);
+            debug_assert!(previous > 0, "popup overlay 计数下溢");
             self.recompose(true);
         }
         removed
@@ -536,10 +530,15 @@ impl WindowState {
 
     /// 更新一个 subsurface 叠加层并重新合成父窗口画面。
     pub fn set_subsurface_overlay(&self, subsurface: WindowId, overlay: PopupOverlay) {
-        self.subsurface_overlays
+        let added = self
+            .subsurface_overlays
             .lock()
             .expect("subsurface overlays poisoned")
-            .insert(subsurface, overlay);
+            .insert(subsurface, overlay)
+            .is_none();
+        if added {
+            self.overlay_count.fetch_add(1, Ordering::Relaxed);
+        }
         self.recompose(true);
     }
 
@@ -552,6 +551,8 @@ impl WindowState {
             .remove(&subsurface)
             .is_some();
         if removed {
+            let previous = self.overlay_count.fetch_sub(1, Ordering::Relaxed);
+            debug_assert!(previous > 0, "subsurface overlay 计数下溢");
             self.recompose(true);
         }
         removed
@@ -565,6 +566,11 @@ impl WindowState {
         let Some(base) = self.base.load_full() else {
             return;
         };
+        // 无叠加层是最常见路径：只读一个原子，避免每帧锁两个 map。
+        if self.overlay_count.load(Ordering::Relaxed) == 0 {
+            self.publish_recomposed(base, force);
+            return;
+        }
         // subsurface 在 popup 下方；同一类内按 WindowId（创建顺序）叠放。
         let mut overlays: Vec<PopupOverlay> = self
             .subsurface_overlays
@@ -582,16 +588,8 @@ impl WindowState {
         );
 
         if overlays.is_empty() {
-            if force && base.dmabuf.is_none() {
-                let meta = FrameMeta {
-                    serial: self.next_serial(),
-                    ..base.meta.clone()
-                };
-                self.latest
-                    .store(Some(Arc::new(Frame::cpu(meta, base.pixels.clone()))));
-            } else {
-                self.latest.store(Some(base));
-            }
+            // 计数与 map 理论上一致；这里保留兜底。
+            self.publish_recomposed(base, force);
             return;
         }
 
@@ -611,6 +609,20 @@ impl WindowState {
         };
         self.latest
             .store(Some(Arc::new(Frame::cpu(meta, pixels.into()))));
+    }
+
+    /// 无叠加层时发布 base；`force` 会生成新 serial 让 client 刷新。
+    fn publish_recomposed(&self, base: Arc<Frame>, force: bool) {
+        if force && base.dmabuf.is_none() {
+            let meta = FrameMeta {
+                serial: self.next_serial(),
+                ..base.meta.clone()
+            };
+            self.latest
+                .store(Some(Arc::new(Frame::cpu(meta, base.pixels.clone()))));
+        } else {
+            self.latest.store(Some(base));
+        }
     }
 
     pub fn set_requested(&self, requested: WindowSyncState) {

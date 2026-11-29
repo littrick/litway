@@ -69,11 +69,11 @@ fn crop_rgba(
     height: usize,
 ) -> Vec<u8> {
     debug_assert!(width <= decoded_width && height <= decoded_height);
-    let mut out = vec![0u8; width * height * 4];
+    // 逐行 extend 直接构造，避免 vec![0; n] 的整块零初始化后又全量覆盖。
+    let mut out = Vec::with_capacity(width * height * 4);
     for row in 0..height {
         let src = row * decoded_width * 4;
-        let dst = row * width * 4;
-        out[dst..dst + width * 4].copy_from_slice(&rgba[src..src + width * 4]);
+        out.extend_from_slice(&rgba[src..src + width * 4]);
     }
     out
 }

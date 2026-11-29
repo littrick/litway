@@ -144,10 +144,13 @@ impl Default for AppConfig {
 }
 
 /// 已发布的帧：紧凑像素，4 字节/像素。
+///
+/// 用 `Arc<Vec<u8>>` 承载像素：解码/读包得到的 `Vec<u8>` 可以直接交给
+/// `Arc::new` 接管，避免 `Vec -> Arc<[u8]>` 的整帧复制。
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub meta: FrameMeta,
-    pub pixels: Arc<[u8]>,
+    pub pixels: Arc<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

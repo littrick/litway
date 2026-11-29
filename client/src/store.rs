@@ -984,7 +984,7 @@ mod tests {
                 pixel_len: 8,
                 codec: litway_protocol::FrameCodec::Raw,
             },
-            pixels: Arc::from(vec![1u8, 2, 3, 4, 5, 6, 7, 8]),
+            pixels: Arc::new(vec![1u8, 2, 3, 4, 5, 6, 7, 8]),
         };
         let prepared = PreparedFrame::from_frame(&frame).expect("prepared");
         assert_eq!(prepared.bgra, vec![1u8, 2, 3, 4, 5, 6, 7, 8]);

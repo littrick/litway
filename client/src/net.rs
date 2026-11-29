@@ -552,7 +552,7 @@ where
                     &state,
                     Arc::new(Frame {
                         meta,
-                        pixels: pixels.into(),
+                        pixels: pixels.to_vec().into(),
                     }),
                 );
             }

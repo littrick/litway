@@ -94,7 +94,10 @@ pub async fn read_framed<R>(reader: &mut R, max_total_len: usize) -> Result<Fram
 where
     R: AsyncRead + Unpin,
 {
-    let total_len = reader.read_u32().await? as usize;
+    // 一次读满 5 字节头（total_len BE + kind），避免两次小 read 系统调用。
+    let mut head = [0u8; 5];
+    reader.read_exact(&mut head).await?;
+    let total_len = u32::from_be_bytes(head[..4].try_into().expect("4 bytes")) as usize;
     if total_len == 0 {
         return Err(CodecError::EmptyMessage);
     }
@@ -105,7 +108,7 @@ where
         });
     }
 
-    let kind = reader.read_u8().await?;
+    let kind = head[4];
     let mut body = vec![0u8; total_len - 1];
     reader.read_exact(&mut body).await?;
     Ok(Framed { kind, body })
@@ -136,10 +139,23 @@ where
 
     let total_len = u32::try_from(total_len).map_err(|_| CodecError::LengthOverflow(total_len))?;
 
-    writer.write_u32(total_len).await?;
-    writer.write_u8(kind).await?;
-    writer.write_all(meta).await?;
-    writer.write_all(payload).await?;
+    // 头部 5 字节与较小的 meta 合并成一次写；帧消息的 meta 只有几十字节，
+    // 常见的“帧”和短控制消息因此从 4 次写降到 2 次。
+    if meta.len() <= 59 {
+        let mut head = [0u8; 64];
+        head[..4].copy_from_slice(&total_len.to_be_bytes());
+        head[4] = kind;
+        head[5..5 + meta.len()].copy_from_slice(meta);
+        writer.write_all(&head[..5 + meta.len()]).await?;
+        writer.write_all(payload).await?;
+    } else {
+        let mut head = [0u8; 5];
+        head[..4].copy_from_slice(&total_len.to_be_bytes());
+        head[4] = kind;
+        writer.write_all(&head).await?;
+        writer.write_all(meta).await?;
+        writer.write_all(payload).await?;
+    }
     Ok(())
 }
 
@@ -304,8 +320,10 @@ where
         });
     }
 
-    let meta_bytes = postcard::to_stdvec(meta)?;
-    write_framed(writer, KIND_FRAME, &meta_bytes, pixels).await
+    // FrameMeta 是固定的小结构，用栈缓冲序列化，避免每帧一次 Vec 分配。
+    let mut meta_buf = [0u8; 128];
+    let meta_bytes = postcard::to_slice(meta, &mut meta_buf)?;
+    write_framed(writer, KIND_FRAME, meta_bytes, pixels).await
 }
 
 /// Split a `kind=1` body into metadata and the raw pixel slice.

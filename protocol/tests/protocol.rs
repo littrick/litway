@@ -326,6 +326,7 @@ async fn truncated_body_is_eof() {
 async fn zero_length_is_rejected() {
     let (mut tx, mut rx) = duplex(64);
     tx.write_u32(0).await.unwrap();
+    tx.write_u8(0).await.unwrap();
     tx.shutdown().await.unwrap();
 
     let err = read_framed(&mut rx, MAX_FRAME_BYTES).await.unwrap_err();
@@ -336,6 +337,7 @@ async fn zero_length_is_rejected() {
 async fn oversized_length_is_rejected() {
     let (mut tx, mut rx) = duplex(64);
     tx.write_u32((MAX_FRAME_BYTES + 1) as u32).await.unwrap();
+    tx.write_u8(0).await.unwrap();
     tx.shutdown().await.unwrap();
 
     let err = read_framed(&mut rx, MAX_FRAME_BYTES).await.unwrap_err();

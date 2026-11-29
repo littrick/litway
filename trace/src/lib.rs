@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -113,10 +113,17 @@ struct SpanInfo {
 }
 
 struct Writer {
-    file: File,
+    /// 批量写入，避免每个 trace 事件一次 write 系统调用。
+    file: BufWriter<File>,
     first_packet: bool,
     known_tracks: HashSet<u64>,
     broken: bool,
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+    }
 }
 
 /// 写入 trace 文件的句柄；client 用它追加 server 流过来的原始 Perfetto
@@ -161,7 +168,7 @@ impl PerfettoLayer {
             .write(true)
             .open(path)?;
         let writer = Arc::new(Mutex::new(Writer {
-            file,
+            file: BufWriter::new(file),
             first_packet: true,
             known_tracks: HashSet::new(),
             broken: false,

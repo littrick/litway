@@ -103,8 +103,6 @@ pub struct PerfettoLayer {
 
 struct Track {
     uuid: u64,
-    #[allow(dead_code)]
-    name: String,
 }
 
 struct SpanInfo {
@@ -202,13 +200,7 @@ impl PerfettoLayer {
             Some(name) => format!("{name}#{uuid}"),
             None => format!("thread-{uuid}"),
         };
-        tracks.insert(
-            id,
-            Track {
-                uuid,
-                name: name.clone(),
-            },
-        );
+        tracks.insert(id, Track { uuid });
         drop(tracks);
         self.emit_track_descriptor(uuid, &name);
         uuid

@@ -414,17 +414,36 @@ impl log::Log for GpuiLogFilter {
     }
 }
 
-/// GPUI 销毁窗口时仍会把平台事件回调投递给已经移除的 window，
-/// 内部 `log_err` 打出 "window not found"。只丢弃这一种记录。
+/// GPUI 销毁窗口时的已知噪声，只丢弃这两类记录。
+///
+/// 1. 销毁后仍把平台事件投递给已移除的 window，`log_err` 打出
+///    "window not found"；
+/// 2. 我们用 `WM_CLOSE` 原生销毁窗口后，`WindowsWindow::drop` 仍会对已销毁
+///    的 HWND 调 `RevokeDragDrop`/`DestroyWindow`，打出无效句柄
+///    （0x80040102 / 0x80070578）。窗口本身已正常关闭。
 fn is_gpui_teardown_noise(record: &log::Record<'_>) -> bool {
-    record.level() == log::Level::Error
-        && record.file().is_some_and(is_gpui_window_file)
-        && record.args().to_string().starts_with("window not found")
+    if record.level() != log::Level::Error {
+        return false;
+    }
+    let message = record.args().to_string();
+    let file = record.file();
+    if file.is_some_and(is_gpui_windows_window_file)
+        && (message.contains("0x80040102") || message.contains("0x80070578"))
+    {
+        return true;
+    }
+    file.is_some_and(is_gpui_window_file) && message.starts_with("window not found")
 }
 
 fn is_gpui_window_file(file: &str) -> bool {
     let file = file.replace('\\', "/");
     (file.contains("/gpui-") || file.contains("/gpui/")) && file.ends_with("/src/window.rs")
+}
+
+fn is_gpui_windows_window_file(file: &str) -> bool {
+    let file = file.replace('\\', "/");
+    (file.contains("/gpui-") || file.contains("/gpui/"))
+        && file.ends_with("/src/platform/windows/window.rs")
 }
 
 #[cfg(test)]
@@ -465,6 +484,37 @@ mod log_filter_tests {
             log::Level::Error,
             r"C:\tmp\gpui-0.2.2\src\app.rs",
             format_args!("window not found")
+        )));
+    }
+
+    #[test]
+    fn filters_gpui_native_close_invalid_handle_errors() {
+        let win = r"C:\Users\aws\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\gpui-0.2.2\src\platform\windows\window.rs";
+        assert!(is_gpui_teardown_noise(&record(
+            log::Level::Error,
+            win,
+            format_args!(
+                "Error {{ code: HRESULT(0x80040102), message: \"无效的窗口句柄\" }}"
+            )
+        )));
+        assert!(is_gpui_teardown_noise(&record(
+            log::Level::Error,
+            win,
+            format_args!(
+                "Error {{ code: HRESULT(0x80070578), message: \"无效的窗口句柄。\" }}"
+            )
+        )));
+        // 同一文件的其他错误不能吞。
+        assert!(!is_gpui_teardown_noise(&record(
+            log::Level::Error,
+            win,
+            format_args!("renderer lost")
+        )));
+        // 同样错误码来自其它文件也不能吞（避免误伤）。
+        assert!(!is_gpui_teardown_noise(&record(
+            log::Level::Error,
+            r"C:\tmp\gpui-0.2.2\src\app.rs",
+            format_args!("HRESULT(0x80070578)")
         )));
     }
 }

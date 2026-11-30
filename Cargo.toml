@@ -17,6 +17,15 @@ edition = "2024"
 strip = true
 lto = "thin"
 
+# dev/`cargo r` 下仍优化 H.264 软解：openh264-sys2 的 C 代码和 openh264 的
+# YUV→RGBA 转换若按 -O0 编译，1080p 解码会慢到明显掉帧。只优化这两个包，
+# 其余仍是可调试的 dev profile。
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.dev.package.openh264]
+opt-level = 3
+
 # GPUI 0.2.2 的传递依赖 xattr 0.2.3 仍引用 libc::ENOATTR；Linux 上改用 ENODATA。
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }

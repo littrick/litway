@@ -37,6 +37,80 @@ pub enum Transport {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(tokio::net::UnixStream),
+    /// 子进程 stdin/stdout（SSH stdio 模式）。
+    Stdio(Box<StdioChild>),
+}
+
+/// 子进程 stdio 组成的双向通道。
+///
+/// 持有 `Child` 以维持生命周期；Drop 时兜底 kill，避免 ssh 残留。
+pub struct StdioChild {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+}
+
+impl StdioChild {
+    /// 从已 spawn 的子进程接管 stdin/stdout（二者必须 piped）。
+    pub fn new(mut child: tokio::process::Child) -> anyhow::Result<Self> {
+        let stdin = child.stdin.take().context("child stdin is not piped")?;
+        let stdout = child.stdout.take().context("child stdout is not piped")?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+}
+
+impl std::fmt::Debug for StdioChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StdioChild")
+            .field("pid", &self.child.id())
+            .finish()
+    }
+}
+
+impl Drop for StdioChild {
+    fn drop(&mut self) {
+        // 正常情况下子进程随 EOF 退出；这里兜底避免 ssh 残留。
+        let _ = self.child.start_kill();
+    }
+}
+
+impl AsyncRead for StdioChild {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StdioChild {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_shutdown(cx)
+    }
 }
 
 impl Transport {
@@ -56,6 +130,7 @@ impl AsyncRead for Transport {
             Transport::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
             #[cfg(unix)]
             Transport::Unix(stream) => Pin::new(stream).poll_read(cx, buf),
+            Transport::Stdio(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
         }
     }
 }
@@ -70,6 +145,7 @@ impl AsyncWrite for Transport {
             Transport::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
             #[cfg(unix)]
             Transport::Unix(stream) => Pin::new(stream).poll_write(cx, buf),
+            Transport::Stdio(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
         }
     }
 
@@ -78,6 +154,7 @@ impl AsyncWrite for Transport {
             Transport::Tcp(stream) => Pin::new(stream).poll_flush(cx),
             #[cfg(unix)]
             Transport::Unix(stream) => Pin::new(stream).poll_flush(cx),
+            Transport::Stdio(stream) => Pin::new(&mut **stream).poll_flush(cx),
         }
     }
 
@@ -86,6 +163,7 @@ impl AsyncWrite for Transport {
             Transport::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
             #[cfg(unix)]
             Transport::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
+            Transport::Stdio(stream) => Pin::new(&mut **stream).poll_shutdown(cx),
         }
     }
 }
@@ -102,21 +180,36 @@ pub struct SessionRequest {
     pub fps: Option<u16>,
 }
 
-/// 连接 server 并完成 Hello/Welcome；返回已握手的传输。
+/// 连接 server（TCP / unix socket）并完成 Hello/Welcome；返回已握手的传输。
 pub async fn connect(
     addr: &str,
     token: Option<String>,
     request: SessionRequest,
 ) -> anyhow::Result<Transport> {
-    let mut stream = if let Some(path) = addr.strip_prefix("unix:") {
+    let stream = connect_transport(addr).await?;
+    handshake(stream, token, request).await
+}
+
+/// 用子进程 stdio（如 `ssh ... litwayd --stdio`）作为传输并完成握手。
+pub async fn connect_stdio(
+    child: tokio::process::Child,
+    token: Option<String>,
+    request: SessionRequest,
+) -> anyhow::Result<Transport> {
+    let stream = Transport::Stdio(Box::new(StdioChild::new(child)?));
+    handshake(stream, token, request).await
+}
+
+async fn connect_transport(addr: &str) -> anyhow::Result<Transport> {
+    if let Some(path) = addr.strip_prefix("unix:") {
         #[cfg(unix)]
         {
-            Transport::Unix(
+            Ok(Transport::Unix(
                 timeout(Duration::from_secs(10), tokio::net::UnixStream::connect(path))
                     .await
                     .context("connect timed out")?
                     .with_context(|| format!("failed to connect unix:{path}"))?,
-            )
+            ))
         }
         #[cfg(not(unix))]
         {
@@ -129,9 +222,19 @@ pub async fn connect(
             .context("connect timed out")?
             .with_context(|| format!("failed to connect {addr}"))?;
         tcp.set_nodelay(true)?;
-        Transport::Tcp(tcp)
-    };
+        Ok(Transport::Tcp(tcp))
+    }
+}
 
+/// Hello/Welcome 握手；与具体传输类型无关。
+pub async fn handshake<S>(
+    mut stream: S,
+    token: Option<String>,
+    request: SessionRequest,
+) -> anyhow::Result<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     write_control(
         &mut stream,
         &ClientMsg::Hello {
@@ -696,5 +799,71 @@ mod tests {
             state.window(7).is_none(),
             "a late frame must not recreate a closed window"
         );
+    }
+
+    /// 握手逻辑与传输无关：duplex 模拟 server 返回 Welcome。
+    #[tokio::test]
+    async fn handshake_over_duplex() {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let framed = read_framed(&mut server, MAX_FRAME_BYTES)
+                .await
+                .expect("read hello");
+            assert_eq!(framed.kind, KIND_CONTROL);
+            match decode_control::<ClientMsg>(&framed.body).expect("decode hello") {
+                ClientMsg::Hello {
+                    version,
+                    token,
+                    encode,
+                    ..
+                } => {
+                    assert_eq!(version, PROTOCOL_VERSION);
+                    assert!(token.is_none());
+                    assert_eq!(encode, Some(true));
+                }
+                other => panic!("unexpected hello: {other:?}"),
+            }
+            write_control(
+                &mut server,
+                &ServerMsg::Welcome {
+                    version: PROTOCOL_VERSION,
+                },
+            )
+            .await
+            .expect("write welcome");
+            // 等 client 读完 Welcome 再关闭，避免对端提前 EOF。
+            let mut buf = [0u8; 1];
+            let _ = tokio::io::AsyncReadExt::read(&mut server, &mut buf).await;
+        });
+
+        let request = SessionRequest {
+            encode: Some(true),
+            ..SessionRequest::default()
+        };
+        let stream = handshake(client, None, request).await.expect("handshake");
+        drop(stream);
+        server_task.await.expect("server task");
+    }
+
+    /// StdioChild 在真实子进程上双向读写（`cat` 回显）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_child_roundtrips_bytes() {
+        use tokio::io::AsyncReadExt;
+
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd.spawn().expect("spawn cat");
+        let mut io = StdioChild::new(child).expect("wire stdio");
+
+        io.write_all(b"ping").await.expect("write");
+        io.flush().await.expect("flush");
+        let mut buf = [0u8; 4];
+        io.read_exact(&mut buf).await.expect("read");
+        assert_eq!(&buf, b"ping");
     }
 }

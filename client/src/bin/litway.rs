@@ -31,12 +31,12 @@ use windows::Win32::System::Console::{
     subcommand_precedence_over_arg = true
 )]
 struct Cli {
-    /// 不写子命令时默认执行的 run 参数。
+    /// 传输方式之外的 litway 选项（放在子命令之前）。
     #[command(flatten)]
     run: RunArgs,
 
     #[command(subcommand)]
-    command: Option<Command>,
+    command: Command,
 
     /// 启用本地 monitor socket（默认关闭）；litway-ctl 通过它控制本 client。
     #[arg(long, global = true, help_heading = "监控")]
@@ -49,10 +49,6 @@ struct Cli {
 
 #[derive(Debug, Clone, Args)]
 struct RunArgs {
-    /// 连接地址：`IP:PORT`，或 `unix:/path/to/client.sock`（run 必填）。
-    #[arg(long, help_heading = "连接")]
-    connect: Option<String>,
-
     #[arg(long, help_heading = "连接")]
     token: Option<String>,
 
@@ -91,10 +87,6 @@ struct RunArgs {
     /// 音频推流：auto 在本机连接时关闭，远端时开启。
     #[arg(long, value_enum, default_value = "auto", help_heading = "音频")]
     audio: AudioMode,
-
-    /// 在 server 沙盒内启动的命令；放在 `--` 之后；省略则启动默认 shell。
-    #[arg(last = true, num_args = 0.., help_heading = "启动")]
-    command: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -119,12 +111,15 @@ enum AudioMode {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// 显式 run（可省略；不写子命令时默认执行）。
-    #[command(hide = true)]
-    Run(RunArgs),
+    /// 直接 TCP 连接：`tcp IP:PORT` 或 `tcp unix:/path`。
+    Tcp {
+        /// 连接地址：`IP:PORT`，或 `unix:/path/to/client.sock`。
+        addr: String,
 
-    /// 直接 TCP 连接（默认；等价于不写子命令）。
-    Tcp,
+        /// 在 server 沙盒内启动的命令；放在 `--` 之后；省略则启动默认 shell。
+        #[arg(last = true, num_args = 0.., help_heading = "启动")]
+        command: Vec<String>,
+    },
 
     /// 通过 ssh 建立隧道（尚未实现；`ssh` 之后的参数原样透传给 ssh）。
     Ssh {
@@ -1063,11 +1058,13 @@ fn should_use_software_vulkan(configured: bool, has_dri: bool, has_icd: bool) ->
     !configured && !has_dri && has_icd
 }
 
-/// 建立并运行一个 client session（默认子命令）。
-async fn run_session(args: RunArgs, control_path: Option<PathBuf>) -> anyhow::Result<()> {
-    let Some(connect) = args.connect else {
-        bail!("--connect is required for run (e.g. --connect 127.0.0.1:7878)");
-    };
+/// 建立并运行一个 client session。
+async fn run_session(
+    connect: String,
+    args: RunArgs,
+    command: Vec<String>,
+    control_path: Option<PathBuf>,
+) -> anyhow::Result<()> {
     let gui = !args.no_gui;
     // 客户端显式配置：优先级最高，server 不再套用默认上限。
     let request = litway_client::net::SessionRequest {
@@ -1091,7 +1088,7 @@ async fn run_session(args: RunArgs, control_path: Option<PathBuf>) -> anyhow::Re
         width = ?args.width,
         height = ?args.height,
         codec = ?args.codec,
-        command = ?args.command,
+        command = ?command,
         control = ?control_path,
         "litway run"
     );
@@ -1103,7 +1100,7 @@ async fn run_session(args: RunArgs, control_path: Option<PathBuf>) -> anyhow::Re
             args.token.clone(),
             control_path.clone(),
             state.clone(),
-            args.command.clone(),
+            command.clone(),
             !args.no_launch,
             args.audio,
             args.fps,
@@ -1118,7 +1115,7 @@ async fn run_session(args: RunArgs, control_path: Option<PathBuf>) -> anyhow::Re
         args.token,
         control_path,
         state,
-        args.command,
+        command,
         !args.no_launch,
         args.audio,
         args.fps,
@@ -1133,10 +1130,10 @@ async fn async_main() -> anyhow::Result<()> {
     let run_monitor = ctl_cli::endpoint_path(cli.monitor, &cli.monitor_path);
 
     match cli.command {
-        None => run_session(cli.run, run_monitor).await,
-        Some(Command::Tcp) => run_session(cli.run, run_monitor).await,
-        Some(Command::Run(run)) => run_session(run, run_monitor).await,
-        Some(Command::Ssh { args }) => {
+        Command::Tcp { addr, command } => {
+            run_session(addr, cli.run, command, run_monitor).await
+        }
+        Command::Ssh { args } => {
             // ssh 隧道尚未实现：先接收参数并原样报告，不建立任何连接。
             eprintln!("litway: ssh transport 尚未实现；ssh 参数: {args:?}");
             Ok(())
@@ -1255,42 +1252,74 @@ mod cli_tests {
     #[test]
     fn monitor_flags_parse() {
         let cli =
-            Cli::try_parse_from(["litway", "--connect", "127.0.0.1:1", "--monitor"])
-                .unwrap();
+            Cli::try_parse_from(["litway", "--monitor", "tcp", "127.0.0.1:1"]).unwrap();
         assert!(cli.monitor);
         assert!(cli.monitor_path.is_none());
 
         let cli = Cli::try_parse_from([
             "litway",
-            "--connect",
-            "127.0.0.1:1",
             "--monitor-path",
             "/tmp/x.sock",
+            "tcp",
+            "127.0.0.1:1",
         ])
         .unwrap();
         assert!(!cli.monitor);
         assert_eq!(cli.monitor_path, Some(PathBuf::from("/tmp/x.sock")));
 
+        // 全局 flag 也可以放在子命令之后。
         let cli =
-            Cli::try_parse_from(["litway", "--connect", "127.0.0.1:1"]).unwrap();
+            Cli::try_parse_from(["litway", "tcp", "127.0.0.1:1", "--monitor"]).unwrap();
+        assert!(cli.monitor);
+
+        let cli = Cli::try_parse_from(["litway", "tcp", "127.0.0.1:1"]).unwrap();
         assert!(!cli.monitor);
         assert!(cli.monitor_path.is_none());
     }
 
     #[test]
-    fn tcp_subcommand_matches_default_run() {
-        let cli =
-            Cli::try_parse_from(["litway", "--connect", "127.0.0.1:1", "tcp"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Tcp)));
-        assert_eq!(cli.run.connect.as_deref(), Some("127.0.0.1:1"));
+    fn tcp_takes_address_options_and_command() {
+        let cli = Cli::try_parse_from([
+            "litway",
+            "--no-gui",
+            "--codec",
+            "raw",
+            "tcp",
+            "127.0.0.1:1",
+            "--",
+            "code",
+        ])
+        .unwrap();
+        assert!(cli.run.no_gui);
+        assert_eq!(cli.run.codec, CodecMode::Raw);
+        match cli.command {
+            Command::Tcp { addr, command } => {
+                assert_eq!(addr, "127.0.0.1:1");
+                assert_eq!(command, vec!["code".to_string()]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tcp_requires_address() {
+        assert!(Cli::try_parse_from(["litway", "tcp"]).is_err());
+        // litway 选项必须放在 tcp 之前（tcp 之后只接受地址与 `--` 命令）。
+        assert!(
+            Cli::try_parse_from(["litway", "tcp", "127.0.0.1:1", "--no-gui"]).is_err()
+        );
+    }
+
+    #[test]
+    fn transport_subcommand_is_required() {
+        assert!(Cli::try_parse_from(["litway"]).is_err());
+        assert!(Cli::try_parse_from(["litway", "--fps", "30"]).is_err());
     }
 
     #[test]
     fn ssh_collects_arbitrary_trailing_args() {
         let cli = Cli::try_parse_from([
             "litway",
-            "--connect",
-            "127.0.0.1:1",
             "--fps",
             "30",
             "ssh",
@@ -1301,10 +1330,9 @@ mod cli_tests {
             "7878:127.0.0.1:7878",
         ])
         .unwrap();
-        assert_eq!(cli.run.connect.as_deref(), Some("127.0.0.1:1"));
         assert_eq!(cli.run.fps, 30);
         match cli.command {
-            Some(Command::Ssh { args }) => assert_eq!(
+            Command::Ssh { args } => assert_eq!(
                 args,
                 vec![
                     "user@host".to_string(),
@@ -1324,19 +1352,11 @@ mod cli_tests {
         let cli = Cli::try_parse_from(["litway", "ssh", "host", "--monitor"]).unwrap();
         assert!(!cli.monitor);
         match cli.command {
-            Some(Command::Ssh { args }) => {
+            Command::Ssh { args } => {
                 assert_eq!(args, vec!["host".to_string(), "--monitor".to_string()]);
             }
             other => panic!("unexpected command: {other:?}"),
         }
-    }
-
-    #[test]
-    fn litway_args_go_before_subcommand() {
-        // tcp 之后的 litway 参数不会被接受（litway 参数必须放在子命令之前）。
-        assert!(
-            Cli::try_parse_from(["litway", "tcp", "--connect", "127.0.0.1:1"]).is_err()
-        );
     }
 
     #[test]
@@ -1352,59 +1372,19 @@ mod cli_tests {
 
     #[test]
     fn hud_defaults_off_and_parses_flag() {
-        let cli =
-            Cli::try_parse_from(["litway", "--connect", "127.0.0.1:1"]).unwrap();
+        let cli = Cli::try_parse_from(["litway", "tcp", "127.0.0.1:1"]).unwrap();
         assert!(!cli.run.hud, "HUD 默认关闭");
 
         let cli =
-            Cli::try_parse_from(["litway", "--connect", "127.0.0.1:1", "--hud"]).unwrap();
+            Cli::try_parse_from(["litway", "--hud", "tcp", "127.0.0.1:1"]).unwrap();
         assert!(cli.run.hud, "--hud 应开启 HUD");
     }
 
     #[test]
-    fn default_without_subcommand_is_run() {
-        let cli = Cli::try_parse_from([
-            "litway",
-            "--connect",
-            "127.0.0.1:1",
-            "--no-gui",
-            "--codec",
-            "raw",
-            "--",
-            "code",
-        ])
-        .unwrap();
-        assert!(cli.command.is_none());
-        assert_eq!(cli.run.connect.as_deref(), Some("127.0.0.1:1"));
-        assert!(cli.run.no_gui);
-        assert_eq!(cli.run.codec, CodecMode::Raw);
-        assert_eq!(cli.run.command, vec!["code".to_string()]);
-    }
-
-    #[test]
-    fn connect_has_no_default_value() {
-        // run 必须显式 --connect；tcp/ssh 子命令本身不强制。
-        let cli = Cli::try_parse_from(["litway"]).unwrap();
-        assert!(cli.command.is_none());
-        assert!(cli.run.connect.is_none());
-        assert!(cli.run.command.is_empty());
-
-        let cli = Cli::try_parse_from(["litway", "tcp"]).unwrap();
-        assert!(cli.run.connect.is_none());
-        assert!(matches!(cli.command, Some(Command::Tcp)));
-    }
-
-    #[test]
-    fn explicit_run_alias_still_parses() {
-        let cli =
-            Cli::try_parse_from(["litway", "run", "--connect", "127.0.0.1:1"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Run(_))));
-    }
-
-    #[test]
-    fn monitor_commands_are_moved_to_litway_ctl() {
-        // 观察/控制命令不再属于 litway。
+    fn old_commands_are_rejected() {
+        // 旧的 run 别名、monitor 及观察/控制命令都不再属于 litway。
         for args in [
+            vec!["run", "127.0.0.1:1"],
             vec!["monitor", "list"],
             vec!["monitor", "close", "--window", "1"],
             vec!["list"],

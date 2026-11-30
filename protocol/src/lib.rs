@@ -588,6 +588,8 @@ pub struct AppSummary {
     pub width: u32,
     pub height: u32,
     pub fps: u16,
+    /// 该 app 当前的窗口数；>1 时用 `list --windows` 查看具体窗口 id。
+    pub window_count: u32,
     pub has_frame: bool,
     pub last_serial: u64,
 }

@@ -214,10 +214,12 @@ async fn list_reports_all_apps() {
     assert_eq!(first.app_id.as_deref(), Some("demo"));
     assert_eq!(first.title.as_deref(), Some("Demo App"));
     assert_eq!((first.width, first.height, first.fps), (800, 600, 30));
+    assert_eq!(first.window_count, 0);
     assert!(!first.has_frame);
     assert_eq!(first.last_serial, 0);
 
     let second = apps.iter().find(|a| a.app == 2).expect("app 2 missing");
+    assert_eq!(second.window_count, 1);
     assert!(second.has_frame);
     assert_eq!(second.last_serial, 7);
 

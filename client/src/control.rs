@@ -3,6 +3,7 @@
 //! Unix 用 Unix socket；Windows 用 loopback TCP + 端口文件。请求/响应沿用
 //! TCP 通道的 postcard + 长度前缀 framing（`kind=0` 控制消息）。
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -198,6 +199,11 @@ where
 async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
     match req {
         CtlReq::List { windows } => {
+            // 先统计每个 app 的窗口数，供 app 表的 WIN 列使用。
+            let mut window_counts: HashMap<AppId, u32> = HashMap::new();
+            for (_, slot) in ctx.state.windows() {
+                *window_counts.entry(slot.app).or_insert(0) += 1;
+            }
             let apps = ctx
                 .state
                 .list()
@@ -213,6 +219,7 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
                         width: config.width,
                         height: config.height,
                         fps: config.fps,
+                        window_count: window_counts.get(&id).copied().unwrap_or(0),
                         has_frame: latest.is_some(),
                         last_serial: latest.as_ref().map_or(0, |frame| frame.meta.serial),
                     }

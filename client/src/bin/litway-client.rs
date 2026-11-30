@@ -364,15 +364,16 @@ fn print_list(
     windows: &[litway_protocol::WindowSummary],
     show_windows: bool,
 ) {
-    println!("ID  APP_ID  TITLE            SIZE      FPS  FRAME  SERIAL");
+    println!("ID  APP_ID  TITLE            SIZE      FPS  WIN  FRAME  SERIAL");
     for app in apps {
         println!(
-            "{:<3} {:<7} {:<16} {:<9} {:<4} {:<6} {}",
+            "{:<3} {:<7} {:<16} {:<9} {:<4} {:<3} {:<6} {}",
             app.app,
             app.app_id.as_deref().unwrap_or("-"),
             app.title.as_deref().unwrap_or("-"),
             format!("{}x{}", app.width, app.height),
             app.fps,
+            app.window_count,
             if app.has_frame { "yes" } else { "no" },
             app.last_serial,
         );

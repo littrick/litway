@@ -30,8 +30,7 @@ use windows::Win32::System::Console::{
     name = "litway-client",
     version,
     about = "Frame client + local control",
-    subcommand_precedence_over_arg = true,
-    args_conflicts_with_subcommands = true
+    subcommand_precedence_over_arg = true
 )]
 struct Cli {
     /// 不写子命令时默认执行的 run 参数。
@@ -41,10 +40,13 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// 本地 control socket。`run` 下传了才创建（默认关闭）；查询命令
-    /// 不传时连接默认路径，可用 `--control=<PATH>` 覆盖。
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "__default__", value_name = "PATH")]
-    control: Option<PathBuf>,
+    /// 启用本地 control socket（run 下默认关闭）；查询命令不传也连默认路径。
+    #[arg(long, global = true, help_heading = "控制")]
+    control: bool,
+
+    /// 覆盖 control endpoint 路径（隐含启用，run / 查询通用）。
+    #[arg(long, global = true, value_name = "PATH", help_heading = "控制")]
+    control_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -275,19 +277,23 @@ fn default_control_path() -> PathBuf {
 }
 
 /// run 模式：未指定 --control 时不创建；空值/空字符串使用默认路径。
-fn run_control_path(explicit: &Option<PathBuf>) -> Option<PathBuf> {
+/// run：`--control` 或 `--control-path` 才创建；默认关闭。
+fn run_control_path(enabled: bool, explicit: &Option<PathBuf>) -> Option<PathBuf> {
     match explicit {
-        None => None,
-        Some(path) if path.as_os_str().is_empty() || path.as_os_str() == "__default__" => {
-            Some(default_control_path())
-        }
+        Some(path) if path.as_os_str().is_empty() => Some(default_control_path()),
         Some(path) => Some(path.clone()),
+        None if enabled => Some(default_control_path()),
+        None => None,
     }
 }
 
-/// 查询命令：未指定 --control 时仍连接默认路径（但不会创建 socket）。
+/// 查询命令：不传也连接默认路径（但不会创建 socket）。
 fn query_control_path(explicit: &Option<PathBuf>) -> PathBuf {
-    run_control_path(explicit).unwrap_or_else(default_control_path)
+    match explicit {
+        Some(path) if path.as_os_str().is_empty() => default_control_path(),
+        Some(path) => path.clone(),
+        None => default_control_path(),
+    }
 }
 fn print_metrics(metrics: &Metrics) {
     if metrics.sessions.is_empty() && metrics.apps.is_empty() {
@@ -1434,8 +1440,8 @@ async fn run_session(args: RunArgs, control_path: Option<PathBuf>) -> anyhow::Re
 async fn async_main() -> anyhow::Result<()> {
     init_logging();
     let cli = Cli::parse();
-    let run_control = run_control_path(&cli.control);
-    let query_control = query_control_path(&cli.control);
+    let run_control = run_control_path(cli.control, &cli.control_path);
+    let query_control = query_control_path(&cli.control_path);
 
     match cli.command {
         None => return run_session(cli.run, run_control).await,
@@ -1654,7 +1660,7 @@ mod control_path_tests {
 
     #[test]
     fn no_flag_disables_control_but_defaults_for_queries() {
-        assert_eq!(run_control_path(&None), None);
+        assert_eq!(run_control_path(false, &None), None);
         assert!(query_control_path(&None).ends_with(default_name()));
     }
 
@@ -1676,16 +1682,16 @@ mod control_path_tests {
     }
 
     #[test]
-    fn empty_or_sentinel_uses_default() {
-        let sentinel = Some(PathBuf::from("__default__"));
+    fn empty_path_and_enable_flag_use_default() {
+        let empty = Some(PathBuf::new());
         assert!(
-            run_control_path(&sentinel)
+            run_control_path(false, &empty)
                 .expect("default")
                 .ends_with(default_name())
         );
-        let empty = Some(PathBuf::new());
+        assert!(query_control_path(&empty).ends_with(default_name()));
         assert!(
-            run_control_path(&empty)
+            run_control_path(true, &None)
                 .expect("default")
                 .ends_with(default_name())
         );
@@ -1694,36 +1700,41 @@ mod control_path_tests {
     #[test]
     fn explicit_path_is_used() {
         let path = Some(PathBuf::from("/tmp/custom.sock"));
-        assert_eq!(run_control_path(&path), path);
+        assert_eq!(run_control_path(false, &path), path);
         assert_eq!(query_control_path(&path), PathBuf::from("/tmp/custom.sock"));
     }
 
     #[test]
-    fn cli_parses_optional_control_value() {
-        let cli = Cli::try_parse_from([
-            "litway-client",
-            "run",
-            "--control",
-            "--connect",
-            "127.0.0.1:1",
-        ])
-        .unwrap();
-        assert_eq!(cli.control, Some(PathBuf::from("__default__")));
+    fn control_flags_parse() {
+        let cli =
+            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1", "--control"])
+                .unwrap();
+        assert!(cli.control);
+        assert!(cli.control_path.is_none());
 
         let cli = Cli::try_parse_from([
             "litway-client",
-            "run",
-            "--control",
-            "/tmp/x.sock",
             "--connect",
             "127.0.0.1:1",
+            "--control-path",
+            "/tmp/x.sock",
         ])
         .unwrap();
-        assert_eq!(cli.control, Some(PathBuf::from("/tmp/x.sock")));
+        assert!(!cli.control);
+        assert_eq!(cli.control_path, Some(PathBuf::from("/tmp/x.sock")));
 
         let cli =
-            Cli::try_parse_from(["litway-client", "run", "--connect", "127.0.0.1:1"]).unwrap();
-        assert_eq!(cli.control, None);
+            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1"]).unwrap();
+        assert!(!cli.control);
+        assert!(cli.control_path.is_none());
+
+        // 全局 flag 放在子命令前也不会吞掉子命令名。
+        let cli = Cli::try_parse_from(["litway-client", "--control", "list"]).unwrap();
+        assert!(cli.control);
+        assert!(matches!(
+            cli.command,
+            Some(Command::List { windows: false })
+        ));
     }
 
     #[test]
@@ -1852,10 +1863,6 @@ mod control_path_tests {
         assert!(Cli::try_parse_from(["litway-client", "close-window", "1"]).is_err());
     }
 
-    #[test]
-    fn run_args_conflict_with_subcommand() {
-        assert!(Cli::try_parse_from(["litway-client", "--connect", "x", "list"]).is_err());
-    }
 }
 
 #[cfg(all(test, windows))]

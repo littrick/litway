@@ -74,6 +74,10 @@ enum Command {
         #[arg(long)]
         titlebar: bool,
 
+        /// 在窗口左上角显示调试 HUD（渲染/编码/网络/解码指标），默认关闭。
+        #[arg(long)]
+        hud: bool,
+
         /// 音频推流：auto 在连接远端 server 时开启，本机连接关闭。
         #[arg(long, value_enum, default_value = "auto")]
         audio: AudioMode,
@@ -1222,6 +1226,7 @@ async fn async_main() -> anyhow::Result<()> {
             headless,
             no_launch,
             titlebar,
+            hud,
             audio,
             fps,
             width,
@@ -1242,6 +1247,7 @@ async fn async_main() -> anyhow::Result<()> {
                 token = token.is_some(),
                 gui,
                 titlebar = *titlebar,
+                hud = *hud,
                 audio = ?audio,
                 fps = *fps,
                 width = ?width,
@@ -1265,7 +1271,7 @@ async fn async_main() -> anyhow::Result<()> {
                     *fps,
                     request,
                 )?;
-                return litway_client::ui::run(state, !*no_launch, *titlebar);
+                return litway_client::ui::run(state, !*no_launch, *titlebar, *hud);
             }
 
             let state = Arc::new(litway_client::store::ClientState::new());
@@ -1567,6 +1573,29 @@ mod control_path_tests {
         let cli =
             Cli::try_parse_from(["litway-client", "run", "--connect", "127.0.0.1:1"]).unwrap();
         assert_eq!(cli.control, None);
+    }
+
+    #[test]
+    fn hud_defaults_off_and_parses_flag() {
+        let cli =
+            Cli::try_parse_from(["litway-client", "run", "--connect", "127.0.0.1:1"]).unwrap();
+        let Command::Run { hud, .. } = cli.command else {
+            unreachable!("run subcommand")
+        };
+        assert!(!hud, "HUD 默认关闭");
+
+        let cli = Cli::try_parse_from([
+            "litway-client",
+            "run",
+            "--hud",
+            "--connect",
+            "127.0.0.1:1",
+        ])
+        .unwrap();
+        let Command::Run { hud, .. } = cli.command else {
+            unreachable!("run subcommand")
+        };
+        assert!(hud, "--hud 应开启 HUD");
     }
 }
 

@@ -72,9 +72,10 @@ pub fn run(
     state: Arc<ClientState>,
     exit_when_empty: bool,
     show_titlebar: bool,
+    show_hud: bool,
 ) -> anyhow::Result<()> {
     loop {
-        run_gui(state.clone(), exit_when_empty, show_titlebar);
+        run_gui(state.clone(), exit_when_empty, show_titlebar, show_hud);
         // GPUI 在最后一个窗口移除后会返回；若 Launch 仍存活，等待新窗口
         // 出现后重新启动 Application。
         std::thread::sleep(Duration::from_millis(50));
@@ -96,7 +97,12 @@ pub fn run(
 }
 
 /// 运行一轮 GPUI 事件循环；窗口为空时 GPUI 会自行返回。
-fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) {
+fn run_gui(
+    state: Arc<ClientState>,
+    exit_when_empty: bool,
+    show_titlebar: bool,
+    show_hud: bool,
+) {
     Application::new().run(move |cx: &mut App| {
         let state = state.clone();
         cx.spawn(async move |cx| {
@@ -258,6 +264,7 @@ fn run_gui(state: Arc<ClientState>, exit_when_empty: bool, show_titlebar: bool) 
                                 id,
                                 slot,
                                 show_titlebar && !is_popup,
+                                show_hud && !is_popup,
                                 is_popup,
                                 display_scale,
                                 cx,
@@ -630,6 +637,8 @@ struct WindowView {
     last_rtt_us: u64,
     /// 是否绘制 client 自绘标题栏/菜单栏。
     show_titlebar: bool,
+    /// 是否绘制调试 HUD（`--hud`）。
+    show_hud: bool,
     /// xdg_popup 窗口：无标题栏/HUD/resize。
     is_popup: bool,
     /// popup 的物理像素→GPUI 逻辑像素比例。
@@ -666,6 +675,7 @@ impl WindowView {
         window: WindowId,
         slot: Arc<WindowSlot>,
         show_titlebar: bool,
+        show_hud: bool,
         is_popup: bool,
         display_scale: f32,
         cx: &mut Context<Self>,
@@ -676,6 +686,7 @@ impl WindowView {
             state,
             window,
             show_titlebar,
+            show_hud,
             is_popup,
             display_scale: display_scale.max(0.01),
             image: None,
@@ -807,7 +818,7 @@ impl WindowView {
     /// HUD 的 2 秒平均指标；server 数据来自周期 Metrics，client 数据来自
     /// WindowSlot 滚动样本。
     fn hud_lines(&self) -> Vec<HudLine> {
-        if self.is_popup {
+        if !self.show_hud || self.is_popup {
             return Vec::new();
         }
         let slot = self.state.window(self.window);
@@ -1101,7 +1112,8 @@ impl WindowView {
             self.last_traffic_epoch = epoch;
             self.last_rtt_us = rtt;
         }
-        let hud_due = self.last_hud_at.elapsed() >= Duration::from_millis(250);
+        // HUD 关闭时不必为它 4Hz 触发重绘；标题栏的流量/RTT 仍按需刷新。
+        let hud_due = self.show_hud && self.last_hud_at.elapsed() >= Duration::from_millis(250);
         if hud_due {
             self.last_hud_at = Instant::now();
         }
@@ -1448,10 +1460,11 @@ impl Render for WindowView {
         let ime_focus = self.focus_handle.clone();
         let image = self.image.clone();
         // HUD 统计按 250ms 刷新即可；每帧重建会深克隆 Metrics 并产生约
-        // 20 条 format! 字符串。
-        if self
-            .hud_built_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+        // 20 条 format! 字符串。未开 `--hud` 时完全不构建。
+        if self.show_hud
+            && self
+                .hud_built_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
         {
             self.hud = self.hud_lines();
             self.hud_built_at = Some(Instant::now());
@@ -1766,7 +1779,7 @@ impl Render for WindowView {
                                     .into_any_element(),
                             }),
                     )
-                    .when(!self.hud.is_empty(), |el| {
+                    .when(self.show_hud && !self.hud.is_empty(), |el| {
                         el.child(
                             div()
                                 .id("hud")

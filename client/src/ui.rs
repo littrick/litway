@@ -68,6 +68,21 @@ fn upload_interval(window_count: usize) -> Duration {
     ))
 }
 
+/// 内容区边缘 12px 内视为窗口 resize 命中区。
+fn content_resize_edge(x: f32, y: f32, width: f32, height: f32) -> Option<ResizeEdge> {
+    let left = x <= 12.0;
+    let right = x >= width - 12.0;
+    let bottom = y >= height - 12.0;
+    match (left, right, bottom) {
+        (true, _, true) => Some(ResizeEdge::BottomLeft),
+        (_, true, true) => Some(ResizeEdge::BottomRight),
+        (_, _, true) => Some(ResizeEdge::Bottom),
+        (true, _, _) => Some(ResizeEdge::Left),
+        (_, true, _) => Some(ResizeEdge::Right),
+        _ => None,
+    }
+}
+
 /// 关闭一个 GPUI 窗口。
 ///
 /// Windows 上 GPUI 的 `Window::drop` 把 `DestroyWindow` 投递到 foreground
@@ -1778,17 +1793,7 @@ impl Render for WindowView {
                                     let height = f32::from(size.height);
                                     let x = f32::from(event.position.x);
                                     let y = f32::from(event.position.y);
-                                    let left = x <= 12.0;
-                                    let right = x >= width - 12.0;
-                                    let bottom = y >= height - 12.0;
-                                    let edge = match (left, right, bottom) {
-                                        (true, _, true) => Some(ResizeEdge::BottomLeft),
-                                        (_, true, true) => Some(ResizeEdge::BottomRight),
-                                        (_, _, true) => Some(ResizeEdge::Bottom),
-                                        (true, _, _) => Some(ResizeEdge::Left),
-                                        (_, true, _) => Some(ResizeEdge::Right),
-                                        _ => None,
-                                    };
+                                    let edge = content_resize_edge(x, y, width, height);
                                     tracing::trace!(
                                         x,
                                         y,
@@ -1797,12 +1802,12 @@ impl Render for WindowView {
                                         ?edge,
                                         "content mouse down"
                                     );
-                                    if let Some(edge) = edge {
-                                        // 最大化/全屏时部分合成器不允许从边缘
-                                        // resize；先把窗口还原，再开始拖拽。
-                                        if window.is_fullscreen() {
-                                            window.toggle_fullscreen();
-                                        }
+                                    // 全屏时点击一律转发；系统装饰的窗口由系统
+                                    // 边框负责 resize，避免内容边缘 12px 吞掉
+                                    // APP 的点击（如右侧滚动条/关闭按钮）。
+                                    let allow_edge_resize = !window.is_fullscreen()
+                                        && (this.show_titlebar || !cfg!(windows));
+                                    if let Some(edge) = edge.filter(|_| allow_edge_resize) {
                                         if window.is_maximized() {
                                             restore_window(window);
                                         }
@@ -1824,6 +1829,54 @@ impl Render for WindowView {
                                         event.position,
                                         window.scale_factor(),
                                         Some(MouseButton::Left),
+                                        false,
+                                    );
+                                }),
+                            )
+                            // 右键/中键同样要转发给远端 APP（右键菜单、
+                            // 中键粘贴等）；之前只注册了 Left，远端收不到。
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, event: &MouseDownEvent, window, _| {
+                                    window.focus(&this.focus_handle);
+                                    this.pointer(
+                                        event.position,
+                                        window.scale_factor(),
+                                        Some(MouseButton::Right),
+                                        true,
+                                    );
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Right,
+                                cx.listener(|this, event: &MouseUpEvent, window, _| {
+                                    this.pointer(
+                                        event.position,
+                                        window.scale_factor(),
+                                        Some(MouseButton::Right),
+                                        false,
+                                    );
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(|this, event: &MouseDownEvent, window, _| {
+                                    window.focus(&this.focus_handle);
+                                    this.pointer(
+                                        event.position,
+                                        window.scale_factor(),
+                                        Some(MouseButton::Middle),
+                                        true,
+                                    );
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Middle,
+                                cx.listener(|this, event: &MouseUpEvent, window, _| {
+                                    this.pointer(
+                                        event.position,
+                                        window.scale_factor(),
+                                        Some(MouseButton::Middle),
                                         false,
                                     );
                                 }),
@@ -2727,6 +2780,24 @@ fn frame_image(prepared: PreparedFrame) -> Option<Arc<RenderImage>> {
 mod tests {
     use super::*;
     use litway_protocol::{AppId, Frame, PixelFormat};
+
+    #[test]
+    fn content_resize_edge_hits_only_edges() {
+        assert_eq!(
+            content_resize_edge(0.0, 50.0, 800.0, 600.0),
+            Some(ResizeEdge::Left)
+        );
+        assert_eq!(
+            content_resize_edge(788.0, 50.0, 800.0, 600.0),
+            Some(ResizeEdge::Right)
+        );
+        assert_eq!(content_resize_edge(787.0, 50.0, 800.0, 600.0), None);
+        assert_eq!(
+            content_resize_edge(400.0, 588.0, 800.0, 600.0),
+            Some(ResizeEdge::Bottom)
+        );
+        assert_eq!(content_resize_edge(400.0, 300.0, 800.0, 600.0), None);
+    }
 
     #[test]
     fn ime_composition_keys_are_letters_and_digits() {

@@ -9,7 +9,8 @@ use clap::{Parser, Subcommand};
 
 use litway_client::control::{self, ControlContext};
 use litway_protocol::{
-    ClientMsg, CtlReq, CtlRes, Metrics, TerminalSize, format_bytes, format_latency, format_rate,
+    ClientMsg, CtlReq, CtlRes, CtlTarget, Metrics, TerminalSize, format_bytes, format_latency,
+    format_rate,
 };
 
 #[cfg(windows)]
@@ -298,7 +299,7 @@ fn print_metrics(metrics: &Metrics) {
 
 fn print_res(res: CtlRes) -> anyhow::Result<()> {
     match res {
-        CtlRes::Apps(apps) => {
+        CtlRes::List { apps, windows } => {
             println!("ID  APP_ID  TITLE            SIZE      FPS  FRAME  SERIAL");
             for app in apps {
                 println!(
@@ -311,6 +312,23 @@ fn print_res(res: CtlRes) -> anyhow::Result<()> {
                     if app.has_frame { "yes" } else { "no" },
                     app.last_serial,
                 );
+            }
+            if !windows.is_empty() {
+                println!();
+                println!("WINDOW APP APP_ID  TITLE            SIZE      FPS  SERIAL  KIND");
+                for window in windows {
+                    println!(
+                        "{:<6} {:<3} {:<7} {:<16} {:<9} {:<4} {:<7} {:?}",
+                        window.window,
+                        window.app,
+                        window.app_id.as_deref().unwrap_or("-"),
+                        window.title.as_deref().unwrap_or("-"),
+                        format!("{}x{}", window.width, window.height),
+                        window.fps,
+                        window.serial,
+                        window.kind,
+                    );
+                }
             }
         }
         CtlRes::Traffic(traffic) => {
@@ -1347,7 +1365,7 @@ async fn async_main() -> anyhow::Result<()> {
             .await?;
         }
         Command::List => {
-            let res = control::request(&query_control, CtlReq::List).await?;
+            let res = control::request(&query_control, CtlReq::List { windows: false }).await?;
             print_res(res)?;
         }
         Command::Traffic => {
@@ -1365,8 +1383,8 @@ async fn async_main() -> anyhow::Result<()> {
         } => {
             let res = control::request(
                 &query_control,
-                CtlReq::ConfigureWindow {
-                    window: *window,
+                CtlReq::Configure {
+                    target: CtlTarget::Window(*window),
                     width: *width,
                     height: *height,
                     fps: *fps,
@@ -1490,7 +1508,7 @@ async fn async_main() -> anyhow::Result<()> {
             let res = control::request(
                 &query_control,
                 CtlReq::Screenshot {
-                    app: app.clone(),
+                    target: CtlTarget::App(app.clone()),
                     path: out.to_string_lossy().into_owned(),
                 },
             )
@@ -1506,7 +1524,7 @@ async fn async_main() -> anyhow::Result<()> {
             let res = control::request(
                 &query_control,
                 CtlReq::Configure {
-                    app: app.clone(),
+                    target: CtlTarget::App(app.clone()),
                     width: *width,
                     height: *height,
                     fps: *fps,

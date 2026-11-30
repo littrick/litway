@@ -10,7 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use litway_client::control::{self, ControlContext};
 use litway_client::store::{AppSlot, ClientState};
 use litway_protocol::{AppConfig, Frame};
-use litway_protocol::{AppId, ClientMsg, CtlReq, CtlRes, FrameMeta, PixelFormat};
+use litway_protocol::{
+    AppId, ClientMsg, CtlReq, CtlRes, CtlTarget, FrameMeta, PixelFormat, WindowId, WindowKind,
+};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -49,6 +51,19 @@ fn xrgb_frame(app: AppId, serial: u64, width: u32, height: u32, pixels: Vec<u8>)
         },
         pixels: pixels.into(),
     }
+}
+
+fn window_frame(
+    app: AppId,
+    window: WindowId,
+    serial: u64,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> Frame {
+    let mut frame = xrgb_frame(app, serial, width, height, pixels);
+    frame.meta.window = window;
+    frame
 }
 
 fn decode_png(path: &Path) -> (u32, u32, png::ColorType) {
@@ -181,9 +196,17 @@ async fn list_reports_all_apps() {
     with_frame
         .latest
         .store(Some(Arc::new(xrgb_frame(2, 7, 2, 2, vec![0; 16]))));
+    let window = h
+        .state
+        .open_window(10, 2, Some("Other Window".into()), 2, 2);
+    window
+        .latest
+        .store(Some(Arc::new(window_frame(2, 10, 9, 2, 2, vec![0; 16]))));
 
-    let CtlRes::Apps(apps) = h.request(CtlReq::List).await else {
-        panic!("expected Apps response");
+    let CtlRes::List { apps, windows } =
+        h.request(CtlReq::List { windows: true }).await
+    else {
+        panic!("expected List response");
     };
     assert_eq!(apps.len(), 2);
 
@@ -197,6 +220,15 @@ async fn list_reports_all_apps() {
     let second = apps.iter().find(|a| a.app == 2).expect("app 2 missing");
     assert!(second.has_frame);
     assert_eq!(second.last_serial, 7);
+
+    assert_eq!(windows.len(), 1);
+    let window = &windows[0];
+    assert_eq!(window.window, 10);
+    assert_eq!(window.app, 2);
+    assert_eq!(window.title.as_deref(), Some("Other Window"));
+    assert_eq!((window.width, window.height), (2, 2));
+    assert_eq!(window.serial, 9);
+    assert_eq!(window.kind, WindowKind::Toplevel);
 }
 
 #[tokio::test]
@@ -219,7 +251,7 @@ async fn screenshot_writes_png() {
     let out = h.dir.join("shot.png");
     let res = h
         .request(CtlReq::Screenshot {
-            app: "demo".to_string(),
+            target: CtlTarget::App("demo".to_string()),
             path: out.to_string_lossy().into_owned(),
         })
         .await;
@@ -248,7 +280,7 @@ async fn configure_forwards_to_server_channel() {
 
     let res = h
         .request(CtlReq::Configure {
-            app: "com.example.App".to_string(),
+            target: CtlTarget::App("com.example.App".to_string()),
             width: 1280,
             height: 720,
             fps: 60,
@@ -267,6 +299,64 @@ async fn configure_forwards_to_server_channel() {
             width: 1280,
             height: 720,
             fps: 60,
+        }
+    );
+}
+
+#[tokio::test]
+async fn window_target_screenshot_and_configure() {
+    let mut h = Harness::start().await;
+    h.open(
+        1,
+        Some("demo"),
+        Some("Demo"),
+        AppConfig {
+            width: 640,
+            height: 480,
+            fps: 30,
+        },
+    );
+    let window = h.state.open_window(5, 1, Some("Popup".into()), 2, 2);
+    window.latest.store(Some(Arc::new(window_frame(
+        1,
+        5,
+        3,
+        2,
+        2,
+        vec![1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0],
+    ))));
+
+    let out = h.dir.join("window.png");
+    let res = h
+        .request(CtlReq::Screenshot {
+            target: CtlTarget::Window(5),
+            path: out.to_string_lossy().into_owned(),
+        })
+        .await;
+    assert_eq!(res, CtlRes::Ok);
+    assert!(out.exists());
+
+    let mut rx = h.take_rx();
+    let res = h
+        .request(CtlReq::Configure {
+            target: CtlTarget::Window(5),
+            width: 320,
+            height: 240,
+            fps: 15,
+        })
+        .await;
+    assert_eq!(res, CtlRes::Ok);
+    let msg = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("no ConfigureWindow message forwarded")
+        .expect("server channel closed");
+    assert_eq!(
+        msg,
+        ClientMsg::ConfigureWindow {
+            window: 5,
+            width: 320,
+            height: 240,
+            fps: 15,
         }
     );
 }
@@ -294,7 +384,7 @@ async fn unknown_app_returns_error() {
 
     let res = h
         .request(CtlReq::Configure {
-            app: "missing".to_string(),
+            target: CtlTarget::App("missing".to_string()),
             width: 100,
             height: 100,
             fps: 30,
@@ -308,7 +398,7 @@ async fn unknown_app_returns_error() {
     let out = h.dir.join("missing.png");
     let res = h
         .request(CtlReq::Screenshot {
-            app: "missing".to_string(),
+            target: CtlTarget::App("missing".to_string()),
             path: out.to_string_lossy().into_owned(),
         })
         .await;

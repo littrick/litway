@@ -672,23 +672,38 @@ pub struct FrameMeta {
     pub codec: FrameCodec,
 }
 
+/// 控制命令的目标：按 app_id 字符串或按窗口 id。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CtlTarget {
+    App(String),
+    Window(WindowId),
+}
+
+/// 单个窗口的控制摘要（`list --windows` 输出）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSummary {
+    pub window: WindowId,
+    pub app: AppId,
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u16,
+    pub serial: u64,
+    pub kind: WindowKind,
+}
+
 /// client 本地控制 socket 的请求。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CtlReq {
-    List,
+    /// 列出 app；`windows` 为 true 时同时返回窗口摘要。
+    List { windows: bool },
     Screenshot {
-        app: String,
+        target: CtlTarget,
         path: String,
     },
     Configure {
-        app: String,
-        width: u32,
-        height: u32,
-        fps: u16,
-    },
-    /// 调整单个窗口的分辨率/fps。
-    ConfigureWindow {
-        window: WindowId,
+        target: CtlTarget,
         width: u32,
         height: u32,
         fps: u16,
@@ -745,7 +760,10 @@ pub enum CtlReq {
 /// client 本地控制 socket 的响应。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CtlRes {
-    Apps(Vec<AppSummary>),
+    List {
+        apps: Vec<AppSummary>,
+        windows: Vec<WindowSummary>,
+    },
     Traffic(Traffic),
     Metrics(Metrics),
     Ok,

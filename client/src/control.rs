@@ -25,7 +25,7 @@ use crate::store::{AppSlot, ClientState};
 use litway_protocol::codec::{
     KIND_CONTROL, MAX_DIMENSION, MAX_FRAME_BYTES, decode_control, read_framed, write_control,
 };
-use litway_protocol::{AppId, AppSummary, ClientMsg, CtlReq, CtlRes};
+use litway_protocol::{AppId, AppSummary, ClientMsg, CtlReq, CtlRes, CtlTarget, WindowSummary};
 
 /// 单个控制请求的最长等待时间。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -197,7 +197,7 @@ where
 
 async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
     match req {
-        CtlReq::List => {
+        CtlReq::List { windows } => {
             let apps = ctx
                 .state
                 .list()
@@ -218,14 +218,64 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
                     }
                 })
                 .collect();
-            CtlRes::Apps(apps)
-        }
-        CtlReq::Screenshot { app, path } => {
-            let (_, slot) = match resolve_app(&ctx.state, &app) {
-                Ok(found) => found,
-                Err(error) => return CtlRes::Err(error),
+            let windows = if windows {
+                ctx.state
+                    .windows()
+                    .into_iter()
+                    .map(|(id, slot)| {
+                        let app = slot.app;
+                        let (app_id, app_title) = ctx
+                            .state
+                            .get(app)
+                            .map(|app_slot| {
+                                let meta =
+                                    app_slot.meta.lock().expect("client state poisoned");
+                                (meta.app_id.clone(), meta.title.clone())
+                            })
+                            .unwrap_or((None, None));
+                        let (width, height) = slot.size();
+                        WindowSummary {
+                            window: id,
+                            app,
+                            app_id,
+                            title: slot
+                                .title
+                                .lock()
+                                .expect("client state poisoned")
+                                .clone()
+                                .or(app_title),
+                            width,
+                            height,
+                            fps: slot.fps(),
+                            serial: slot
+                                .latest
+                                .load_full()
+                                .map(|frame| frame.meta.serial)
+                                .unwrap_or(0),
+                            kind: slot.kind(),
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
             };
-            let Some(frame) = slot.latest.load_full() else {
+            CtlRes::List { apps, windows }
+        }
+        CtlReq::Screenshot { target, path } => {
+            let frame = match &target {
+                CtlTarget::App(app) => {
+                    let (_, slot) = match resolve_app(&ctx.state, app) {
+                        Ok(found) => found,
+                        Err(error) => return CtlRes::Err(error),
+                    };
+                    slot.latest.load_full()
+                }
+                CtlTarget::Window(window) => ctx
+                    .state
+                    .window(*window)
+                    .and_then(|slot| slot.latest.load_full()),
+            };
+            let Some(frame) = frame else {
                 return CtlRes::Err("no frame yet".to_string());
             };
             let path = PathBuf::from(path);
@@ -236,15 +286,11 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
             }
         }
         CtlReq::Configure {
-            app,
+            target,
             width,
             height,
             fps,
         } => {
-            let (id, _slot) = match resolve_app(&ctx.state, &app) {
-                Ok(found) => found,
-                Err(error) => return CtlRes::Err(error),
-            };
             if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
                 return CtlRes::Err(format!(
                     "invalid size {width}x{height}: width and height must be 1..={MAX_DIMENSION}"
@@ -253,46 +299,29 @@ async fn handle(ctx: &ControlContext, req: CtlReq) -> CtlRes {
             if !(1..=MAX_FPS).contains(&fps) {
                 return CtlRes::Err(format!("invalid fps {fps}: must be 1..={MAX_FPS}"));
             }
-            match ctx
-                .server_tx
-                .send(ClientMsg::Configure {
-                    app: id,
-                    width,
-                    height,
-                    fps,
-                })
-                .await
-            {
-                Ok(()) => CtlRes::Ok,
-                Err(error) => {
-                    CtlRes::Err(format!("failed to forward Configure to server: {error}"))
+            let message = match &target {
+                CtlTarget::App(app) => {
+                    let (id, _slot) = match resolve_app(&ctx.state, app) {
+                        Ok(found) => found,
+                        Err(error) => return CtlRes::Err(error),
+                    };
+                    ClientMsg::Configure {
+                        app: id,
+                        width,
+                        height,
+                        fps,
+                    }
                 }
-            }
-        }
-        CtlReq::ConfigureWindow {
-            window,
-            width,
-            height,
-            fps,
-        } => {
-            if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
-                return CtlRes::Err(format!("invalid size {width}x{height}"));
-            }
-            if !(1..=MAX_FPS).contains(&fps) {
-                return CtlRes::Err(format!("invalid fps {fps}"));
-            }
-            match ctx
-                .server_tx
-                .send(ClientMsg::ConfigureWindow {
-                    window,
+                CtlTarget::Window(window) => ClientMsg::ConfigureWindow {
+                    window: *window,
                     width,
                     height,
                     fps,
-                })
-                .await
-            {
+                },
+            };
+            match ctx.server_tx.send(message).await {
                 Ok(()) => CtlRes::Ok,
-                Err(error) => CtlRes::Err(format!("failed to forward window config: {error}")),
+                Err(error) => CtlRes::Err(format!("failed to forward configure: {error}")),
             }
         }
         CtlReq::Pointer {

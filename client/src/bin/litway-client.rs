@@ -514,7 +514,10 @@ async fn run_network(
         request,
     )
     .await;
-    if !state.launch_exited() {
+    // 连接结束时只要还有窗口，UI 必须收到通知并退出；否则（launch 已退出
+    // 且无窗口）属于正常收尾，不报错。只按 launch_exited 判断会让
+    // code/browser 这类“launcher 先退出、窗口仍在”的会话永久停在最后一帧。
+    if should_report_disconnect(state.launch_exited(), state.has_open_windows()) {
         let reason = match &result {
             Ok(()) => "server connection closed".to_string(),
             Err(error) => format!("server connection closed: {error:#}"),
@@ -523,6 +526,14 @@ async fn run_network(
         state.set_connection_closed(reason);
     }
     result
+}
+
+/// 网络循环结束时是否要把“连接已断”通知给 UI。
+///
+/// 只要还有窗口就必须通知，否则 UI 会停在最后一帧；只有 launch 已退出且
+/// 没有窗口时才属于正常收尾。
+fn should_report_disconnect(launch_exited: bool, has_open_windows: bool) -> bool {
+    has_open_windows || !launch_exited
 }
 
 /// TCP 连接 + 本地控制 socket 的常驻逻辑。
@@ -643,9 +654,6 @@ async fn run_network_loop(
         result = reader_task => { result??; }
         result = writer_task => { result??; }
         result = control_task => { result??; }
-        _ = state.wait_launch_exited(), if launch => {
-            tracing::info!(code = state.launch_code(), "client launch process exited");
-        }
     }
     if let Some(path) = &control_path {
         let _ = std::fs::remove_file(path);
@@ -1573,6 +1581,17 @@ mod control_path_tests {
         let cli =
             Cli::try_parse_from(["litway-client", "run", "--connect", "127.0.0.1:1"]).unwrap();
         assert_eq!(cli.control, None);
+    }
+
+    #[test]
+    fn disconnect_is_reported_while_windows_remain() {
+        // launcher 先退出（code/browser）但窗口仍在：断连必须通知 UI。
+        assert!(should_report_disconnect(true, true));
+        // launch 仍在运行：无论是否有窗口都要通知。
+        assert!(should_report_disconnect(false, true));
+        assert!(should_report_disconnect(false, false));
+        // launch 已退出且窗口全关：正常收尾。
+        assert!(!should_report_disconnect(true, false));
     }
 
     #[test]

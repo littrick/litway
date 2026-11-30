@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::bail;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use litway_client::control::{self, ControlContext};
 use litway_protocol::{
@@ -29,17 +29,104 @@ use windows::Win32::System::Console::{
 #[command(
     name = "litway-client",
     version,
-    about = "Frame client + local screenshot control",
-    subcommand_precedence_over_arg = true
+    about = "Frame client + local control",
+    subcommand_precedence_over_arg = true,
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Local control socket. Omit to disable; pass without a value (or empty)
-    /// to use $XDG_RUNTIME_DIR/litway-client.sock; pass a path to override.
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "__default__", value_name = "PATH")]
-    control: Option<PathBuf>,
+    /// 不写子命令时默认执行的 run 参数。
+    #[command(flatten)]
+    run: RunArgs,
 
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+
+    /// 本地 control socket；`run` 下不传则不创建。
+    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "__default__", value_name = "PATH")]
+    control: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+struct RunArgs {
+    /// 连接地址：`IP:PORT`，或 `unix:/path/to/client.sock`（run 必填）。
+    #[arg(long, help_heading = "连接")]
+    connect: Option<String>,
+
+    #[arg(long, help_heading = "连接")]
+    token: Option<String>,
+
+    /// 本 client session 的帧率上限；0 表示沿用 server 默认。
+    #[arg(long, default_value_t = 0, help_heading = "会话输出")]
+    fps: u16,
+
+    /// 显式请求 APP 输出宽度（最高优先级）。
+    #[arg(long, help_heading = "会话输出")]
+    width: Option<u32>,
+
+    /// 显式请求 APP 输出高度（最高优先级）。
+    #[arg(long, help_heading = "会话输出")]
+    height: Option<u32>,
+
+    /// 视频编码：auto 按传输决定（unix raw / TCP H.264）。
+    #[arg(long, value_enum, default_value = "auto", help_heading = "会话输出")]
+    codec: CodecMode,
+
+    /// 不发送 Launch，只观察 server 上已有的 app。
+    #[arg(long, help_heading = "启动")]
+    no_launch: bool,
+
+    /// 不显示 GUI 窗口（截图/调试）。
+    #[arg(long, help_heading = "窗口 UI")]
+    no_gui: bool,
+
+    /// 显示 client 自绘标题栏/菜单栏。
+    #[arg(long, help_heading = "窗口 UI")]
+    titlebar: bool,
+
+    /// 在窗口左上角显示调试 HUD。
+    #[arg(long, help_heading = "窗口 UI")]
+    hud: bool,
+
+    /// 音频推流：auto 在本机连接时关闭，远端时开启。
+    #[arg(long, value_enum, default_value = "auto", help_heading = "音频")]
+    audio: AudioMode,
+
+    /// 在 server 沙盒内启动的命令；放在 `--` 之后；省略则启动默认 shell。
+    #[arg(last = true, num_args = 0.., help_heading = "启动")]
+    command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CodecMode {
+    /// 按传输决定（unix socket raw，TCP H.264）。
+    Auto,
+    /// 不编码，直接发原始像素。
+    Raw,
+    /// H.264 编码。
+    H264,
+}
+
+/// app / window 二选一的目标。
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+struct Target {
+    /// 按 app_id 选择。
+    #[arg(long, value_name = "APP", help_heading = "目标")]
+    app: Option<String>,
+
+    /// 按窗口 id 选择。
+    #[arg(long, value_name = "WINDOW", help_heading = "目标")]
+    window: Option<u64>,
+}
+
+impl Target {
+    fn ctl_target(&self) -> CtlTarget {
+        match (&self.app, self.window) {
+            (Some(app), None) => CtlTarget::App(app.clone()),
+            (None, Some(window)) => CtlTarget::Window(window),
+            _ => unreachable!("clap 保证 --app / --window 二选一"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -54,66 +141,30 @@ enum AudioMode {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Connect to a litway-server and keep the latest frame per app.
-    Run {
-        /// 连接地址：`IP:PORT`，或 `unix:/path/to/client.sock`（同机连接）。
+    /// 显式 run（可省略；不写子命令时默认执行）。
+    #[command(hide = true)]
+    Run(RunArgs),
+
+    /// 列出 app；`--windows` 同时列出窗口 id。
+    List {
         #[arg(long)]
-        connect: String,
-
-        #[arg(long)]
-        token: Option<String>,
-
-        /// 关闭 GUI，使用 headless 模式（容器/截图/调试）。
-        #[arg(long)]
-        headless: bool,
-
-        /// 不发送 Launch；只观察 server 上已有的 app（回归/调试模式）。
-        #[arg(long)]
-        no_launch: bool,
-
-        /// 显示 client 自绘标题栏/菜单栏。默认不显示；APP 没有自带菜单时加上。
-        #[arg(long)]
-        titlebar: bool,
-
-        /// 在窗口左上角显示调试 HUD（渲染/编码/网络/解码指标），默认关闭。
-        #[arg(long)]
-        hud: bool,
-
-        /// 音频推流：auto 在连接远端 server 时开启，本机连接关闭。
-        #[arg(long, value_enum, default_value = "auto")]
-        audio: AudioMode,
-
-        /// 本 client session 的帧率上限；0 表示沿用 server 默认。
-        #[arg(long, default_value_t = 0)]
-        fps: u16,
-
-        /// 显式请求 APP 输出宽度（最高优先级，覆盖 server 上限）。
-        #[arg(long)]
-        width: Option<u32>,
-
-        /// 显式请求 APP 输出高度（最高优先级，覆盖 server 上限）。
-        #[arg(long)]
-        height: Option<u32>,
-
-        /// 是否请求 server 编码本会话：缺省按传输决定（unix socket 不编码，
-        /// TCP 编码）；显式 `--encode false/true` 覆盖默认。
-        #[arg(long, value_name = "true|false")]
-        encode: Option<bool>,
-
-        /// 在 server 沙盒内启动的命令；放在 `--` 之后。
-        #[arg(last = true, num_args = 0..)]
-        command: Vec<String>,
+        windows: bool,
     },
 
-    /// List known applications.
-    List,
-
-    /// Show the latest traffic snapshot pushed by the server.
+    /// 打印流量与指标快照。
     Traffic,
 
-    /// Configure a single window's size/fps.
-    ConfigureWindow {
-        window: u64,
+    /// 截图到 PNG：`--app <APP>` 或 `--window <ID>`。
+    Screenshot {
+        #[command(flatten)]
+        target: Target,
+        out: PathBuf,
+    },
+
+    /// 调整尺寸/帧率：`--app <APP>` 或 `--window <ID>`。
+    Configure {
+        #[command(flatten)]
+        target: Target,
         #[arg(long)]
         width: u32,
         #[arg(long)]
@@ -122,11 +173,25 @@ enum Command {
         fps: u16,
     },
 
-    /// Ask the remote APP to close a window (testing/remote control).
-    CloseWindow { window: u64 },
+    /// 请求远端 APP 关闭窗口。
+    Close {
+        #[arg(long)]
+        window: u64,
+    },
 
-    /// Inject a keyboard event into a window (testing/remote control).
-    Key {
+    /// 设置窗口最大化/全屏（调试/远程控制）。
+    State {
+        #[arg(long)]
+        window: u64,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        maximized: bool,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        fullscreen: bool,
+    },
+
+    /// 注入键盘事件（调试/远程控制）。
+    InjectKey {
+        #[arg(long)]
         window: u64,
         #[arg(long)]
         keycode: u32,
@@ -136,29 +201,9 @@ enum Command {
         modifiers: u32,
     },
 
-    /// Set a window's maximized/fullscreen state (testing/remote control).
-    WindowState {
-        window: u64,
-        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
-        maximized: bool,
-        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
-        fullscreen: bool,
-    },
-
-    /// Simulate a local clipboard change (testing/remote control).
-    ClipboardSet { text: String },
-
-    /// Inject a pointer move into a window (testing/remote control, e.g. hover).
-    PointerMove {
-        window: u64,
+    /// 注入鼠标按键（调试/远程控制）。
+    InjectPointer {
         #[arg(long)]
-        x: f32,
-        #[arg(long)]
-        y: f32,
-    },
-
-    /// Inject a pointer press/release into a window (testing/remote control).
-    Pointer {
         window: u64,
         #[arg(long)]
         x: f32,
@@ -170,11 +215,26 @@ enum Command {
         pressed: bool,
     },
 
-    /// Inject an IME commit string into a window (testing/remote control).
-    ImeCommit { window: u64, text: String },
+    /// 注入鼠标移动（调试/远程控制，用于 hover）。
+    InjectMove {
+        #[arg(long)]
+        window: u64,
+        #[arg(long)]
+        x: f32,
+        #[arg(long)]
+        y: f32,
+    },
 
-    /// Inject an IME preedit string into a window (testing/remote control).
-    ImePreedit {
+    /// 注入 IME 上屏文本（调试/远程控制）。
+    InjectImeCommit {
+        #[arg(long)]
+        window: u64,
+        text: String,
+    },
+
+    /// 注入 IME 预编辑文本（调试/远程控制）。
+    InjectImePreedit {
+        #[arg(long)]
         window: u64,
         text: String,
         #[arg(long, default_value_t = 0)]
@@ -183,22 +243,17 @@ enum Command {
         cursor_end: i32,
     },
 
-    /// Write the latest frame of one app as PNG.
-    Screenshot { app: String, out: PathBuf },
-
-    /// Suggest a size/fps for an app.
-    Configure {
-        app: String,
-
-        #[arg(long)]
-        width: u32,
-
-        #[arg(long)]
-        height: u32,
-
-        #[arg(long)]
-        fps: u16,
+    /// 剪贴板控制。
+    Clipboard {
+        #[command(subcommand)]
+        command: ClipboardCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClipboardCommand {
+    /// 模拟本地剪贴板文本变化。
+    Set { text: String },
 }
 
 fn default_control_path() -> PathBuf {
@@ -297,39 +352,51 @@ fn print_metrics(metrics: &Metrics) {
     }
 }
 
+fn print_list(
+    apps: &[litway_protocol::AppSummary],
+    windows: &[litway_protocol::WindowSummary],
+    show_windows: bool,
+) {
+    println!("ID  APP_ID  TITLE            SIZE      FPS  FRAME  SERIAL");
+    for app in apps {
+        println!(
+            "{:<3} {:<7} {:<16} {:<9} {:<4} {:<6} {}",
+            app.app,
+            app.app_id.as_deref().unwrap_or("-"),
+            app.title.as_deref().unwrap_or("-"),
+            format!("{}x{}", app.width, app.height),
+            app.fps,
+            if app.has_frame { "yes" } else { "no" },
+            app.last_serial,
+        );
+    }
+    if show_windows {
+        println!();
+        if windows.is_empty() {
+            println!("(no windows)");
+        } else {
+            println!("WINDOW APP APP_ID  TITLE            SIZE      FPS  SERIAL  KIND");
+            for window in windows {
+                println!(
+                    "{:<6} {:<3} {:<7} {:<16} {:<9} {:<4} {:<7} {:?}",
+                    window.window,
+                    window.app,
+                    window.app_id.as_deref().unwrap_or("-"),
+                    window.title.as_deref().unwrap_or("-"),
+                    format!("{}x{}", window.width, window.height),
+                    window.fps,
+                    window.serial,
+                    window.kind,
+                );
+            }
+        }
+    }
+}
+
 fn print_res(res: CtlRes) -> anyhow::Result<()> {
     match res {
         CtlRes::List { apps, windows } => {
-            println!("ID  APP_ID  TITLE            SIZE      FPS  FRAME  SERIAL");
-            for app in apps {
-                println!(
-                    "{:<3} {:<7} {:<16} {:<9} {:<4} {:<6} {}",
-                    app.app,
-                    app.app_id.as_deref().unwrap_or("-"),
-                    app.title.as_deref().unwrap_or("-"),
-                    format!("{}x{}", app.width, app.height),
-                    app.fps,
-                    if app.has_frame { "yes" } else { "no" },
-                    app.last_serial,
-                );
-            }
-            if !windows.is_empty() {
-                println!();
-                println!("WINDOW APP APP_ID  TITLE            SIZE      FPS  SERIAL  KIND");
-                for window in windows {
-                    println!(
-                        "{:<6} {:<3} {:<7} {:<16} {:<9} {:<4} {:<7} {:?}",
-                        window.window,
-                        window.app,
-                        window.app_id.as_deref().unwrap_or("-"),
-                        window.title.as_deref().unwrap_or("-"),
-                        format!("{}x{}", window.width, window.height),
-                        window.fps,
-                        window.serial,
-                        window.kind,
-                    );
-                }
-            }
+            print_list(&apps, &windows, !windows.is_empty());
         }
         CtlRes::Traffic(traffic) => {
             println!(
@@ -1289,150 +1356,137 @@ fn should_use_software_vulkan(configured: bool, has_dri: bool, has_icd: bool) ->
     !configured && !has_dri && has_icd
 }
 
+/// 建立并运行一个 client session（默认子命令）。
+async fn run_session(args: RunArgs, control_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let Some(connect) = args.connect.clone() else {
+        bail!("--connect is required for run (e.g. --connect 127.0.0.1:7878)");
+    };
+    let gui = !args.no_gui;
+    // 客户端显式配置：优先级最高，server 不再套用默认上限。
+    let request = litway_client::net::SessionRequest {
+        encode: match args.codec {
+            CodecMode::Auto => None,
+            CodecMode::Raw => Some(false),
+            CodecMode::H264 => Some(true),
+        },
+        width: args.width,
+        height: args.height,
+        fps: (args.fps > 0).then_some(args.fps),
+    };
+    tracing::info!(
+        %connect,
+        token = args.token.is_some(),
+        gui,
+        titlebar = args.titlebar,
+        hud = args.hud,
+        audio = ?args.audio,
+        fps = args.fps,
+        width = ?args.width,
+        height = ?args.height,
+        codec = ?args.codec,
+        command = ?args.command,
+        control = ?control_path,
+        "litway-client run"
+    );
+
+    if gui {
+        let state = Arc::new(litway_client::store::ClientState::new());
+        spawn_network_thread(
+            connect,
+            args.token.clone(),
+            control_path.clone(),
+            state.clone(),
+            args.command.clone(),
+            !args.no_launch,
+            args.audio,
+            args.fps,
+            request,
+        )?;
+        return litway_client::ui::run(state, !args.no_launch, args.titlebar, args.hud);
+    }
+
+    let state = Arc::new(litway_client::store::ClientState::new());
+    run_network(
+        &connect,
+        args.token,
+        control_path,
+        state,
+        args.command,
+        !args.no_launch,
+        args.audio,
+        args.fps,
+        request,
+    )
+    .await
+}
+
 async fn async_main() -> anyhow::Result<()> {
     init_logging();
     let cli = Cli::parse();
     let run_control = run_control_path(&cli.control);
     let query_control = query_control_path(&cli.control);
 
-    match &cli.command {
-        Command::Run {
-            connect,
-            token,
-            headless,
-            no_launch,
-            titlebar,
-            hud,
-            audio,
-            fps,
-            width,
-            height,
-            encode,
-            command,
-        } => {
-            let gui = !*headless;
-            // 客户端显式配置：优先级最高，server 不再套用默认上限。
-            let request = litway_client::net::SessionRequest {
-                encode: *encode,
-                width: *width,
-                height: *height,
-                fps: (*fps > 0).then_some(*fps),
-            };
-            tracing::info!(
-                connect = %connect,
-                token = token.is_some(),
-                gui,
-                titlebar = *titlebar,
-                hud = *hud,
-                audio = ?audio,
-                fps = *fps,
-                width = ?width,
-                height = ?height,
-                encode = ?encode,
-                command = ?command,
-                control = ?run_control,
-                "litway-client run"
-            );
-
-            if gui {
-                let state = Arc::new(litway_client::store::ClientState::new());
-                spawn_network_thread(
-                    connect.clone(),
-                    token.clone(),
-                    run_control.clone(),
-                    state.clone(),
-                    command.clone(),
-                    !*no_launch,
-                    *audio,
-                    *fps,
-                    request,
-                )?;
-                return litway_client::ui::run(state, !*no_launch, *titlebar, *hud);
+    match cli.command {
+        None => return run_session(cli.run, run_control).await,
+        Some(Command::Run(run)) => return run_session(run, run_control).await,
+        Some(Command::List { windows: show_windows }) => {
+            let res =
+                control::request(&query_control, CtlReq::List { windows: show_windows }).await?;
+            if let CtlRes::List { apps, windows } = &res {
+                print_list(apps, windows, show_windows);
+            } else {
+                print_res(res)?;
             }
-
-            let state = Arc::new(litway_client::store::ClientState::new());
-            run_network(
-                connect,
-                token.clone(),
-                run_control.clone(),
-                state,
-                command.clone(),
-                !*no_launch,
-                *audio,
-                *fps,
-                request,
-            )
-            .await?;
         }
-        Command::List => {
-            let res = control::request(&query_control, CtlReq::List { windows: false }).await?;
-            print_res(res)?;
-        }
-        Command::Traffic => {
+        Some(Command::Traffic) => {
             let res = control::request(&query_control, CtlReq::Traffic).await?;
             print_res(res)?;
             // traffic 同时给出 session/app/window 详细指标。
             let res = control::request(&query_control, CtlReq::Metrics).await?;
             print_res(res)?;
         }
-        Command::ConfigureWindow {
-            window,
-            width,
-            height,
-            fps,
-        } => {
-            let res = control::request(
-                &query_control,
-                CtlReq::Configure {
-                    target: CtlTarget::Window(*window),
-                    width: *width,
-                    height: *height,
-                    fps: *fps,
-                },
-            )
-            .await?;
-            print_res(res)?;
-        }
-        Command::CloseWindow { window } => {
+        Some(Command::Close { window }) => {
             let res =
-                control::request(&query_control, CtlReq::CloseWindow { window: *window }).await?;
+                control::request(&query_control, CtlReq::CloseWindow { window }).await?;
             print_res(res)?;
         }
-        Command::Key {
+        Some(Command::InjectKey {
             window,
             keycode,
             pressed,
             modifiers,
-        } => {
+        }) => {
             let res = control::request(
                 &query_control,
                 CtlReq::Key {
-                    window: *window,
-                    keycode: *keycode,
-                    pressed: *pressed,
-                    modifiers: *modifiers,
+                    window,
+                    keycode,
+                    pressed,
+                    modifiers,
                 },
             )
             .await?;
             print_res(res)?;
         }
-        Command::WindowState {
+        Some(Command::State {
             window,
             maximized,
             fullscreen,
-        } => {
+        }) => {
             let res = control::request(
                 &query_control,
                 CtlReq::SetWindowState {
-                    window: *window,
-                    maximized: *maximized,
-                    fullscreen: *fullscreen,
+                    window,
+                    maximized,
+                    fullscreen,
                 },
             )
             .await?;
             print_res(res)?;
         }
-        Command::ClipboardSet { text } => {
+        Some(Command::Clipboard {
+            command: ClipboardCommand::Set { text },
+        }) => {
             let res = control::request(
                 &query_control,
                 CtlReq::ClipboardSet {
@@ -1443,91 +1497,84 @@ async fn async_main() -> anyhow::Result<()> {
             .await?;
             print_res(res)?;
         }
-        Command::PointerMove { window, x, y } => {
+        Some(Command::InjectMove { window, x, y }) => {
             let res = control::request(
                 &query_control,
-                CtlReq::PointerMotion {
-                    window: *window,
-                    x: *x,
-                    y: *y,
-                },
+                CtlReq::PointerMotion { window, x, y },
             )
             .await?;
             print_res(res)?;
         }
-        Command::Pointer {
+        Some(Command::InjectPointer {
             window,
             x,
             y,
             button,
             pressed,
-        } => {
+        }) => {
             let res = control::request(
                 &query_control,
                 CtlReq::Pointer {
-                    window: *window,
-                    x: *x,
-                    y: *y,
-                    button: *button,
-                    pressed: *pressed,
+                    window,
+                    x,
+                    y,
+                    button,
+                    pressed,
                 },
             )
             .await?;
             print_res(res)?;
         }
-        Command::ImeCommit { window, text } => {
+        Some(Command::InjectImeCommit { window, text }) => {
             let res = control::request(
                 &query_control,
-                CtlReq::ImeCommit {
-                    window: *window,
-                    text: text.clone(),
-                },
+                CtlReq::ImeCommit { window, text },
             )
             .await?;
             print_res(res)?;
         }
-        Command::ImePreedit {
+        Some(Command::InjectImePreedit {
             window,
             text,
             cursor_begin,
             cursor_end,
-        } => {
+        }) => {
             let res = control::request(
                 &query_control,
                 CtlReq::ImePreedit {
-                    window: *window,
-                    text: text.clone(),
-                    cursor_begin: *cursor_begin,
-                    cursor_end: *cursor_end,
+                    window,
+                    text,
+                    cursor_begin,
+                    cursor_end,
                 },
             )
             .await?;
             print_res(res)?;
         }
-        Command::Screenshot { app, out } => {
+        Some(Command::Screenshot { target, out }) => {
             let res = control::request(
                 &query_control,
                 CtlReq::Screenshot {
-                    target: CtlTarget::App(app.clone()),
+                    target: target.ctl_target(),
                     path: out.to_string_lossy().into_owned(),
                 },
             )
             .await?;
             print_res(res)?;
         }
-        Command::Configure {
-            app,
+        Some(Command::Configure {
+            target,
             width,
             height,
             fps,
-        } => {
+        }) => {
             let res = control::request(
                 &query_control,
                 CtlReq::Configure {
-                    target: CtlTarget::App(app.clone()),
-                    width: *width,
-                    height: *height,
-                    fps: *fps,
+                    target: target.ctl_target(),
+                    width,
+                    height,
+                    fps,
                 },
             )
             .await?;
@@ -1665,24 +1712,121 @@ mod control_path_tests {
     #[test]
     fn hud_defaults_off_and_parses_flag() {
         let cli =
+            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1"]).unwrap();
+        assert!(!cli.run.hud, "HUD 默认关闭");
+
+        let cli =
+            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1", "--hud"]).unwrap();
+        assert!(cli.run.hud, "--hud 应开启 HUD");
+    }
+
+    #[test]
+    fn default_without_subcommand_is_run() {
+        let cli = Cli::try_parse_from([
+            "litway-client",
+            "--connect",
+            "127.0.0.1:1",
+            "--no-gui",
+            "--codec",
+            "raw",
+            "--",
+            "code",
+        ])
+        .unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.run.connect.as_deref(), Some("127.0.0.1:1"));
+        assert!(cli.run.no_gui);
+        assert_eq!(cli.run.codec, CodecMode::Raw);
+        assert_eq!(cli.run.command, vec!["code".to_string()]);
+    }
+
+    #[test]
+    fn explicit_run_alias_still_parses() {
+        let cli =
             Cli::try_parse_from(["litway-client", "run", "--connect", "127.0.0.1:1"]).unwrap();
-        let Command::Run { hud, .. } = cli.command else {
-            unreachable!("run subcommand")
-        };
-        assert!(!hud, "HUD 默认关闭");
+        assert!(matches!(cli.command, Some(Command::Run(_))));
+    }
+
+    #[test]
+    fn control_subcommands_parse_targets() {
+        let cli = Cli::try_parse_from(["litway-client", "list", "--windows"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::List { windows: true })
+        ));
+
+        let cli =
+            Cli::try_parse_from(["litway-client", "screenshot", "--window", "5", "out.png"])
+                .unwrap();
+        match cli.command {
+            Some(Command::Screenshot { target, out }) => {
+                assert_eq!(target.window, Some(5));
+                assert_eq!(out, PathBuf::from("out.png"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let cli = Cli::try_parse_from([
             "litway-client",
-            "run",
-            "--hud",
-            "--connect",
-            "127.0.0.1:1",
+            "configure",
+            "--app",
+            "demo",
+            "--width",
+            "10",
+            "--height",
+            "20",
+            "--fps",
+            "30",
         ])
         .unwrap();
-        let Command::Run { hud, .. } = cli.command else {
-            unreachable!("run subcommand")
-        };
-        assert!(hud, "--hud 应开启 HUD");
+        match cli.command {
+            Some(Command::Configure { target, width, .. }) => {
+                assert_eq!(target.app.as_deref(), Some("demo"));
+                assert_eq!(width, 10);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn app_and_window_are_mutually_exclusive() {
+        assert!(Cli::try_parse_from(["litway-client", "screenshot", "out.png"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "litway-client",
+                "screenshot",
+                "--app",
+                "a",
+                "--window",
+                "1",
+                "out.png",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn old_command_names_are_removed() {
+        assert!(
+            Cli::try_parse_from([
+                "litway-client",
+                "configure-window",
+                "1",
+                "--width",
+                "1",
+                "--height",
+                "1",
+                "--fps",
+                "30",
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["litway-client", "close-window", "1"]).is_err());
+    }
+
+    #[test]
+    fn run_args_conflict_with_subcommand() {
+        assert!(Cli::try_parse_from(["litway-client", "--connect", "x", "list"]).is_err());
     }
 }
 

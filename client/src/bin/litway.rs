@@ -4,7 +4,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 
 use litway_client::control::{self, ControlContext};
@@ -45,6 +45,14 @@ struct Cli {
     /// 覆盖 monitor endpoint 路径（隐含启用）。
     #[arg(long, global = true, value_name = "PATH", help_heading = "监控")]
     monitor_path: Option<PathBuf>,
+
+    /// ssh 可执行文件；默认取 LITWAY_SSH 或 PATH 中的 ssh。
+    #[arg(long, value_name = "PATH", help_heading = "SSH")]
+    ssh: Option<String>,
+
+    /// 远端 litwayd 路径/命令（ssh 模式），默认 `litwayd`。
+    #[arg(long, default_value = "litwayd", value_name = "PATH", help_heading = "SSH")]
+    ssh_litwayd: String,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -127,6 +135,164 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+}
+
+/// 连接目标：TCP 地址，或通过 ssh stdio 隧道。
+#[derive(Debug, Clone)]
+enum Endpoint {
+    Tcp(String),
+    Ssh(SshSpec),
+}
+
+#[derive(Debug, Clone)]
+struct SshSpec {
+    ssh: String,
+    args: Vec<String>,
+}
+
+impl Endpoint {
+    fn is_loopback(&self) -> bool {
+        match self {
+            Endpoint::Tcp(addr) => is_loopback_connect(addr),
+            Endpoint::Ssh(_) => false,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Endpoint::Tcp(addr) => addr.clone(),
+            Endpoint::Ssh(spec) => format!("{} {}", spec.ssh, spec.args.join(" ")),
+        }
+    }
+}
+
+/// ssh 可执行文件：`--ssh` > `LITWAY_SSH` > PATH 中的 `ssh`。
+fn ssh_binary(explicit: Option<&str>) -> String {
+    if let Some(path) = explicit {
+        return path.to_string();
+    }
+    if let Ok(path) = std::env::var("LITWAY_SSH")
+        && !path.is_empty()
+    {
+        return path;
+    }
+    "ssh".to_string()
+}
+
+/// 构造 ssh 参数：`-T <user args...> <remote> --stdio`。
+///
+/// destination 必须是最后一个用户参数；`-t`/`-W`/`-N`/`-f` 会破坏
+/// stdio 语义，直接拒绝。
+fn ssh_args(user: &[String], remote_litwayd: &str) -> anyhow::Result<Vec<String>> {
+    if user.is_empty() {
+        bail!("ssh 参数不能为空（需要 ... [选项] user@host）");
+    }
+
+    let mut destination = None;
+    let mut index = 0;
+    while index < user.len() {
+        let arg = &user[index];
+        if arg == "--" {
+            index += 1;
+            if index < user.len() {
+                destination = Some(index);
+            }
+            break;
+        }
+        if arg.starts_with('-') {
+            for rejected in ["-t", "-W", "-N", "-f"] {
+                if arg == rejected {
+                    bail!("ssh 参数 {rejected} 与 stdio 模式不兼容");
+                }
+            }
+            index += if ssh_option_takes_value(arg) { 2 } else { 1 };
+        } else {
+            destination = Some(index);
+            index += 1;
+        }
+    }
+
+    let Some(destination) = destination else {
+        bail!("ssh 参数缺少 destination（user@host）");
+    };
+    if destination + 1 != user.len() {
+        bail!("ssh destination 必须是最后一个参数（选项请放在它之前）");
+    }
+
+    let mut args = Vec::with_capacity(user.len() + 3);
+    args.push("-T".to_string());
+    args.extend_from_slice(user);
+    args.push(remote_litwayd.to_string());
+    args.push("--stdio".to_string());
+    Ok(args)
+}
+
+/// ssh 里需要取下一个 token 作为值的短选项。
+fn ssh_option_takes_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-B" | "-b"
+            | "-c"
+            | "-D"
+            | "-E"
+            | "-e"
+            | "-F"
+            | "-I"
+            | "-i"
+            | "-J"
+            | "-L"
+            | "-l"
+            | "-m"
+            | "-O"
+            | "-o"
+            | "-p"
+            | "-Q"
+            | "-R"
+            | "-S"
+            | "-W"
+            | "-w"
+    )
+}
+
+/// 拉起 ssh 子进程；stdout/stdin 作为协议通道，stderr 继承给用户。
+fn spawn_ssh(spec: &SshSpec) -> anyhow::Result<tokio::process::Child> {
+    use std::process::Stdio;
+
+    let configure = |command: &mut tokio::process::Command| {
+        command
+            .args(&spec.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+    };
+
+    let mut command = tokio::process::Command::new(&spec.ssh);
+    configure(&mut command);
+
+    match command.spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            if spec.ssh == "ssh"
+                && let Ok(root) = std::env::var("SystemRoot")
+            {
+                let fallback = format!(r"{root}\System32\OpenSSH\ssh.exe");
+                if std::path::Path::new(&fallback).exists() {
+                    return tokio::process::Command::new(fallback)
+                        .args(&spec.args)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::inherit())
+                        .kill_on_drop(true)
+                        .spawn()
+                        .with_context(|| "failed to spawn ssh");
+                }
+            }
+            Err(error).with_context(|| format!("failed to spawn {}", spec.ssh))
+        }
+        Err(error) => Err(error).with_context(|| format!("failed to spawn {}", spec.ssh)),
+    }
 }
 
 /// 初始化 tracing；重复调用安全。
@@ -329,7 +495,7 @@ fn log_filter_spec(raw: &str) -> String {
 /// 网络循环包装：连接意外结束时通知 GUI 主循环。
 #[allow(clippy::too_many_arguments)]
 async fn run_network(
-    connect: &str,
+    endpoint: &Endpoint,
     token: Option<String>,
     control_path: Option<PathBuf>,
     state: Arc<litway_client::store::ClientState>,
@@ -340,7 +506,7 @@ async fn run_network(
     request: litway_client::net::SessionRequest,
 ) -> anyhow::Result<()> {
     let result = run_network_loop(
-        connect,
+        endpoint,
         token,
         control_path,
         state.clone(),
@@ -373,10 +539,10 @@ fn should_report_disconnect(launch_exited: bool, has_open_windows: bool) -> bool
     has_open_windows || !launch_exited
 }
 
-/// TCP 连接 + 本地控制 socket 的常驻逻辑。
+/// 网络连接 + 本地控制 socket 的常驻逻辑。
 #[allow(clippy::too_many_arguments)]
 async fn run_network_loop(
-    connect: &str,
+    endpoint: &Endpoint,
     token: Option<String>,
     control_path: Option<PathBuf>,
     state: Arc<litway_client::store::ClientState>,
@@ -391,7 +557,13 @@ async fn run_network_loop(
     }
     state.set_fps_cap(fps);
     state.set_process_path(command.first().cloned());
-    let stream = litway_client::net::connect(connect, token, request).await?;
+    let stream = match endpoint {
+        Endpoint::Tcp(addr) => litway_client::net::connect(addr, token, request).await?,
+        Endpoint::Ssh(spec) => {
+            let child = spawn_ssh(spec)?;
+            litway_client::net::connect_stdio(child, token, request).await?
+        }
+    };
 
     // 交互式终端才启用 PTY；管道/重定向/--no-launch 保持原样。
     let terminal = if launch { RawTerminal::enable() } else { None };
@@ -409,7 +581,7 @@ async fn run_network_loop(
     let audio_enabled = match audio {
         AudioMode::On => true,
         AudioMode::Off => false,
-        AudioMode::Auto => !is_loopback_connect(connect),
+        AudioMode::Auto => !endpoint.is_loopback(),
     };
     if audio_enabled {
         if let Some(audio_tx) = litway_client::audio::spawn_player().await {
@@ -973,7 +1145,7 @@ fn special_key(virtual_key: u16, shift: bool, alt: bool, ctrl: bool) -> Option<S
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_network_thread(
-    connect: String,
+    endpoint: Endpoint,
     token: Option<String>,
     control_path: Option<PathBuf>,
     state: Arc<litway_client::store::ClientState>,
@@ -997,7 +1169,7 @@ fn spawn_network_thread(
                 }
             };
             if let Err(error) = runtime.block_on(run_network(
-                &connect,
+                &endpoint,
                 token,
                 control_path,
                 state,
@@ -1060,7 +1232,7 @@ fn should_use_software_vulkan(configured: bool, has_dri: bool, has_icd: bool) ->
 
 /// 建立并运行一个 client session。
 async fn run_session(
-    connect: String,
+    endpoint: Endpoint,
     args: RunArgs,
     command: Vec<String>,
     control_path: Option<PathBuf>,
@@ -1078,7 +1250,7 @@ async fn run_session(
         fps: (args.fps > 0).then_some(args.fps),
     };
     tracing::info!(
-        %connect,
+        connect = %endpoint.describe(),
         token = args.token.is_some(),
         gui,
         titlebar = args.titlebar,
@@ -1096,7 +1268,7 @@ async fn run_session(
     if gui {
         let state = Arc::new(litway_client::store::ClientState::new());
         spawn_network_thread(
-            connect,
+            endpoint.clone(),
             args.token.clone(),
             control_path.clone(),
             state.clone(),
@@ -1111,7 +1283,7 @@ async fn run_session(
 
     let state = Arc::new(litway_client::store::ClientState::new());
     run_network(
-        &connect,
+        &endpoint,
         args.token,
         control_path,
         state,
@@ -1131,12 +1303,15 @@ async fn async_main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Tcp { addr, command } => {
-            run_session(addr, cli.run, command, run_monitor).await
+            run_session(Endpoint::Tcp(addr), cli.run, command, run_monitor).await
         }
         Command::Ssh { args } => {
-            // ssh 隧道尚未实现：先接收参数并原样报告，不建立任何连接。
-            eprintln!("litway: ssh transport 尚未实现；ssh 参数: {args:?}");
-            Ok(())
+            let spec = SshSpec {
+                ssh: ssh_binary(cli.ssh.as_deref()),
+                args: ssh_args(&args, &cli.ssh_litwayd)?,
+            };
+            // ssh 模式的启动命令由远端 shell 决定；litwayd 默认启动 shell。
+            run_session(Endpoint::Ssh(spec), cli.run, Vec::new(), run_monitor).await
         }
     }
 }
@@ -1406,6 +1581,67 @@ mod cli_tests {
                 "removed command should be rejected: {args:?}"
             );
         }
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn ssh_args_appends_remote_and_stdio() {
+        assert_eq!(
+            ssh_args(&strings(&["user@host"]), "litwayd").unwrap(),
+            strings(&["-T", "user@host", "litwayd", "--stdio"])
+        );
+        assert_eq!(
+            ssh_args(&strings(&["-p", "2222", "user@host"]), "/opt/litwayd").unwrap(),
+            strings(&["-T", "-p", "2222", "user@host", "/opt/litwayd", "--stdio"])
+        );
+        // -o 的值不能被当成 destination。
+        assert_eq!(
+            ssh_args(
+                &strings(&["-o", "ServerAliveInterval=15", "user@host"]),
+                "litwayd"
+            )
+            .unwrap(),
+            strings(&[
+                "-T",
+                "-o",
+                "ServerAliveInterval=15",
+                "user@host",
+                "litwayd",
+                "--stdio",
+            ])
+        );
+    }
+
+    #[test]
+    fn ssh_args_rejects_bad_shapes() {
+        assert!(ssh_args(&[], "litwayd").is_err(), "空参数");
+        assert!(
+            ssh_args(&strings(&["-p", "22"]), "litwayd").is_err(),
+            "缺少 destination"
+        );
+        assert!(
+            ssh_args(&strings(&["user@host", "-p", "22"]), "litwayd").is_err(),
+            "destination 必须是最后一个参数"
+        );
+        for rejected in [
+            vec!["-t", "user@host"],
+            vec!["-W", "127.0.0.1:7878", "user@host"],
+            vec!["-N", "user@host"],
+            vec!["-f", "user@host"],
+        ] {
+            assert!(
+                ssh_args(&strings(&rejected), "litwayd").is_err(),
+                "不兼容 ssh 选项: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_ssh_binary_wins() {
+        assert_eq!(ssh_binary(Some("/usr/bin/ssh")), "/usr/bin/ssh");
     }
 }
 

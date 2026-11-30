@@ -249,6 +249,11 @@ where
     let mut audio_decoder: Option<litway_protocol::opus::OpusDecoder> = None;
     let mut audio_chunks = 0u64;
     let mut last_audio = std::time::Instant::now();
+    // 解码队列满时逐帧告警会刷屏；首次立即打，之后最多每秒汇总一次。
+    #[cfg(not(target_env = "musl"))]
+    let mut decode_drop_logged_at: Option<std::time::Instant> = None;
+    #[cfg(not(target_env = "musl"))]
+    let mut decode_drops_since_log: u64 = 0;
     // (window, serial) -> client 收到帧的 UNIX epoch ns，用于 FrameSent 网络耗时。
     let mut frame_recv: std::collections::HashMap<(u64, u64), u64> =
         std::collections::HashMap::new();
@@ -542,7 +547,20 @@ where
                             if let Some(slot) = state.window(window) {
                                 slot.record_decode_queue_drop();
                             }
-                            tracing::warn!(window, serial, "h264 decode queue full");
+                            decode_drops_since_log += 1;
+                            let due = decode_drop_logged_at.is_none_or(|at| {
+                                at.elapsed() >= std::time::Duration::from_secs(1)
+                            });
+                            if due {
+                                tracing::warn!(
+                                    window,
+                                    serial,
+                                    dropped = decode_drops_since_log,
+                                    "h264 decode queue full; dropping frames"
+                                );
+                                decode_drops_since_log = 0;
+                                decode_drop_logged_at = Some(std::time::Instant::now());
+                            }
                         }
                     }
                     #[cfg(target_env = "musl")]

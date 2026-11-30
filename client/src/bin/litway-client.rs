@@ -29,7 +29,7 @@ use windows::Win32::System::Console::{
 #[command(
     name = "litway-client",
     version,
-    about = "Frame client + local control",
+    about = "Frame client + local monitor",
     subcommand_precedence_over_arg = true
 )]
 struct Cli {
@@ -40,13 +40,13 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// 启用本地 control socket（run 下默认关闭）；查询命令不传也连默认路径。
-    #[arg(long, global = true, help_heading = "控制")]
-    control: bool,
+    /// 启用本地 monitor socket（run 下默认关闭）；monitor 命令不传也连默认路径。
+    #[arg(long, global = true, help_heading = "监控")]
+    monitor: bool,
 
-    /// 覆盖 control endpoint 路径（隐含启用，run / 查询通用）。
-    #[arg(long, global = true, value_name = "PATH", help_heading = "控制")]
-    control_path: Option<PathBuf>,
+    /// 覆盖 monitor endpoint 路径（隐含启用，run / monitor 通用）。
+    #[arg(long, global = true, value_name = "PATH", help_heading = "监控")]
+    monitor_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -148,6 +148,15 @@ enum Command {
     #[command(hide = true)]
     Run(RunArgs),
 
+    /// 观察/控制正在运行的 client（run 时加 --monitor）。
+    Monitor {
+        #[command(subcommand)]
+        command: MonitorCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MonitorCommand {
     /// 列出 app；`--windows` 同时列出窗口 id。
     List {
         #[arg(long)]
@@ -193,7 +202,7 @@ enum Command {
     },
 
     /// 注入键盘事件（调试/远程控制）。
-    InjectKey {
+    Key {
         #[arg(long)]
         window: u64,
         #[arg(long)]
@@ -205,7 +214,7 @@ enum Command {
     },
 
     /// 注入鼠标按键（调试/远程控制）。
-    InjectPointer {
+    Pointer {
         #[arg(long)]
         window: u64,
         #[arg(long)]
@@ -219,7 +228,7 @@ enum Command {
     },
 
     /// 注入鼠标移动（调试/远程控制，用于 hover）。
-    InjectMove {
+    Move {
         #[arg(long)]
         window: u64,
         #[arg(long)]
@@ -229,14 +238,14 @@ enum Command {
     },
 
     /// 注入 IME 上屏文本（调试/远程控制）。
-    InjectImeCommit {
+    ImeCommit {
         #[arg(long)]
         window: u64,
         text: String,
     },
 
     /// 注入 IME 预编辑文本（调试/远程控制）。
-    InjectImePreedit {
+    ImePreedit {
         #[arg(long)]
         window: u64,
         text: String,
@@ -246,20 +255,11 @@ enum Command {
         cursor_end: i32,
     },
 
-    /// 剪贴板控制。
-    Clipboard {
-        #[command(subcommand)]
-        command: ClipboardCommand,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum ClipboardCommand {
     /// 模拟本地剪贴板文本变化。
-    Set { text: String },
+    ClipboardSet { text: String },
 }
 
-fn default_control_path() -> PathBuf {
+fn default_monitor_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         let name = if cfg!(windows) {
             "litway-client.port"
@@ -276,23 +276,23 @@ fn default_control_path() -> PathBuf {
     std::env::temp_dir().join(name)
 }
 
-/// run 模式：未指定 --control 时不创建；空值/空字符串使用默认路径。
-/// run：`--control` 或 `--control-path` 才创建；默认关闭。
-fn run_control_path(enabled: bool, explicit: &Option<PathBuf>) -> Option<PathBuf> {
+/// run 模式：`--monitor` 或 `--monitor-path` 才创建；默认关闭。
+/// 空路径（`--monitor-path ""`）使用默认路径。
+fn run_monitor_path(enabled: bool, explicit: &Option<PathBuf>) -> Option<PathBuf> {
     match explicit {
-        Some(path) if path.as_os_str().is_empty() => Some(default_control_path()),
+        Some(path) if path.as_os_str().is_empty() => Some(default_monitor_path()),
         Some(path) => Some(path.clone()),
-        None if enabled => Some(default_control_path()),
+        None if enabled => Some(default_monitor_path()),
         None => None,
     }
 }
 
 /// 查询命令：不传也连接默认路径（但不会创建 socket）。
-fn query_control_path(explicit: &Option<PathBuf>) -> PathBuf {
+fn query_monitor_path(explicit: &Option<PathBuf>) -> PathBuf {
     match explicit {
-        Some(path) if path.as_os_str().is_empty() => default_control_path(),
+        Some(path) if path.as_os_str().is_empty() => default_monitor_path(),
         Some(path) => path.clone(),
-        None => default_control_path(),
+        None => default_monitor_path(),
     }
 }
 fn print_metrics(metrics: &Metrics) {
@@ -1368,7 +1368,7 @@ fn should_use_software_vulkan(configured: bool, has_dri: bool, has_icd: bool) ->
 async fn ctl(path: &std::path::Path, req: CtlReq) -> anyhow::Result<CtlRes> {
     control::request(path, req).await.with_context(|| {
         format!(
-            "cannot reach control endpoint {}; start the client with --control",
+            "cannot reach monitor endpoint {}; start the client with --monitor",
             path.display()
         )
     })
@@ -1376,7 +1376,7 @@ async fn ctl(path: &std::path::Path, req: CtlReq) -> anyhow::Result<CtlRes> {
 
 /// 建立并运行一个 client session（默认子命令）。
 async fn run_session(args: RunArgs, control_path: Option<PathBuf>) -> anyhow::Result<()> {
-    let Some(connect) = args.connect.clone() else {
+    let Some(connect) = args.connect else {
         bail!("--connect is required for run (e.g. --connect 127.0.0.1:7878)");
     };
     let gui = !args.no_gui;
@@ -1441,163 +1441,161 @@ async fn run_session(args: RunArgs, control_path: Option<PathBuf>) -> anyhow::Re
 async fn async_main() -> anyhow::Result<()> {
     init_logging();
     let cli = Cli::parse();
-    let run_control = run_control_path(cli.control, &cli.control_path);
-    let query_control = query_control_path(&cli.control_path);
+    let run_monitor = run_monitor_path(cli.monitor, &cli.monitor_path);
+    let query_monitor = query_monitor_path(&cli.monitor_path);
 
     match cli.command {
-        None => return run_session(cli.run, run_control).await,
-        Some(Command::Run(run)) => return run_session(run, run_control).await,
-        Some(Command::List { windows: show_windows }) => {
-            let res =
-                ctl(&query_control, CtlReq::List { windows: show_windows }).await?;
-            if let CtlRes::List { apps, windows } = &res {
-                print_list(apps, windows, show_windows);
-            } else {
+        None => return run_session(cli.run, run_monitor).await,
+        Some(Command::Run(run)) => return run_session(run, run_monitor).await,
+        Some(Command::Monitor { command }) => match command {
+            MonitorCommand::List {
+                windows: show_windows,
+            } => {
+                let res = ctl(
+                    &query_monitor,
+                    CtlReq::List {
+                        windows: show_windows,
+                    },
+                )
+                .await?;
+                if let CtlRes::List { apps, windows } = &res {
+                    print_list(apps, windows, show_windows);
+                } else {
+                    print_res(res)?;
+                }
+            }
+            MonitorCommand::Traffic => {
+                let res = ctl(&query_monitor, CtlReq::Traffic).await?;
+                print_res(res)?;
+                // traffic 同时给出 session/app/window 详细指标。
+                let res = ctl(&query_monitor, CtlReq::Metrics).await?;
                 print_res(res)?;
             }
-        }
-        Some(Command::Traffic) => {
-            let res = ctl(&query_control, CtlReq::Traffic).await?;
-            print_res(res)?;
-            // traffic 同时给出 session/app/window 详细指标。
-            let res = ctl(&query_control, CtlReq::Metrics).await?;
-            print_res(res)?;
-        }
-        Some(Command::Close { window }) => {
-            let res =
-                ctl(&query_control, CtlReq::CloseWindow { window }).await?;
-            print_res(res)?;
-        }
-        Some(Command::InjectKey {
-            window,
-            keycode,
-            pressed,
-            modifiers,
-        }) => {
-            let res = control::request(
-                &query_control,
-                CtlReq::Key {
-                    window,
-                    keycode,
-                    pressed,
-                    modifiers,
-                },
-            )
-            .await?;
-            print_res(res)?;
-        }
-        Some(Command::State {
-            window,
-            maximized,
-            fullscreen,
-        }) => {
-            let res = control::request(
-                &query_control,
-                CtlReq::SetWindowState {
-                    window,
-                    maximized,
-                    fullscreen,
-                },
-            )
-            .await?;
-            print_res(res)?;
-        }
-        Some(Command::Clipboard {
-            command: ClipboardCommand::Set { text },
-        }) => {
-            let res = control::request(
-                &query_control,
-                CtlReq::ClipboardSet {
-                    mime: "text/plain;charset=utf-8".to_string(),
-                    data: text.as_bytes().to_vec(),
-                },
-            )
-            .await?;
-            print_res(res)?;
-        }
-        Some(Command::InjectMove { window, x, y }) => {
-            let res = control::request(
-                &query_control,
-                CtlReq::PointerMotion { window, x, y },
-            )
-            .await?;
-            print_res(res)?;
-        }
-        Some(Command::InjectPointer {
-            window,
-            x,
-            y,
-            button,
-            pressed,
-        }) => {
-            let res = control::request(
-                &query_control,
-                CtlReq::Pointer {
-                    window,
-                    x,
-                    y,
-                    button,
-                    pressed,
-                },
-            )
-            .await?;
-            print_res(res)?;
-        }
-        Some(Command::InjectImeCommit { window, text }) => {
-            let res = control::request(
-                &query_control,
-                CtlReq::ImeCommit { window, text },
-            )
-            .await?;
-            print_res(res)?;
-        }
-        Some(Command::InjectImePreedit {
-            window,
-            text,
-            cursor_begin,
-            cursor_end,
-        }) => {
-            let res = control::request(
-                &query_control,
-                CtlReq::ImePreedit {
-                    window,
-                    text,
-                    cursor_begin,
-                    cursor_end,
-                },
-            )
-            .await?;
-            print_res(res)?;
-        }
-        Some(Command::Screenshot { target, out }) => {
-            let res = control::request(
-                &query_control,
-                CtlReq::Screenshot {
-                    target: target.ctl_target(),
-                    path: out.to_string_lossy().into_owned(),
-                },
-            )
-            .await?;
-            print_res(res)?;
-        }
-        Some(Command::Configure {
-            target,
-            width,
-            height,
-            fps,
-        }) => {
-            let res = control::request(
-                &query_control,
-                CtlReq::Configure {
-                    target: target.ctl_target(),
-                    width,
-                    height,
-                    fps,
-                },
-            )
-            .await?;
-            print_res(res)?;
-        }
+            MonitorCommand::Close { window } => {
+                let res = ctl(&query_monitor, CtlReq::CloseWindow { window }).await?;
+                print_res(res)?;
+            }
+            MonitorCommand::Key {
+                window,
+                keycode,
+                pressed,
+                modifiers,
+            } => {
+                let res = ctl(
+                    &query_monitor,
+                    CtlReq::Key {
+                        window,
+                        keycode,
+                        pressed,
+                        modifiers,
+                    },
+                )
+                .await?;
+                print_res(res)?;
+            }
+            MonitorCommand::State {
+                window,
+                maximized,
+                fullscreen,
+            } => {
+                let res = ctl(
+                    &query_monitor,
+                    CtlReq::SetWindowState {
+                        window,
+                        maximized,
+                        fullscreen,
+                    },
+                )
+                .await?;
+                print_res(res)?;
+            }
+            MonitorCommand::ClipboardSet { text } => {
+                let res = ctl(
+                    &query_monitor,
+                    CtlReq::ClipboardSet {
+                        mime: "text/plain;charset=utf-8".to_string(),
+                        data: text.as_bytes().to_vec(),
+                    },
+                )
+                .await?;
+                print_res(res)?;
+            }
+            MonitorCommand::Move { window, x, y } => {
+                let res = ctl(&query_monitor, CtlReq::PointerMotion { window, x, y }).await?;
+                print_res(res)?;
+            }
+            MonitorCommand::Pointer {
+                window,
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                let res = ctl(
+                    &query_monitor,
+                    CtlReq::Pointer {
+                        window,
+                        x,
+                        y,
+                        button,
+                        pressed,
+                    },
+                )
+                .await?;
+                print_res(res)?;
+            }
+            MonitorCommand::ImeCommit { window, text } => {
+                let res = ctl(&query_monitor, CtlReq::ImeCommit { window, text }).await?;
+                print_res(res)?;
+            }
+            MonitorCommand::ImePreedit {
+                window,
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                let res = ctl(
+                    &query_monitor,
+                    CtlReq::ImePreedit {
+                        window,
+                        text,
+                        cursor_begin,
+                        cursor_end,
+                    },
+                )
+                .await?;
+                print_res(res)?;
+            }
+            MonitorCommand::Screenshot { target, out } => {
+                let res = ctl(
+                    &query_monitor,
+                    CtlReq::Screenshot {
+                        target: target.ctl_target(),
+                        path: out.to_string_lossy().into_owned(),
+                    },
+                )
+                .await?;
+                print_res(res)?;
+            }
+            MonitorCommand::Configure {
+                target,
+                width,
+                height,
+                fps,
+            } => {
+                let res = ctl(
+                    &query_monitor,
+                    CtlReq::Configure {
+                        target: target.ctl_target(),
+                        width,
+                        height,
+                        fps,
+                    },
+                )
+                .await?;
+                print_res(res)?;
+            }
+        },
     }
 
     Ok(())
@@ -1661,8 +1659,8 @@ mod control_path_tests {
 
     #[test]
     fn no_flag_disables_control_but_defaults_for_queries() {
-        assert_eq!(run_control_path(false, &None), None);
-        assert!(query_control_path(&None).ends_with(default_name()));
+        assert_eq!(run_monitor_path(false, &None), None);
+        assert!(query_monitor_path(&None).ends_with(default_name()));
     }
 
     #[tokio::test]
@@ -1677,7 +1675,7 @@ mod control_path_tests {
             .unwrap_err();
         let message = format!("{err:#}");
         assert!(
-            message.contains("start the client with --control"),
+            message.contains("start the client with --monitor"),
             "unexpected error: {message}"
         );
     }
@@ -1686,13 +1684,13 @@ mod control_path_tests {
     fn empty_path_and_enable_flag_use_default() {
         let empty = Some(PathBuf::new());
         assert!(
-            run_control_path(false, &empty)
+            run_monitor_path(false, &empty)
                 .expect("default")
                 .ends_with(default_name())
         );
-        assert!(query_control_path(&empty).ends_with(default_name()));
+        assert!(query_monitor_path(&empty).ends_with(default_name()));
         assert!(
-            run_control_path(true, &None)
+            run_monitor_path(true, &None)
                 .expect("default")
                 .ends_with(default_name())
         );
@@ -1701,40 +1699,42 @@ mod control_path_tests {
     #[test]
     fn explicit_path_is_used() {
         let path = Some(PathBuf::from("/tmp/custom.sock"));
-        assert_eq!(run_control_path(false, &path), path);
-        assert_eq!(query_control_path(&path), PathBuf::from("/tmp/custom.sock"));
+        assert_eq!(run_monitor_path(false, &path), path);
+        assert_eq!(query_monitor_path(&path), PathBuf::from("/tmp/custom.sock"));
     }
 
     #[test]
-    fn control_flags_parse() {
+    fn monitor_flags_parse() {
         let cli =
-            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1", "--control"])
+            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1", "--monitor"])
                 .unwrap();
-        assert!(cli.control);
-        assert!(cli.control_path.is_none());
+        assert!(cli.monitor);
+        assert!(cli.monitor_path.is_none());
 
         let cli = Cli::try_parse_from([
             "litway-client",
             "--connect",
             "127.0.0.1:1",
-            "--control-path",
+            "--monitor-path",
             "/tmp/x.sock",
         ])
         .unwrap();
-        assert!(!cli.control);
-        assert_eq!(cli.control_path, Some(PathBuf::from("/tmp/x.sock")));
+        assert!(!cli.monitor);
+        assert_eq!(cli.monitor_path, Some(PathBuf::from("/tmp/x.sock")));
 
         let cli =
             Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1"]).unwrap();
-        assert!(!cli.control);
-        assert!(cli.control_path.is_none());
+        assert!(!cli.monitor);
+        assert!(cli.monitor_path.is_none());
 
         // 全局 flag 放在子命令前也不会吞掉子命令名。
-        let cli = Cli::try_parse_from(["litway-client", "--control", "list"]).unwrap();
-        assert!(cli.control);
+        let cli = Cli::try_parse_from(["litway-client", "--monitor", "monitor", "list"]).unwrap();
+        assert!(cli.monitor);
         assert!(matches!(
             cli.command,
-            Some(Command::List { windows: false })
+            Some(Command::Monitor {
+                command: MonitorCommand::List { windows: false }
+            })
         ));
     }
 
@@ -1781,6 +1781,24 @@ mod control_path_tests {
     }
 
     #[test]
+    fn connect_has_no_default_value() {
+        // run 必须显式 --connect；monitor 子命令不需要。
+        let cli = Cli::try_parse_from(["litway-client"]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.run.connect.is_none());
+        assert!(cli.run.command.is_empty());
+
+        let cli = Cli::try_parse_from(["litway-client", "monitor", "list"]).unwrap();
+        assert!(cli.run.connect.is_none());
+        assert!(matches!(
+            cli.command,
+            Some(Command::Monitor {
+                command: MonitorCommand::List { windows: false }
+            })
+        ));
+    }
+
+    #[test]
     fn explicit_run_alias_still_parses() {
         let cli =
             Cli::try_parse_from(["litway-client", "run", "--connect", "127.0.0.1:1"]).unwrap();
@@ -1788,18 +1806,29 @@ mod control_path_tests {
     }
 
     #[test]
-    fn control_subcommands_parse_targets() {
-        let cli = Cli::try_parse_from(["litway-client", "list", "--windows"]).unwrap();
+    fn monitor_subcommands_parse_targets() {
+        let cli =
+            Cli::try_parse_from(["litway-client", "monitor", "list", "--windows"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::List { windows: true })
+            Some(Command::Monitor {
+                command: MonitorCommand::List { windows: true }
+            })
         ));
 
-        let cli =
-            Cli::try_parse_from(["litway-client", "screenshot", "--window", "5", "out.png"])
-                .unwrap();
+        let cli = Cli::try_parse_from([
+            "litway-client",
+            "monitor",
+            "screenshot",
+            "--window",
+            "5",
+            "out.png",
+        ])
+        .unwrap();
         match cli.command {
-            Some(Command::Screenshot { target, out }) => {
+            Some(Command::Monitor {
+                command: MonitorCommand::Screenshot { target, out },
+            }) => {
                 assert_eq!(target.window, Some(5));
                 assert_eq!(out, PathBuf::from("out.png"));
             }
@@ -1808,6 +1837,7 @@ mod control_path_tests {
 
         let cli = Cli::try_parse_from([
             "litway-client",
+            "monitor",
             "configure",
             "--app",
             "demo",
@@ -1820,7 +1850,9 @@ mod control_path_tests {
         ])
         .unwrap();
         match cli.command {
-            Some(Command::Configure { target, width, .. }) => {
+            Some(Command::Monitor {
+                command: MonitorCommand::Configure { target, width, .. },
+            }) => {
                 assert_eq!(target.app.as_deref(), Some("demo"));
                 assert_eq!(width, 10);
             }
@@ -1829,11 +1861,88 @@ mod control_path_tests {
     }
 
     #[test]
+    fn monitor_debug_commands_parse() {
+        let cli =
+            Cli::try_parse_from(["litway-client", "monitor", "close", "--window", "7"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Monitor {
+                command: MonitorCommand::Close { window: 7 }
+            })
+        ));
+
+        let cli = Cli::try_parse_from([
+            "litway-client",
+            "monitor",
+            "key",
+            "--window",
+            "7",
+            "--keycode",
+            "30",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Monitor {
+                command: MonitorCommand::Key {
+                    window,
+                    keycode,
+                    pressed,
+                    ..
+                },
+            }) => {
+                assert_eq!(window, 7);
+                assert_eq!(keycode, 30);
+                assert!(pressed, "pressed 默认为 true");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for args in [
+            vec!["pointer", "--window", "7", "--x", "1", "--y", "2"],
+            vec!["move", "--window", "7", "--x", "1", "--y", "2"],
+        ] {
+            let mut argv = vec!["litway-client", "monitor"];
+            argv.extend(args);
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert!(matches!(cli.command, Some(Command::Monitor { .. })));
+        }
+
+        let cli = Cli::try_parse_from([
+            "litway-client",
+            "monitor",
+            "ime-commit",
+            "--window",
+            "7",
+            "hi",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Monitor {
+                command: MonitorCommand::ImeCommit { .. }
+            })
+        ));
+
+        let cli =
+            Cli::try_parse_from(["litway-client", "monitor", "clipboard-set", "hi"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Monitor {
+                command: MonitorCommand::ClipboardSet { .. }
+            })
+        ));
+    }
+
+    #[test]
     fn app_and_window_are_mutually_exclusive() {
-        assert!(Cli::try_parse_from(["litway-client", "screenshot", "out.png"]).is_err());
+        assert!(
+            Cli::try_parse_from(["litway-client", "monitor", "screenshot", "out.png"]).is_err()
+        );
         assert!(
             Cli::try_parse_from([
                 "litway-client",
+                "monitor",
                 "screenshot",
                 "--app",
                 "a",
@@ -1847,21 +1956,25 @@ mod control_path_tests {
 
     #[test]
     fn old_command_names_are_removed() {
-        assert!(
-            Cli::try_parse_from([
-                "litway-client",
-                "configure-window",
-                "1",
-                "--width",
-                "1",
-                "--height",
-                "1",
-                "--fps",
-                "30",
-            ])
-            .is_err()
-        );
-        assert!(Cli::try_parse_from(["litway-client", "close-window", "1"]).is_err());
+        // 旧顶层命令不再被接受（包括之前扁平暴露的 list/screenshot 等）。
+        for args in [
+            vec!["list"],
+            vec!["traffic"],
+            vec!["screenshot", "--window", "1", "out.png"],
+            vec!["configure", "--app", "a", "--width", "1", "--height", "1", "--fps", "30"],
+            vec!["close", "--window", "1"],
+            vec!["state", "--window", "1"],
+            vec!["key", "--window", "1", "--keycode", "30"],
+            vec!["configure-window", "1"],
+            vec!["close-window", "1"],
+        ] {
+            let mut argv = vec!["litway-client"];
+            argv.extend_from_slice(&args);
+            assert!(
+                Cli::try_parse_from(argv).is_err(),
+                "old command should be rejected: {args:?}"
+            );
+        }
     }
 
 }

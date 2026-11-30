@@ -75,7 +75,7 @@ async fn cli_list_and_screenshot() {
     let socket_arg = socket.to_string_lossy().into_owned();
     let list = tokio::task::spawn_blocking({
         let socket_arg = socket_arg.clone();
-        move || run(&["--control", &socket_arg, "list"])
+        move || run(&["--monitor-path", &socket_arg, "monitor", "list"])
     })
     .await
     .unwrap();
@@ -88,7 +88,17 @@ async fn cli_list_and_screenshot() {
     let out_arg = out.to_string_lossy().into_owned();
     let shot = tokio::task::spawn_blocking({
         let socket_arg = socket_arg.clone();
-        move || run(&["--control", &socket_arg, "screenshot", "1", &out_arg])
+        move || {
+            run(&[
+                "--monitor-path",
+                &socket_arg,
+                "monitor",
+                "screenshot",
+                "--app",
+                "demo",
+                &out_arg,
+            ])
+        }
     })
     .await
     .unwrap();
@@ -119,10 +129,12 @@ async fn cli_configure_forwards_to_server() {
         let socket_arg = socket_arg.clone();
         move || {
             run(&[
-                "--control",
+                "--monitor-path",
                 &socket_arg,
+                "monitor",
                 "configure",
-                "1",
+                "--app",
+                "demo",
                 "--width",
                 "1024",
                 "--height",

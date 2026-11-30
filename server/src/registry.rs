@@ -35,10 +35,22 @@ pub const SOFTWARE_VIDEO_MAX: (u32, u32) = (1920, 1080);
 /// 软件编码（OpenH264）时 APP 输出的帧率上限。
 pub const SOFTWARE_VIDEO_FPS: u16 = 30;
 
-/// 非软编场景（raw / 硬件编码 / 本地 socket）的默认输出上限。
+/// 非软编场景（raw / 硬件编码 / 本地 socket）的输出上限（不是默认初始值）。
 pub const DEFAULT_OUTPUT_MAX: (u32, u32) = (3840, 2160);
 /// 非软编场景的默认输出帧率上限。
 pub const DEFAULT_OUTPUT_MAX_FPS: u16 = 60;
+
+/// 新 APP 的默认初始输出尺寸（client/server 都未显式指定时）。
+pub const DEFAULT_OUTPUT: (u32, u32) = (1280, 720);
+
+/// 新 APP 的默认初始配置：1280x720@60。
+pub fn default_app_config() -> AppConfig {
+    AppConfig {
+        width: DEFAULT_OUTPUT.0,
+        height: DEFAULT_OUTPUT.1,
+        fps: DEFAULT_OUTPUT_MAX_FPS,
+    }
+}
 
 // 兼容旧调用点：共享类型已经下沉到 protocol，但 server 内部与测试仍可从
 // registry 引用。
@@ -1927,5 +1939,32 @@ mod tests {
             .expect("window metrics");
         assert_eq!(window.encode_prepare_us_avg, 2_000);
         assert_eq!(window.encode_submit_us_avg, 3_000);
+    }
+
+    /// 新 APP 默认初始输出为 1280x720@60；默认值不是上限，显式 1080p 仍允许。
+    #[test]
+    fn default_initial_output_is_1280x720() {
+        let config = default_app_config();
+        assert_eq!((config.width, config.height, config.fps), (1280, 720, 60));
+        assert_eq!(DEFAULT_OUTPUT, (1280, 720));
+
+        let registry = AppRegistry::new();
+        registry.set_session_output(
+            1,
+            SessionOutput {
+                local: false,
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(60),
+            },
+        );
+        assert_eq!(
+            registry.resolve_app_output(Some(1), config),
+            AppConfig {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            }
+        );
     }
 }

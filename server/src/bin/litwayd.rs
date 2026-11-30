@@ -15,8 +15,8 @@ use tokio::net::TcpListener;
 use litway_protocol::FrameCodec;
 use litway_server::session::SessionManager;
 use litway_server::{
-    AppConfig, AppRegistry, DEFAULT_OUTPUT_MAX, DEFAULT_OUTPUT_MAX_FPS, SOFTWARE_VIDEO_FPS,
-    SOFTWARE_VIDEO_MAX, WaylandHandle, start,
+    AppConfig, AppRegistry, SOFTWARE_VIDEO_FPS, SOFTWARE_VIDEO_MAX, WaylandHandle,
+    default_app_config, start,
 };
 
 #[derive(Debug, Parser)]
@@ -196,10 +196,11 @@ fn start_wayland(
         height: cli.height,
         fps: cli.fps,
     });
+    let base = default_app_config();
     let config = AppConfig {
-        width: cli.width.unwrap_or(DEFAULT_OUTPUT_MAX.0),
-        height: cli.height.unwrap_or(DEFAULT_OUTPUT_MAX.1),
-        fps: cli.fps.unwrap_or(DEFAULT_OUTPUT_MAX_FPS),
+        width: cli.width.unwrap_or(base.width),
+        height: cli.height.unwrap_or(base.height),
+        fps: cli.fps.unwrap_or(base.fps),
     };
     let handle = start(listener, registry.clone(), config)?;
 
@@ -440,10 +441,13 @@ async fn main() -> Result<()> {
     let sessions = Arc::new(SessionManager::new(
         runtime_dir.clone(),
         registry.clone(),
-        AppConfig {
-            width: cli.width.unwrap_or(DEFAULT_OUTPUT_MAX.0),
-            height: cli.height.unwrap_or(DEFAULT_OUTPUT_MAX.1),
-            fps: cli.fps.unwrap_or(DEFAULT_OUTPUT_MAX_FPS),
+        {
+            let base = default_app_config();
+            AppConfig {
+                width: cli.width.unwrap_or(base.width),
+                height: cli.height.unwrap_or(base.height),
+                fps: cli.fps.unwrap_or(base.fps),
+            }
         },
         dmabuf_enabled,
         vec![cli.default_command.clone().unwrap_or_else(default_shell)],

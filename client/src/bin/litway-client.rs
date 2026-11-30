@@ -4,7 +4,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 
 use litway_client::control::{self, ControlContext};
@@ -41,7 +41,8 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// 本地 control socket；`run` 下不传则不创建。
+    /// 本地 control socket。`run` 下传了才创建（默认关闭）；查询命令
+    /// 不传时连接默认路径，可用 `--control=<PATH>` 覆盖。
     #[arg(long, global = true, num_args = 0..=1, default_missing_value = "__default__", value_name = "PATH")]
     control: Option<PathBuf>,
 }
@@ -1356,6 +1357,16 @@ fn should_use_software_vulkan(configured: bool, has_dri: bool, has_icd: bool) ->
     !configured && !has_dri && has_icd
 }
 
+/// 向 control endpoint 发送请求；连不上时给出可操作的提示。
+async fn ctl(path: &std::path::Path, req: CtlReq) -> anyhow::Result<CtlRes> {
+    control::request(path, req).await.with_context(|| {
+        format!(
+            "cannot reach control endpoint {}; start the client with --control",
+            path.display()
+        )
+    })
+}
+
 /// 建立并运行一个 client session（默认子命令）。
 async fn run_session(args: RunArgs, control_path: Option<PathBuf>) -> anyhow::Result<()> {
     let Some(connect) = args.connect.clone() else {
@@ -1431,7 +1442,7 @@ async fn async_main() -> anyhow::Result<()> {
         Some(Command::Run(run)) => return run_session(run, run_control).await,
         Some(Command::List { windows: show_windows }) => {
             let res =
-                control::request(&query_control, CtlReq::List { windows: show_windows }).await?;
+                ctl(&query_control, CtlReq::List { windows: show_windows }).await?;
             if let CtlRes::List { apps, windows } = &res {
                 print_list(apps, windows, show_windows);
             } else {
@@ -1439,15 +1450,15 @@ async fn async_main() -> anyhow::Result<()> {
             }
         }
         Some(Command::Traffic) => {
-            let res = control::request(&query_control, CtlReq::Traffic).await?;
+            let res = ctl(&query_control, CtlReq::Traffic).await?;
             print_res(res)?;
             // traffic 同时给出 session/app/window 详细指标。
-            let res = control::request(&query_control, CtlReq::Metrics).await?;
+            let res = ctl(&query_control, CtlReq::Metrics).await?;
             print_res(res)?;
         }
         Some(Command::Close { window }) => {
             let res =
-                control::request(&query_control, CtlReq::CloseWindow { window }).await?;
+                ctl(&query_control, CtlReq::CloseWindow { window }).await?;
             print_res(res)?;
         }
         Some(Command::InjectKey {
@@ -1645,6 +1656,23 @@ mod control_path_tests {
     fn no_flag_disables_control_but_defaults_for_queries() {
         assert_eq!(run_control_path(&None), None);
         assert!(query_control_path(&None).ends_with(default_name()));
+    }
+
+    #[tokio::test]
+    async fn missing_control_endpoint_has_actionable_hint() {
+        let path = std::env::temp_dir().join(format!(
+            "litway-missing-control-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let err = ctl(&path, CtlReq::List { windows: false })
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("start the client with --control"),
+            "unexpected error: {message}"
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod audio_buffer;
 mod audio_windows;
 pub mod clipboard;
 pub mod control;
+pub mod ctl_cli;
 #[cfg(not(target_env = "musl"))]
 pub mod h264;
 pub mod net;

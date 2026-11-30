@@ -10,7 +10,7 @@ use litway_protocol::Frame;
 use litway_protocol::{ClientMsg, FrameMeta, PixelFormat};
 use tokio::sync::mpsc;
 
-const BIN: &str = env!("CARGO_BIN_EXE_litway-client");
+const BIN: &str = env!("CARGO_BIN_EXE_litway-ctl");
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -75,7 +75,7 @@ async fn cli_list_and_screenshot() {
     let socket_arg = socket.to_string_lossy().into_owned();
     let list = tokio::task::spawn_blocking({
         let socket_arg = socket_arg.clone();
-        move || run(&["--monitor-path", &socket_arg, "monitor", "list"])
+        move || run(&["--monitor-path", &socket_arg, "list"])
     })
     .await
     .unwrap();
@@ -92,7 +92,6 @@ async fn cli_list_and_screenshot() {
             run(&[
                 "--monitor-path",
                 &socket_arg,
-                "monitor",
                 "screenshot",
                 "--app",
                 "demo",
@@ -131,7 +130,6 @@ async fn cli_configure_forwards_to_server() {
             run(&[
                 "--monitor-path",
                 &socket_arg,
-                "monitor",
                 "configure",
                 "--app",
                 "demo",

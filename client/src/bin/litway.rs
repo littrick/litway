@@ -129,7 +129,7 @@ enum Command {
         command: Vec<String>,
     },
 
-    /// 通过 ssh 建立隧道（尚未实现；`ssh` 之后的参数原样透传给 ssh）。
+    /// 通过 ssh stdio 隧道连接远端 litwayd；`ssh` 之后的参数透传给 ssh。
     Ssh {
         /// 原样传给 ssh 的参数（如 `user@host`、`-p 22`、`-L ...`）。
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
@@ -521,9 +521,13 @@ async fn run_network(
     // 且无窗口）属于正常收尾，不报错。只按 launch_exited 判断会让
     // code/browser 这类“launcher 先退出、窗口仍在”的会话永久停在最后一帧。
     if should_report_disconnect(state.launch_exited(), state.has_open_windows()) {
+        let closed = match endpoint {
+            Endpoint::Tcp(_) => "server connection closed",
+            Endpoint::Ssh(_) => "ssh channel closed",
+        };
         let reason = match &result {
-            Ok(()) => "server connection closed".to_string(),
-            Err(error) => format!("server connection closed: {error:#}"),
+            Ok(()) => closed.to_string(),
+            Err(error) => format!("{closed}: {error:#}"),
         };
         tracing::warn!(%reason, "network loop ended; notifying UI");
         state.set_connection_closed(reason);
@@ -560,6 +564,7 @@ async fn run_network_loop(
     let stream = match endpoint {
         Endpoint::Tcp(addr) => litway_client::net::connect(addr, token, request).await?,
         Endpoint::Ssh(spec) => {
+            tracing::info!(ssh = %spec.ssh, args = ?spec.args, "starting ssh tunnel");
             let child = spawn_ssh(spec)?;
             litway_client::net::connect_stdio(child, token, request).await?
         }

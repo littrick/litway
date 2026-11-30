@@ -197,7 +197,9 @@ pub async fn connect_stdio(
     request: SessionRequest,
 ) -> anyhow::Result<Transport> {
     let stream = Transport::Stdio(Box::new(StdioChild::new(child)?));
-    handshake(stream, token, request).await
+    handshake(stream, token, request)
+        .await
+        .context("ssh stdio handshake failed (see ssh stderr for details)")
 }
 
 async fn connect_transport(addr: &str) -> anyhow::Result<Transport> {

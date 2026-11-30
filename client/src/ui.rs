@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,6 +68,42 @@ fn upload_interval(window_count: usize) -> Duration {
     ))
 }
 
+/// 关闭一个 GPUI 窗口。
+///
+/// Windows 上 GPUI 的 `Window::drop` 把 `DestroyWindow` 投递到 foreground
+/// executor。若这是最后一个窗口，`Application::run` 会在任务执行前返回、
+/// executor 随 Application 丢弃，HWND 就泄漏成僵尸窗口（进程仍在、窗口
+/// 永远关不掉）。这里改成先标记关闭，再投递 `WM_CLOSE` 让原生窗口销毁；
+/// `on_window_should_close` 对已标记的窗口返回 true，GPUI 的 WM_DESTROY
+/// 路径会同步把窗口从 app 中移除。
+fn close_gpui_window(window: &mut Window, state: &ClientState, id: WindowId) {
+    state.mark_window_closed(id);
+    #[cfg(windows)]
+    if let Some(hwnd) = win32_hwnd(window) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        // SAFETY: hwnd 来自当前窗口；这里只投递 WM_CLOSE 消息。
+        if unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+            tracing::debug!(window = id, "close via WM_CLOSE");
+            return;
+        }
+    }
+    tracing::debug!(window = id, "close via remove_window");
+    window.remove_window();
+}
+
+#[cfg(windows)]
+fn win32_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win) => Some(windows::Win32::Foundation::HWND(
+            win.hwnd.get() as *mut core::ffi::c_void,
+        )),
+        _ => None,
+    }
+}
+
 /// 启动 GPUI 主循环。调用方应在主线程调用，tokio 网络任务在后台运行。
 pub fn run(
     state: Arc<ClientState>,
@@ -97,17 +134,30 @@ pub fn run(
 }
 
 /// 运行一轮 GPUI 事件循环；窗口为空时 GPUI 会自行返回。
+/// UI 循环代数。
+///
+/// GPUI 的 foreground executor 在 `Application::run` 返回后仍可能继续
+/// 执行旧任务。若旧循环不清退，它会和新循环同时为同一个 window 建窗口，
+/// 留下无人管理的僵尸 HWND（关闭最后一个窗口后的“窗口残留”）。
+static UI_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 fn run_gui(
     state: Arc<ClientState>,
     exit_when_empty: bool,
     show_titlebar: bool,
     show_hud: bool,
 ) {
+    let generation = UI_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     Application::new().run(move |cx: &mut App| {
         let state = state.clone();
         cx.spawn(async move |cx| {
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
             loop {
+                // 新的 Application 已经启动（或本 Application 已退出）：旧循环
+                // 必须立即退出，不能再碰 state/建窗。
+                if UI_GENERATION.load(Ordering::SeqCst) != generation {
+                    return;
+                }
                 let current = state.window_ids();
                 // Launch 进程先退出但仍有窗口时继续显示（code/browser 等
                 // launcher 会在 GUI 窗口创建后立刻 exit 0）；等最后一个窗口
@@ -131,6 +181,11 @@ fn run_gui(
                 }
 
                 for id in &current {
+                    // 建窗是异步循环里最重的操作；再次确认代数，避免旧循环
+                    // 在切代中途创建重复窗口。
+                    if UI_GENERATION.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
                     // current 是循环开始时的 id 快照；server 可能已发 WindowClosed，
                     // 不能只靠 closed 标记，必须确认 slot 仍然存在，否则会从
                     // 旧快照重新打开一个没有后续帧的静态窗口。
@@ -286,13 +341,16 @@ fn run_gui(
                                         close_state
                                             .send_input(ClientMsg::CloseWindow { window: id });
                                         close_state.mark_window_closed(id);
+                                        // 首次关闭先吞掉这次 WM_CLOSE，由 UI
+                                        // 循环下一拍统一走 close_gpui_window。
+                                        // 这样窗口销毁前排队里的激活/尺寸消息
+                                        // 仍能落到有效窗口上。
+                                        return false;
                                     }
-                                    // 标记 closed 后先吞掉这次 WM_CLOSE，
-                                    // 由 UI 循环下一拍再 remove_window。这样窗口
-                                    // 销毁前排队里的激活/尺寸消息仍能落到有效
-                                    // 窗口上，不会触发 GPUI 内部
-                                    // "window not found" 报错。
-                                    false
+                                    // 已标记关闭（程序化关闭或重复 WM_CLOSE）：
+                                    // 允许原生销毁，避免 GPUI 异步 DestroyWindow
+                                    // 在最后一个窗口时被丢失。
+                                    true
                                 });
                             });
                             windows.insert(id, handle);
@@ -318,7 +376,7 @@ fn run_gui(
                             // 不在这里 drop_image：刚提交过的纹理可能仍在 GPU
                             // 队列中，立即销毁会让 Intel 驱动报 GPU hung。
                             // GPUI 的 renderer destroy 会先 wait_for_gpu。
-                            window.remove_window();
+                            close_gpui_window(window, &state, id);
                         });
                     }
                 }
@@ -403,7 +461,9 @@ fn run_gui(
                         state.mark_window_closed(*id);
                     }
                 }
-                windows.retain(|id, _| !state.is_window_closed(*id));
+                // 不要在这里用 retain 直接丢弃已关闭窗口的句柄：若窗口恰好在
+                // 上面的 closed 快照之后才被标记关闭，retain 会跳过
+                // close_gpui_window，HWND 就泄漏了。留给下一轮 closed 处理。
 
                 let removed: Vec<WindowId> = windows
                     .keys()
@@ -414,7 +474,7 @@ fn run_gui(
                     if let Some(handle) = windows.remove(&id) {
                         let _ = handle.update(cx, |_, window, _| {
                             // 同上：交给 renderer destroy 先等待 GPU 完成。
-                            window.remove_window();
+                            close_gpui_window(window, &state, id);
                         });
                     }
                 }
@@ -430,6 +490,9 @@ fn run_gui(
 
         cx.activate(true);
     });
+    // Application 已退出：旧循环即使还挂在共享 executor 上，也必须失效，
+    // 不能在新 Application 等待期间继续建窗。
+    UI_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
 /// 等一个未被用户关闭的远端窗口。
@@ -1391,10 +1454,9 @@ impl WindowView {
         self.state.send_input(ClientMsg::CloseWindow {
             window: self.window,
         });
-        self.state.mark_window_closed(self.window);
         // 不显式 drop_image：交给 renderer destroy 先等待 GPU 完成，
         // 避免销毁仍在队列中的纹理导致 Intel GPU hung。
-        window.remove_window();
+        close_gpui_window(window, &self.state, self.window);
     }
 
     fn header_height(&self) -> f32 {

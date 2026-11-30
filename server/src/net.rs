@@ -213,6 +213,37 @@ pub async fn serve_unix(
     }
 }
 
+/// 服务一条 stdio 连接（SSH 模式），不进入 accept 循环。
+///
+/// stdio 走 SSH，视为远端连接（`local=false`），默认编码；client 仍可在
+/// Hello 里显式指定 encode。
+pub async fn serve_stdio<S>(
+    stream: S,
+    registry: Arc<AppRegistry>,
+    token: Option<String>,
+    cmd_tx: Sender<CompositorCmd>,
+    sessions: Option<Arc<SessionManager>>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+    let result = handle_connection(
+        stream,
+        client_id,
+        registry.clone(),
+        token,
+        cmd_tx,
+        sessions,
+        false,
+    )
+    .await;
+    if let Some(stream) = registry.trace_stream() {
+        stream.stop_if_owner(client_id);
+    }
+    result
+}
+
 /// 为一条连接起任务；`local` 表示本地 unix socket，仅用于决定默认编码。
 fn spawn_session<S>(
     stream: S,
@@ -2820,4 +2851,48 @@ mod tests {
         }
         assert_eq!(chunk_rms(&pcm), 1000);
     }
+
+    /// stdio 模式复用握手：Hello → Welcome；client 关闭后 serve_stdio 返回。
+    #[tokio::test]
+    async fn stdio_handshake_and_disconnect() {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let registry = Arc::new(AppRegistry::new());
+        let (cmd_tx, _cmd_rx) = calloop::channel::channel::<CompositorCmd>();
+        let task = tokio::spawn(serve_stdio(server, registry, None, cmd_tx, None));
+
+        write_control(
+            &mut client,
+            &ClientMsg::Hello {
+                version: PROTOCOL_VERSION,
+                token: None,
+                encode: Some(true),
+                width: None,
+                height: None,
+                fps: None,
+            },
+        )
+        .await
+        .expect("write hello");
+
+        let framed = timeout(
+            Duration::from_secs(5),
+            read_framed(&mut client, MAX_FRAME_BYTES),
+        )
+        .await
+        .expect("welcome timeout")
+        .expect("read welcome");
+        assert_eq!(framed.kind, KIND_CONTROL);
+        match decode_control::<ServerMsg>(&framed.body).expect("decode welcome") {
+            ServerMsg::Welcome { version } => assert_eq!(version, PROTOCOL_VERSION),
+            other => panic!("unexpected handshake message: {other:?}"),
+        }
+
+        drop(client);
+        timeout(Duration::from_secs(5), task)
+            .await
+            .expect("serve_stdio did not return")
+            .expect("task panic")
+            .expect("serve error");
+    }
+
 }

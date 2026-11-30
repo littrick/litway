@@ -1,11 +1,15 @@
 use std::fs::Permissions;
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 
 use litway_protocol::FrameCodec;
@@ -25,8 +29,13 @@ struct Cli {
     /// 监听地址：`IP:PORT`，或 `unix:/path/to/client.sock`（本地 unix socket）。
     ///
     /// 本地 unix socket 连接会跳过视频/音频编码，直接发送原始帧。
-    #[arg(long, default_value = "127.0.0.1:7878")]
-    listen: String,
+    /// 与 `--stdio` 互斥；都不给时默认 127.0.0.1:7878。
+    #[arg(long, conflicts_with = "stdio")]
+    listen: Option<String>,
+
+    /// 从 stdin/stdout 服务单条连接（SSH stdio 模式），不创建监听端口。
+    #[arg(long)]
+    stdio: bool,
 
     /// Optional shared token checked in Hello.
     #[arg(long)]
@@ -44,9 +53,10 @@ struct Cli {
     #[arg(long)]
     fps: Option<u16>,
 
-    /// Wayland socket name under $XDG_RUNTIME_DIR.
-    #[arg(long, default_value = "litway-0")]
-    socket_name: String,
+    /// Wayland socket name under $XDG_RUNTIME_DIR。
+    /// stdio 模式默认 `litway-<pid>`，监听模式默认 `litway-0`。
+    #[arg(long)]
+    socket_name: Option<String>,
 
     /// client 没有携带命令时启动的默认 shell；缺省为 $SHELL，
     /// 再回退到 /bin/bash、/bin/sh。
@@ -153,10 +163,11 @@ fn bind_client_unix(path: &Path) -> Result<tokio::net::UnixListener> {
 
 fn start_wayland(
     cli: &Cli,
+    socket_name: &str,
     trace_stream: litway_trace::TraceStreamHandle,
 ) -> Result<(WaylandHandle, Arc<AppRegistry>, PathBuf, PathBuf)> {
     let runtime_dir = server_runtime_dir()?;
-    let (listener, socket_path) = bind_wayland(&runtime_dir, &cli.socket_name)?;
+    let (listener, socket_path) = bind_wayland(&runtime_dir, socket_name)?;
     let registry = Arc::new(AppRegistry::new());
     registry.set_video_codec(cli.video_codec.to_codec());
     registry.set_trace_stream(trace_stream);
@@ -195,7 +206,7 @@ fn start_wayland(
     tracing::info!(
         runtime_dir = %runtime_dir.display(),
         socket = %socket_path.display(),
-        wayland_display = %cli.socket_name,
+        wayland_display = %socket_name,
         "wayland socket ready"
     );
 
@@ -217,7 +228,10 @@ fn init_logging() -> litway_trace::TraceStreamHandle {
     use tracing_subscriber::{EnvFilter, fmt};
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let fmt_layer = fmt::layer().with_filter(filter);
+    // stdout 在 stdio 模式下是协议通道，日志统一写 stderr。
+    let fmt_layer = fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(filter);
     let perfetto = std::env::var_os("LITWAY_TRACE").and_then(|path| {
         match litway_trace::PerfettoLayer::new(&path) {
             Ok(layer) => Some(layer.with_filter(FilterFn::new(litway_trace::is_litway_target))),
@@ -262,6 +276,88 @@ fn default_shell() -> String {
     "/bin/sh".to_string()
 }
 
+/// stdio 模式的默认 Wayland socket 名：带上 pid，允许同一用户并发多个 SSH 会话。
+fn resolve_socket_name(cli: &Cli) -> String {
+    cli.socket_name.clone().unwrap_or_else(|| {
+        if cli.stdio {
+            format!("litway-{}", std::process::id())
+        } else {
+            "litway-0".to_string()
+        }
+    })
+}
+
+/// stdio 连接：stdin 读协议；stdout 先复制到私有 fd，再把 fd 1 指向 stderr。
+///
+/// 这样日志、驱动或第三方库误写 stdout 时只会进 stderr，不会污染协议流。
+struct StdioStream {
+    reader: tokio::io::Stdin,
+    writer: tokio::fs::File,
+}
+
+impl AsyncRead for StdioStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StdioStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
+
+fn stdio_stream() -> Result<StdioStream> {
+    // 复制协议写端；失败时保留原 stdout，直接报错退出。
+    let protocol_fd = unsafe { nix::libc::dup(1) };
+    if protocol_fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to dup stdout");
+    }
+    if unsafe { nix::libc::dup2(2, 1) } < 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { nix::libc::close(protocol_fd) };
+        return Err(error).context("failed to redirect stdout to stderr");
+    }
+    // SAFETY: protocol_fd 由 dup 创建，所有权移交给 File。
+    let file = unsafe { std::fs::File::from_raw_fd(protocol_fd) };
+    Ok(StdioStream {
+        reader: tokio::io::stdin(),
+        writer: tokio::fs::File::from_std(file),
+    })
+}
+
+/// Ctrl-C、SIGTERM、SIGHUP 任一到达即视为需要收尾。
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    let mut hangup = signal(SignalKind::hangup()).expect("install SIGHUP handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+        _ = hangup.recv() => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let trace_stream = init_logging();
@@ -270,13 +366,20 @@ async fn main() -> Result<()> {
     litway_server::reaper::enable_subreaper();
     litway_server::reaper::start();
     let cli = Cli::parse();
+    let listen = cli
+        .listen
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1:7878".to_string());
+    let socket_name = resolve_socket_name(&cli);
 
     tracing::info!(
-        listen = %cli.listen,
+        mode = if cli.stdio { "stdio" } else { "listen" },
+        listen = ?(!cli.stdio).then_some(listen.as_str()),
         token = cli.token.is_some(),
         width = ?cli.width,
         height = ?cli.height,
         fps = ?cli.fps,
+        socket = %socket_name,
         "litwayd starting"
     );
 
@@ -300,7 +403,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    let (mut handle, registry, runtime_dir, socket_path) = start_wayland(&cli, trace_stream)?;
+    let (mut handle, registry, runtime_dir, socket_path) =
+        start_wayland(&cli, &socket_name, trace_stream)?;
 
     // 握手时下发给 client 的环境快照：GPU、编码后端与音频采集能力。
     let resolved_backend = match cli.video_encoder.to_choice() {
@@ -345,36 +449,55 @@ async fn main() -> Result<()> {
         vec![cli.default_command.clone().unwrap_or_else(default_shell)],
     ));
 
-    // `--listen` 支持 TCP 或本地 unix socket（`unix:/path`）。
-    let listen_target = litway_server::net::parse_listen(&cli.listen);
-    let unix_path = match &listen_target {
-        litway_server::net::ListenTarget::Unix(path) => Some(path.clone()),
-        litway_server::net::ListenTarget::Tcp(_) => None,
-    };
     let token = cli.token.clone();
-    let server = tokio::spawn(async move {
-        match listen_target {
-            litway_server::net::ListenTarget::Tcp(addr) => {
-                let tcp = TcpListener::bind(&addr)
-                    .await
-                    .with_context(|| format!("failed to bind {addr}"))?;
-                tracing::info!(listen = %addr, "tcp listening");
-                litway_server::net::serve(tcp, registry, token, cmd_tx, Some(sessions)).await?;
-            }
-            litway_server::net::ListenTarget::Unix(path) => {
-                let listener = bind_client_unix(&path)?;
-                tracing::info!(socket = %path.display(), "unix socket listening");
-                litway_server::net::serve_unix(listener, registry, token, cmd_tx, Some(sessions))
-                    .await?;
-            }
+    let mut unix_path = None;
+    if cli.stdio {
+        // SSH stdio：只服务一条连接；stdin EOF（ssh 断开）后清理退出。
+        let stream = stdio_stream()?;
+        tracing::info!("stdio session started");
+        let result = tokio::select! {
+            result = litway_server::net::serve_stdio(
+                stream,
+                registry,
+                token,
+                cmd_tx,
+                Some(sessions),
+            ) => result,
+            _ = shutdown_signal() => Ok(()),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "stdio session ended with error");
         }
-        Ok::<(), anyhow::Error>(())
-    });
+    } else {
+        // `--listen` 支持 TCP 或本地 unix socket（`unix:/path`）。
+        let listen_target = litway_server::net::parse_listen(&listen);
+        if let litway_server::net::ListenTarget::Unix(path) = &listen_target {
+            unix_path = Some(path.clone());
+        }
+        let server = tokio::spawn(async move {
+            match listen_target {
+                litway_server::net::ListenTarget::Tcp(addr) => {
+                    let tcp = TcpListener::bind(&addr)
+                        .await
+                        .with_context(|| format!("failed to bind {addr}"))?;
+                    tracing::info!(listen = %addr, "tcp listening");
+                    litway_server::net::serve(tcp, registry, token, cmd_tx, Some(sessions)).await?;
+                }
+                litway_server::net::ListenTarget::Unix(path) => {
+                    let listener = bind_client_unix(&path)?;
+                    tracing::info!(socket = %path.display(), "unix socket listening");
+                    litway_server::net::serve_unix(listener, registry, token, cmd_tx, Some(sessions))
+                        .await?;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        });
 
-    tracing::info!("serving; press Ctrl-C to stop");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        result = server => { result??; }
+        tracing::info!("serving; press Ctrl-C to stop");
+        tokio::select! {
+            _ = shutdown_signal() => {}
+            result = server => { result??; }
+        }
     }
 
     handle.stop();
@@ -384,4 +507,36 @@ async fn main() -> Result<()> {
         let _ = std::fs::remove_file(path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_is_listen_mode() {
+        let cli = Cli::try_parse_from(["litwayd"]).unwrap();
+        assert!(!cli.stdio);
+        assert!(cli.listen.is_none());
+        assert_eq!(resolve_socket_name(&cli), "litway-0");
+    }
+
+    #[test]
+    fn stdio_conflicts_with_listen() {
+        let cli = Cli::try_parse_from(["litwayd", "--stdio"]).unwrap();
+        assert!(cli.stdio);
+        let socket = resolve_socket_name(&cli);
+        assert!(socket.starts_with("litway-"));
+        assert_ne!(socket, "litway-0", "stdio 默认 socket 名应带 pid");
+
+        assert!(
+            Cli::try_parse_from(["litwayd", "--stdio", "--listen", "127.0.0.1:1"]).is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_socket_name_wins() {
+        let cli = Cli::try_parse_from(["litwayd", "--stdio", "--socket-name", "x"]).unwrap();
+        assert_eq!(resolve_socket_name(&cli), "x");
+    }
 }

@@ -21,7 +21,7 @@ litway-trace = { path = "../trace" }
 litway-video = { path = "../video", default-features = false }
 memmap2 = "0.9"
 nix = { version = "0.30", features = ["socket", "uio", "fs", "poll", "process", "signal", "term"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "fs", "sync", "time", "signal", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"] }

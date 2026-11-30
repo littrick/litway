@@ -196,7 +196,7 @@ fn shared_context() -> Option<&'static VideoContext> {
     CONTEXT
         .get_or_init(|| {
             let context = VideoContextBuilder::new()
-                .app_name("litway-server")
+                .app_name("litwayd")
                 .app_version(0, 1, 0)
                 .require_encode(Codec::H264)
                 .build();

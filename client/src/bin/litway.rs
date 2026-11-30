@@ -25,7 +25,7 @@ use windows::Win32::System::Console::{
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "litway-client",
+    name = "litway",
     version,
     about = "litway frame client",
     subcommand_precedence_over_arg = true
@@ -750,7 +750,7 @@ fn stdin_relay_bytes(tx: &tokio::sync::mpsc::Sender<Vec<u8>>) {
 #[cfg(not(windows))]
 fn spawn_stdin_relay(tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
     let spawned = std::thread::Builder::new()
-        .name("litway-client-stdin".into())
+        .name("litway-stdin".into())
         .spawn(move || stdin_relay_bytes(&tx));
     if let Err(error) = spawned {
         tracing::warn!(%error, "failed to start stdin relay");
@@ -762,7 +762,7 @@ fn spawn_stdin_relay(tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
 #[cfg(windows)]
 fn spawn_stdin_relay(tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
     let spawned = std::thread::Builder::new()
-        .name("litway-client-stdin".into())
+        .name("litway-stdin".into())
         .spawn(move || {
             // SAFETY: 只查询/读取 stdin 控制台输入。
             let handle = match unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
@@ -989,7 +989,7 @@ fn spawn_network_thread(
     request: litway_client::net::SessionRequest,
 ) -> anyhow::Result<()> {
     std::thread::Builder::new()
-        .name("litway-client-net".into())
+        .name("litway-net".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -1093,7 +1093,7 @@ async fn run_session(args: RunArgs, control_path: Option<PathBuf>) -> anyhow::Re
         codec = ?args.codec,
         command = ?args.command,
         control = ?control_path,
-        "litway-client run"
+        "litway run"
     );
 
     if gui {
@@ -1138,7 +1138,7 @@ async fn async_main() -> anyhow::Result<()> {
         Some(Command::Run(run)) => run_session(run, run_monitor).await,
         Some(Command::Ssh { args }) => {
             // ssh 隧道尚未实现：先接收参数并原样报告，不建立任何连接。
-            eprintln!("litway-client: ssh transport 尚未实现；ssh 参数: {args:?}");
+            eprintln!("litway: ssh transport 尚未实现；ssh 参数: {args:?}");
             Ok(())
         }
     }
@@ -1194,9 +1194,9 @@ mod cli_tests {
     /// monitor endpoint 的默认文件名随平台不同（Windows 用 TCP 端口文件）。
     fn default_name() -> &'static str {
         if cfg!(windows) {
-            "litway-client.port"
+            "litway.port"
         } else {
-            "litway-client.sock"
+            "litway.sock"
         }
     }
 
@@ -1221,7 +1221,7 @@ mod cli_tests {
         .unwrap_err();
         let message = format!("{err:#}");
         assert!(
-            message.contains("start the client with --monitor"),
+            message.contains("start litway with --monitor"),
             "unexpected error: {message}"
         );
     }
@@ -1255,13 +1255,13 @@ mod cli_tests {
     #[test]
     fn monitor_flags_parse() {
         let cli =
-            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1", "--monitor"])
+            Cli::try_parse_from(["litway", "--connect", "127.0.0.1:1", "--monitor"])
                 .unwrap();
         assert!(cli.monitor);
         assert!(cli.monitor_path.is_none());
 
         let cli = Cli::try_parse_from([
-            "litway-client",
+            "litway",
             "--connect",
             "127.0.0.1:1",
             "--monitor-path",
@@ -1272,7 +1272,7 @@ mod cli_tests {
         assert_eq!(cli.monitor_path, Some(PathBuf::from("/tmp/x.sock")));
 
         let cli =
-            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1"]).unwrap();
+            Cli::try_parse_from(["litway", "--connect", "127.0.0.1:1"]).unwrap();
         assert!(!cli.monitor);
         assert!(cli.monitor_path.is_none());
     }
@@ -1280,7 +1280,7 @@ mod cli_tests {
     #[test]
     fn tcp_subcommand_matches_default_run() {
         let cli =
-            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1", "tcp"]).unwrap();
+            Cli::try_parse_from(["litway", "--connect", "127.0.0.1:1", "tcp"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Tcp)));
         assert_eq!(cli.run.connect.as_deref(), Some("127.0.0.1:1"));
     }
@@ -1288,7 +1288,7 @@ mod cli_tests {
     #[test]
     fn ssh_collects_arbitrary_trailing_args() {
         let cli = Cli::try_parse_from([
-            "litway-client",
+            "litway",
             "--connect",
             "127.0.0.1:1",
             "--fps",
@@ -1321,7 +1321,7 @@ mod cli_tests {
     #[test]
     fn ssh_keeps_global_flags_after_it() {
         // ssh 之后的 `--monitor` 属于 ssh 自身，不再被 litway 消费。
-        let cli = Cli::try_parse_from(["litway-client", "ssh", "host", "--monitor"]).unwrap();
+        let cli = Cli::try_parse_from(["litway", "ssh", "host", "--monitor"]).unwrap();
         assert!(!cli.monitor);
         match cli.command {
             Some(Command::Ssh { args }) => {
@@ -1335,7 +1335,7 @@ mod cli_tests {
     fn litway_args_go_before_subcommand() {
         // tcp 之后的 litway 参数不会被接受（litway 参数必须放在子命令之前）。
         assert!(
-            Cli::try_parse_from(["litway-client", "tcp", "--connect", "127.0.0.1:1"]).is_err()
+            Cli::try_parse_from(["litway", "tcp", "--connect", "127.0.0.1:1"]).is_err()
         );
     }
 
@@ -1353,18 +1353,18 @@ mod cli_tests {
     #[test]
     fn hud_defaults_off_and_parses_flag() {
         let cli =
-            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1"]).unwrap();
+            Cli::try_parse_from(["litway", "--connect", "127.0.0.1:1"]).unwrap();
         assert!(!cli.run.hud, "HUD 默认关闭");
 
         let cli =
-            Cli::try_parse_from(["litway-client", "--connect", "127.0.0.1:1", "--hud"]).unwrap();
+            Cli::try_parse_from(["litway", "--connect", "127.0.0.1:1", "--hud"]).unwrap();
         assert!(cli.run.hud, "--hud 应开启 HUD");
     }
 
     #[test]
     fn default_without_subcommand_is_run() {
         let cli = Cli::try_parse_from([
-            "litway-client",
+            "litway",
             "--connect",
             "127.0.0.1:1",
             "--no-gui",
@@ -1384,12 +1384,12 @@ mod cli_tests {
     #[test]
     fn connect_has_no_default_value() {
         // run 必须显式 --connect；tcp/ssh 子命令本身不强制。
-        let cli = Cli::try_parse_from(["litway-client"]).unwrap();
+        let cli = Cli::try_parse_from(["litway"]).unwrap();
         assert!(cli.command.is_none());
         assert!(cli.run.connect.is_none());
         assert!(cli.run.command.is_empty());
 
-        let cli = Cli::try_parse_from(["litway-client", "tcp"]).unwrap();
+        let cli = Cli::try_parse_from(["litway", "tcp"]).unwrap();
         assert!(cli.run.connect.is_none());
         assert!(matches!(cli.command, Some(Command::Tcp)));
     }
@@ -1397,13 +1397,13 @@ mod cli_tests {
     #[test]
     fn explicit_run_alias_still_parses() {
         let cli =
-            Cli::try_parse_from(["litway-client", "run", "--connect", "127.0.0.1:1"]).unwrap();
+            Cli::try_parse_from(["litway", "run", "--connect", "127.0.0.1:1"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Run(_))));
     }
 
     #[test]
     fn monitor_commands_are_moved_to_litway_ctl() {
-        // 观察/控制命令不再属于 litway-client。
+        // 观察/控制命令不再属于 litway。
         for args in [
             vec!["monitor", "list"],
             vec!["monitor", "close", "--window", "1"],
@@ -1419,7 +1419,7 @@ mod cli_tests {
             vec!["configure-window", "1"],
             vec!["close-window", "1"],
         ] {
-            let mut argv = vec!["litway-client"];
+            let mut argv = vec!["litway"];
             argv.extend_from_slice(&args);
             assert!(
                 Cli::try_parse_from(argv).is_err(),

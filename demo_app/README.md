@@ -52,7 +52,7 @@ client 会把它放进自己的 session compositor（指针/键盘输入只对�
 compositor 生效）：
 
 ```sh
-litway-client run --connect 127.0.0.1:7878 --audio on \
+litway run --connect 127.0.0.1:7878 --audio on \
     -- /work/target/release/gpui_demo --width 960 --height 540
 ```
 

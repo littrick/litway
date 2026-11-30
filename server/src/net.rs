@@ -2495,8 +2495,8 @@ mod tests {
             ListenTarget::Tcp("127.0.0.1:7878".to_string())
         );
         assert_eq!(
-            parse_listen("unix:/tmp/litway-client.sock"),
-            ListenTarget::Unix(std::path::PathBuf::from("/tmp/litway-client.sock"))
+            parse_listen("unix:/tmp/litway.sock"),
+            ListenTarget::Unix(std::path::PathBuf::from("/tmp/litway.sock"))
         );
     }
 

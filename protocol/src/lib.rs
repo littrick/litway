@@ -1,4 +1,4 @@
-//! Wire protocol shared by `litway-server` and `litway-client`.
+//! Wire protocol shared by `litwayd` and `litway`.
 //!
 //! 私有协议只承载三类消息：
 //! - `kind=0`：控制消息（postcard 编码的枚举）

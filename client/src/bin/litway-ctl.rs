@@ -1,6 +1,6 @@
-//! litway-ctl：观察/控制正在运行的 litway-client。
+//! litway-ctl：观察/控制正在运行的 litway。
 //!
-//! 独立于 `litway-client` 的本地控制工具。run 时加 `--monitor` 才会创建
+//! 独立于 `litway` 的本地控制工具。run 时加 `--monitor` 才会创建
 //! endpoint；本工具自身不创建，只连接。
 
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use litway_client::ctl_cli::{self, CtlCommand};
 #[derive(Debug, Parser)]
 #[command(name = "litway-ctl", version, about = "litway local monitor/control")]
 struct Cli {
-    /// 覆盖 monitor endpoint 路径（默认 XDG_RUNTIME_DIR/litway-client.sock）；
+    /// 覆盖 monitor endpoint 路径（默认 XDG_RUNTIME_DIR/litway.sock）；
     /// 空字符串表示使用默认路径。
     #[arg(long, global = true, value_name = "PATH")]
     monitor_path: Option<PathBuf>,

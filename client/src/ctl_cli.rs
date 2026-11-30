@@ -1,4 +1,4 @@
-//! `litway-ctl` 与 `litway-client` 共用的本地 monitor 控制命令。
+//! `litway-ctl` 与 `litway` 共用的本地 monitor 控制命令。
 //!
 //! 观察/控制命令（list/screenshot/configure/...）现在独立成 `litway-ctl`
 //! 二进制；这里存放两者共用的 CLI 形状、endpoint 解析、请求封装与文本输出。
@@ -146,16 +146,16 @@ pub enum CtlCommand {
 pub fn default_endpoint_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         let name = if cfg!(windows) {
-            "litway-client.port"
+            "litway.port"
         } else {
-            "litway-client.sock"
+            "litway.sock"
         };
         return PathBuf::from(dir).join(name);
     }
     let name = if cfg!(windows) {
-        "litway-client.port"
+        "litway.port"
     } else {
-        "litway-client.sock"
+        "litway.sock"
     };
     std::env::temp_dir().join(name)
 }
@@ -184,7 +184,7 @@ pub fn query_endpoint(explicit: &Option<PathBuf>) -> PathBuf {
 pub async fn request(path: &Path, req: CtlReq) -> anyhow::Result<CtlRes> {
     control::request(path, req).await.with_context(|| {
         format!(
-            "cannot reach monitor endpoint {}; start the client with --monitor",
+            "cannot reach monitor endpoint {}; start litway with --monitor",
             path.display()
         )
     })

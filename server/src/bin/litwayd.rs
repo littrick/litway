@@ -17,7 +17,7 @@ use litway_server::{
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "litway-server",
+    name = "litwayd",
     version,
     about = "Headless Wayland compositor endpoint + frame server"
 )]
@@ -277,7 +277,7 @@ async fn main() -> Result<()> {
         width = ?cli.width,
         height = ?cli.height,
         fps = ?cli.fps,
-        "litway-server starting"
+        "litwayd starting"
     );
 
     // 沙盒不做 namespace，GPU 设备节点由宿主共享；启动前探测一次，

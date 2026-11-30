@@ -68,6 +68,37 @@ fn upload_interval(window_count: usize) -> Duration {
     ))
 }
 
+/// 从右下角开始窗口 resize。
+///
+/// Windows 的 GPUI 没有实现 `start_window_resize`（默认是 no-op），且它会
+/// 拦截 `WM_NCLBUTTONDOWN` 当成 GPUI 点击。这里用
+/// `WM_SYSCOMMAND | SC_SIZE | WMSZ_BOTTOMRIGHT`（GPUI 对该消息返回 None，
+/// 交给 DefWindowProc 进入原生缩放循环）；其他平台仍走 GPUI 的
+/// `start_window_resize`。
+fn start_bottom_right_resize(window: &mut Window) {
+    #[cfg(windows)]
+    if let Some(hwnd) = win32_hwnd(window) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, SC_SIZE, WMSZ_BOTTOMRIGHT, WM_SYSCOMMAND,
+        };
+        // SAFETY: hwnd 来自当前窗口；ReleaseCapture 让系统缩放循环接管
+        // 鼠标，PostMessage 只投递系统命令。
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_SYSCOMMAND,
+                WPARAM((SC_SIZE | WMSZ_BOTTOMRIGHT) as usize),
+                LPARAM(0),
+            );
+        }
+        return;
+    }
+    window.start_window_resize(ResizeEdge::BottomRight);
+}
+
 /// 内容区边缘 12px 内视为窗口 resize 命中区。
 fn content_resize_edge(x: f32, y: f32, width: f32, height: f32) -> Option<ResizeEdge> {
     let left = x <= 12.0;
@@ -735,6 +766,10 @@ struct WindowView {
     /// 缓存的 HUD 文本；每 250ms 重建一次，render 只做克隆/排版。
     hud: Vec<HudLine>,
     hud_built_at: Option<Instant>,
+    /// 右下角 resize 手柄最近一次按下的时刻（双击关闭判定）。
+    grip_last_click: Option<Instant>,
+    /// 手柄按下后等待拖动；移动超过阈值才启动系统 resize。
+    grip_press: Option<(Instant, Point<Pixels>)>,
     /// 已应用到本地窗口的光标形状，避免每帧重复设置。
     cursor_shape: CursorShape,
     /// 本地 IME 组词状态；InputHandler 与键盘转发共用。
@@ -791,6 +826,8 @@ impl WindowView {
             last_hud_at: Instant::now(),
             hud: Vec::new(),
             hud_built_at: None,
+            grip_last_click: None,
+            grip_press: None,
             cursor_shape,
             ime_local: Arc::new(Mutex::new(ImeLocal::default())),
             forwarded_keys: Mutex::new(HashSet::new()),
@@ -1916,6 +1953,7 @@ impl Render for WindowView {
                                 })),
                         )
                     })
+                    // 右下角 resize 手柄：拖拽缩放，双击关闭窗口。
                     .when(!self.is_popup, |el| {
                         el.child(
                             div()
@@ -1924,7 +1962,68 @@ impl Render for WindowView {
                                 .bottom_0()
                                 .right_0()
                                 .size(px(16.))
-                                .bg(rgb(0x444444)),
+                                .bg(rgb(0x444444))
+                                .cursor_nwse_resize()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, _| {
+                                        tracing::debug!(
+                                            click_count = event.click_count,
+                                            x = f32::from(event.position.x),
+                                            y = f32::from(event.position.y),
+                                            "resize grip down"
+                                        );
+                                        let now = Instant::now();
+                                        // 双击关闭：不依赖 GPUI click_count——
+                                        // 首次按下若立即进入系统缩放循环，UI
+                                        // 忙时第二次点击可能被循环吞掉。
+                                        let double = this.grip_last_click.is_some_and(|at| {
+                                            now.duration_since(at) <= Duration::from_millis(400)
+                                        });
+                                        this.grip_last_click = Some(now);
+                                        if double {
+                                            tracing::info!("resize grip double-click; closing");
+                                            this.grip_last_click = None;
+                                            this.grip_press = None;
+                                            this.request_close(window);
+                                            return;
+                                        }
+                                        // 先只记录按下；等真的拖动再进入 resize。
+                                        this.grip_press = Some((now, event.position));
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(
+                                    |this, event: &MouseMoveEvent, window, _| {
+                                        let Some((pressed_at, start)) = this.grip_press else {
+                                            return;
+                                        };
+                                        if pressed_at.elapsed() > Duration::from_secs(2) {
+                                            this.grip_press = None;
+                                            return;
+                                        }
+                                        let dx = f32::from(event.position.x - start.x).abs();
+                                        let dy = f32::from(event.position.y - start.y).abs();
+                                        if dx < 2.0 && dy < 2.0 {
+                                            return;
+                                        }
+                                        this.grip_press = None;
+                                        this.grip_last_click = None;
+                                        if window.is_fullscreen() {
+                                            return;
+                                        }
+                                        tracing::debug!("resize grip drag start");
+                                        if window.is_maximized() {
+                                            restore_window(window);
+                                        }
+                                        start_bottom_right_resize(window);
+                                    },
+                                ))
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _event: &MouseUpEvent, _, _| {
+                                        this.grip_press = None;
+                                    }),
+                                ),
                         )
                     }),
             )

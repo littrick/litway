@@ -150,6 +150,12 @@ fn win32_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     }
 }
 
+/// 首个窗口创建失败时视为致命：显示环境不可用，重试只会刷日志。
+/// popup 依赖父窗口，不应单独触发退出。
+fn first_window_failure_is_fatal(opened_any: bool, is_popup: bool) -> bool {
+    !opened_any && !is_popup
+}
+
 /// 启动 GPUI 主循环。调用方应在主线程调用，tokio 网络任务在后台运行。
 pub fn run(
     state: Arc<ClientState>,
@@ -162,6 +168,11 @@ pub fn run(
         // GPUI 在最后一个窗口移除后会返回；若 Launch 仍存活，等待新窗口
         // 出现后重新启动 Application。
         std::thread::sleep(Duration::from_millis(50));
+        // 无法创建首批窗口属于环境问题（缺少显示服务等），重试没有意义，
+        // 直接以错误退出，避免进程无限重试。
+        if let Some(error) = state.ui_error() {
+            anyhow::bail!(error);
+        }
         if let Some(error) = state.connection_error() {
             anyhow::bail!(error);
         }
@@ -198,6 +209,8 @@ fn run_gui(
         let state = state.clone();
         cx.spawn(async move |cx| {
             let mut windows: HashMap<WindowId, WindowHandle<WindowView>> = HashMap::new();
+            // 是否成功打开过任何窗口；首个窗口就失败说明显示环境不可用。
+            let mut opened_any = false;
             loop {
                 // 新的 Application 已经启动（或本 Application 已退出）：旧循环
                 // 必须立即退出，不能再碰 state/建窗。
@@ -400,10 +413,18 @@ fn run_gui(
                                 });
                             });
                             windows.insert(id, handle);
+                            opened_any = true;
                             tracing::info!(window = id, "opened GPUI window");
                         }
                         Err(error) => {
-                            tracing::warn!(window = id, %error, "打开 GPUI 窗口失败");
+                            tracing::error!(window = id, %error, "打开 GPUI 窗口失败");
+                            // 一个窗口都没成功过时，多半是 DISPLAY/WAYLAND_DISPLAY
+                            // 缺失或显示服务不可用；继续重试只会刷日志，直接退出。
+                            if first_window_failure_is_fatal(opened_any, is_popup) {
+                                state.set_ui_error(format!("无法创建 GPUI 窗口: {error}"));
+                                let _ = cx.update(|cx| cx.quit());
+                                return;
+                            }
                         }
                     }
                 }
@@ -2879,6 +2900,15 @@ fn frame_image(prepared: PreparedFrame) -> Option<Arc<RenderImage>> {
 mod tests {
     use super::*;
     use litway_protocol::{AppId, Frame, PixelFormat};
+
+    #[test]
+    fn first_window_failure_is_fatal_only_before_any_window() {
+        assert!(first_window_failure_is_fatal(false, false));
+        // 已经成功开过窗口时，后续窗口失败可能是瞬时的，不应退出。
+        assert!(!first_window_failure_is_fatal(true, false));
+        // popup 依赖父窗口，失败不单独触发退出。
+        assert!(!first_window_failure_is_fatal(false, true));
+    }
 
     #[test]
     fn content_resize_edge_hits_only_edges() {

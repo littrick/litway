@@ -1235,6 +1235,28 @@ fn should_use_software_vulkan(configured: bool, has_dri: bool, has_icd: bool) ->
     !configured && !has_dri && has_icd
 }
 
+/// GPUI 在 Linux 上需要 `DISPLAY` 或 `WAYLAND_DISPLAY`；空值等同未设置。
+#[cfg(target_os = "linux")]
+fn has_display(wayland: Option<&str>, x11: Option<&str>) -> bool {
+    [wayland, x11]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_empty())
+}
+
+/// GUI 模式下缺少显示环境时立即报错，避免连上 server 后卡在无法建窗的循环里。
+#[cfg(target_os = "linux")]
+fn ensure_display_available() -> anyhow::Result<()> {
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let x11 = std::env::var("DISPLAY").ok();
+    if has_display(wayland.as_deref(), x11.as_deref()) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "无法打开 GUI 窗口：未设置 DISPLAY 或 WAYLAND_DISPLAY（可用 --no-gui 无窗口运行）"
+    )
+}
+
 /// 建立并运行一个 client session。
 async fn run_session(
     endpoint: Endpoint,
@@ -1243,6 +1265,11 @@ async fn run_session(
     control_path: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let gui = !args.no_gui;
+    // 没有显示服务时 GPUI 建窗必然失败；先失败再连接，避免无谓的远端启动。
+    #[cfg(target_os = "linux")]
+    if gui {
+        ensure_display_available()?;
+    }
     // 客户端显式配置：优先级最高，server 不再套用默认上限。
     let request = litway_client::net::SessionRequest {
         encode: match args.codec {
@@ -1323,6 +1350,8 @@ async fn async_main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::has_display;
     use super::is_loopback_connect;
     use super::log_filter_spec;
     #[cfg(target_os = "linux")]
@@ -1347,6 +1376,19 @@ mod tests {
             assert!(!should_use_software_vulkan(true, false, true));
             assert!(!should_use_software_vulkan(false, true, true));
             assert!(!should_use_software_vulkan(false, false, false));
+        }
+    }
+
+    #[test]
+    fn display_requires_non_empty_wayland_or_x11() {
+        #[cfg(target_os = "linux")]
+        {
+            assert!(has_display(Some("wayland-0"), None));
+            assert!(has_display(None, Some(":0")));
+            // 空字符串等同未设置（GPUI 也会报 neither ... is set）。
+            assert!(has_display(Some(""), Some(":0")));
+            assert!(!has_display(Some(""), Some("")));
+            assert!(!has_display(None, None));
         }
     }
 

@@ -472,6 +472,8 @@ pub struct ClientState {
     closed_windows: Mutex<BTreeSet<WindowId>>,
     /// server 连接已断开的原因；GUI 主循环据此退出。
     connection_error: Mutex<Option<String>>,
+    /// 本地 UI 的致命错误（如首个 GPUI 窗口无法创建）；GUI 主循环据此退出。
+    ui_error: Mutex<Option<String>>,
     launch_exited: AtomicBool,
     launch_code: AtomicI32,
     /// Launch 进程退出时刻；用于给“launcher 退出后 GUI 才建窗口”留缓冲。
@@ -510,6 +512,7 @@ impl Default for ClientState {
             audio_dropped: AtomicU64::new(0),
             closed_windows: Mutex::new(BTreeSet::new()),
             connection_error: Mutex::new(None),
+            ui_error: Mutex::new(None),
             launch_exited: AtomicBool::new(false),
             launch_code: AtomicI32::new(0),
             launch_exited_at: Mutex::new(None),
@@ -727,6 +730,18 @@ impl ClientState {
             .lock()
             .expect("connection error poisoned")
             .clone()
+    }
+
+    /// 记录本地 UI 致命错误；只保留第一条，避免重复建窗时覆盖根因。
+    pub fn set_ui_error(&self, reason: String) {
+        let mut slot = self.ui_error.lock().expect("ui error poisoned");
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
+    }
+
+    pub fn ui_error(&self) -> Option<String> {
+        self.ui_error.lock().expect("ui error poisoned").clone()
     }
 
     pub fn set_launch_exited(&self, code: Option<i32>) {

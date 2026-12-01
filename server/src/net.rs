@@ -25,14 +25,9 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 use tracing::Instrument;
 
 use crate::compositor::CompositorCmd;
-#[cfg(not(target_env = "musl"))]
 use litway_video::{EncodeFrame, EncodeOutput, EncodedPacket, VideoEncoder};
 
-#[cfg(not(target_env = "musl"))]
 type EncoderMap = HashMap<WindowId, Option<Box<dyn VideoEncoder>>>;
-#[cfg(target_env = "musl")]
-type EncoderMap = ();
-#[cfg(not(target_env = "musl"))]
 type VideoJob = tokio::task::JoinHandle<(Box<dyn VideoEncoder>, EncodeOutput)>;
 
 /// 一次 scan 中待发送的视频帧。H.264 编码以 spawn_blocking 并发执行，
@@ -43,7 +38,6 @@ enum PendingVideo {
         pixels: Arc<Vec<u8>>,
         window: Option<Arc<WindowState>>,
     },
-    #[cfg(not(target_env = "musl"))]
     Encoded {
         meta: FrameMeta,
         window: Option<Arc<WindowState>>,
@@ -58,7 +52,6 @@ use crate::registry::{
 };
 use crate::session::SessionManager;
 use crate::traffic::TrafficCounters;
-#[cfg(not(target_env = "musl"))]
 use litway_protocol::FrameCodec;
 use litway_protocol::codec::{
     AUDIO_CHUNK_BYTES, CodecError, KIND_CONTROL, KIND_STDIO, MAX_FRAME_BYTES, STDIO_STDERR,
@@ -1486,7 +1479,6 @@ fn should_hide_auxiliary(window: &WindowState) -> bool {
 }
 
 /// 生成用于发送的 H264 FrameMeta。
-#[cfg(not(target_env = "musl"))]
 fn encoded_meta(raw: &FrameMeta, width: u32, height: u32, len: usize) -> FrameMeta {
     let mut meta = raw.clone();
     meta.codec = FrameCodec::H264;
@@ -1506,7 +1498,6 @@ fn queue_video_frame(
     jobs: &mut Vec<PendingVideo>,
     raw_only: bool,
 ) {
-    #[cfg(not(target_env = "musl"))]
     if !raw_only && registry.video_codec() == FrameCodec::H264 && frame.meta.window != 0 {
         let width = frame.meta.width;
         let height = frame.meta.height;
@@ -1590,8 +1581,6 @@ fn queue_video_frame(
             return;
         }
     }
-    #[cfg(target_env = "musl")]
-    let _ = (registry, encoders, raw_only);
     if frame.pixels.is_empty() {
         // dmabuf 帧在 raw 模式下无法发送；关闭零拷贝让 compositor 重新
         // 发布 CPU 像素（与编码器不支持 dmabuf 时的处理一致）。
@@ -1609,7 +1598,6 @@ fn queue_video_frame(
 
 /// 写出一帧已编码数据；流水线后端返回的 packet 可能对应更早的输入，
 /// 用 serial 找回当时的 FrameMeta。
-#[cfg(not(target_env = "musl"))]
 async fn write_encoded_packet<W>(
     writer: &Arc<Mutex<W>>,
     window_id: WindowId,
@@ -1678,11 +1666,6 @@ async fn flush_video_jobs<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    #[cfg(target_env = "musl")]
-    let _ = registry;
-    #[cfg(target_env = "musl")]
-    let _ = encoders;
-    #[cfg_attr(target_env = "musl", allow(unused_mut))]
     let mut all_sent = true;
     for job in jobs {
         match job {
@@ -1720,7 +1703,6 @@ where
                     window.metrics.record_output(0, 0);
                 }
             }
-            #[cfg(not(target_env = "musl"))]
             PendingVideo::Encoded {
                 meta,
                 window,
@@ -1802,7 +1784,6 @@ where
     );
     let all_sent =
         flush_video_jobs(writer, registry, encoders, &mut pending_metas, jobs).await?;
-    #[cfg(not(target_env = "musl"))]
     flush_pending_encoders(writer, registry, encoders, &mut pending_metas).await?;
     Ok(all_sent)
 }
@@ -1888,7 +1869,6 @@ where
                 }
             }
             _ = flush_tick.tick() => {
-                #[cfg(not(target_env = "musl"))]
                 if encoders
                     .iter()
                     .any(|(_, slot)| slot.as_ref().is_some_and(|encoder| encoder.has_pending()))
@@ -1952,7 +1932,6 @@ where
 }
 
 /// 把流水线里剩余帧排空并写 TCP；没有 pending 的窗口不处理。
-#[cfg(not(target_env = "musl"))]
 async fn flush_pending_encoders<W>(
     writer: &Arc<Mutex<W>>,
     registry: &AppRegistry,

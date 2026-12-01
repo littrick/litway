@@ -36,8 +36,8 @@ assets = [
     ["target/release/litwayd", "usr/bin/", "755"],
 ]
 
-# 静态 musl 变体：没有任何运行时依赖。musl 下 openh264/vaapi 被条件编译
-# 排除，litwayd 没有 H.264 编码器，所有连接都发送 raw 帧。
+# 静态 musl 变体：没有任何运行时依赖。musl 下 VA-API/Vulkan 需要动态
+# 加载驱动而不可用；OpenH264 以静态 C++ 链接进二进制，可软件编码 H.264。
 [package.metadata.deb.variants.static]
 name = "litwayd-static"
 depends = "$auto"
@@ -45,8 +45,8 @@ recommends = ""
 suggests = ""
 extended-description = """\
 litwayd 的静态 musl 构建：不依赖 glibc、libva 等运行时库。
-musl 下不编译 H.264/VA-API 编码后端，所有帧以 raw 发送；
-unix socket 与 TCP 均可用，但 TCP 带宽占用很高，建议本地或局域网使用。"""
+内含 OpenH264 软件编码，客户端请求 H.264 时使用；不包含需要
+动态加载驱动的 VA-API/Vulkan 硬件编码；本地 unix socket 默认 raw。"""
 assets = [
     ["target/release/litwayd", "usr/bin/", "755"],
 ]

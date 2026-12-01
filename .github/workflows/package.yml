@@ -67,17 +67,22 @@ jobs:
           rustup target add aarch64-unknown-linux-musl
           rustc -V
 
-      - name: Install cross linker
+      - name: Install musl cross toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          curl -L -o /tmp/aarch64-musl.tar.xz \
+            https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/aarch64--musl--stable-2024.05-1.tar.xz
+          tar -xJf /tmp/aarch64-musl.tar.xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/aarch64--musl--stable-2024.05-1/bin" >> "$GITHUB_PATH"
 
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked --version 3.8.0
 
       - name: Build static litwayd (aarch64 musl)
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-buildroot-linux-musl-gcc
+          CXX_aarch64_unknown_linux_musl: aarch64-buildroot-linux-musl-g++
+          AR_aarch64_unknown_linux_musl: aarch64-buildroot-linux-musl-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-buildroot-linux-musl-gcc
         run: |
           cargo build --release --locked -p litway-server --bin litwayd \
             --target aarch64-unknown-linux-musl

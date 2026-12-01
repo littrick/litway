@@ -1,7 +1,7 @@
 //! 视频编码抽象层。
 //!
 //! server 只依赖这里的 trait 和帧格式；具体后端可替换：
-//! - `openh264`：CPU 软件编码，始终可用（musl 静态构建除外）；
+//! - `openh264`：CPU 软件编码，始终可用（含 musl 静态构建）；
 //! - `vulkan`：Vulkan Video H.264 硬件编码，经 pixelforge 调用；
 //! - `vaapi`：VA-API H.264 硬件编码（Linux，需 `vaapi` feature）。
 //!
@@ -16,7 +16,6 @@ use litway_protocol::PixelFormat;
 mod convert;
 #[cfg(unix)]
 mod dmabuf;
-#[cfg(not(target_env = "musl"))]
 mod openh264;
 #[cfg(all(feature = "vaapi", target_os = "linux", not(target_env = "musl")))]
 mod vaapi;
@@ -264,66 +263,64 @@ pub fn dmabuf_available() -> bool {
 
 /// 按策略创建编码器；所有后端都不可用时返回 `None`（调用方回退 raw）。
 pub fn new_encoder(config: EncoderConfig) -> Option<Box<dyn VideoEncoder>> {
-    #[cfg(not(target_env = "musl"))]
-    {
-        let resolved = if config.choice == BackendChoice::Auto {
-            auto_backend()
-        } else {
-            config.choice
-        };
+    let resolved = if config.choice == BackendChoice::Auto {
+        auto_backend()
+    } else {
+        config.choice
+    };
 
-        #[cfg(all(feature = "vaapi", target_os = "linux"))]
-        if resolved == BackendChoice::Vaapi
+    #[cfg(all(feature = "vaapi", target_os = "linux", not(target_env = "musl")))]
+    if resolved == BackendChoice::Vaapi
+        && let Some(encoder) = vaapi::VaapiEncoder::new(config)
+    {
+        return Some(Box::new(encoder));
+    }
+    #[cfg(all(feature = "vaapi", target_os = "linux", not(target_env = "musl")))]
+    if resolved == BackendChoice::Vaapi {
+        tracing::warn!("VA-API encoder unavailable; falling back");
+    }
+    #[cfg(not(all(
+        feature = "vaapi",
+        target_os = "linux",
+        not(target_env = "musl")
+    )))]
+    if config.choice == BackendChoice::Vaapi {
+        tracing::warn!(
+            "VA-API backend not compiled for this target; \
+             falling back to OpenH264"
+        );
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    if resolved == BackendChoice::Vulkan
+        && let Some(encoder) = vulkan::VulkanEncoder::new(config)
+    {
+        return Some(Box::new(encoder));
+    }
+    #[cfg(not(target_env = "musl"))]
+    if resolved == BackendChoice::Vulkan {
+        tracing::warn!("vulkan encoder unavailable; falling back");
+    }
+
+    // auto 的备选：首选硬件后端创建失败时，再试另一个硬件后端。
+    if config.choice == BackendChoice::Auto && resolved != BackendChoice::OpenH264 {
+        #[cfg(all(feature = "vaapi", target_os = "linux", not(target_env = "musl")))]
+        if resolved != BackendChoice::Vaapi
             && let Some(encoder) = vaapi::VaapiEncoder::new(config)
         {
+            tracing::info!(backend = "vaapi", "using fallback video encoder");
             return Some(Box::new(encoder));
         }
-        #[cfg(all(feature = "vaapi", target_os = "linux"))]
-        if resolved == BackendChoice::Vaapi {
-            tracing::warn!("VA-API encoder unavailable; falling back");
-        }
-        #[cfg(not(all(feature = "vaapi", target_os = "linux")))]
-        if config.choice == BackendChoice::Vaapi {
-            tracing::warn!(
-                "VA-API backend not compiled for this target; \
-                 falling back to OpenH264"
-            );
-        }
-
-        if resolved == BackendChoice::Vulkan
+        #[cfg(not(target_env = "musl"))]
+        if resolved != BackendChoice::Vulkan
             && let Some(encoder) = vulkan::VulkanEncoder::new(config)
         {
+            tracing::info!(backend = "vulkan", "using fallback video encoder");
             return Some(Box::new(encoder));
         }
-        if resolved == BackendChoice::Vulkan {
-            tracing::warn!("vulkan encoder unavailable; falling back");
-        }
-
-        // auto 的备选：首选硬件后端创建失败时，再试另一个硬件后端。
-        if config.choice == BackendChoice::Auto && resolved != BackendChoice::OpenH264 {
-            #[cfg(all(feature = "vaapi", target_os = "linux"))]
-            if resolved != BackendChoice::Vaapi
-                && let Some(encoder) = vaapi::VaapiEncoder::new(config)
-            {
-                tracing::info!(backend = "vaapi", "using fallback video encoder");
-                return Some(Box::new(encoder));
-            }
-            if resolved != BackendChoice::Vulkan
-                && let Some(encoder) = vulkan::VulkanEncoder::new(config)
-            {
-                tracing::info!(backend = "vulkan", "using fallback video encoder");
-                return Some(Box::new(encoder));
-            }
-        }
-
-        openh264::OpenH264Encoder::new(config).map(|encoder| Box::new(encoder) as _)
     }
 
-    #[cfg(target_env = "musl")]
-    {
-        let _ = config;
-        None
-    }
+    openh264::OpenH264Encoder::new(config).map(|encoder| Box::new(encoder) as _)
 }
 
 /// 测试辅助：同步语义地拿到一帧的编码结果（流水线后端会 flush）。

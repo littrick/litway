@@ -126,7 +126,11 @@ fn wix_build(
     output: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let wix = wix_binary();
-    println!("== WiX {arch} → {} ==", output.display());
+    println!(
+        "== WiX {arch}（{}）→ {} ==",
+        wix.display(),
+        output.display()
+    );
     let status = Command::new(&wix)
         .current_dir(wix_dir)
         .args(["build", "package.wxs", "directories.wxs"])
@@ -137,30 +141,121 @@ fn wix_build(
         .args(["-d", &format!("Manufacturer={MANUFACTURER}")])
         .args(["-d", &format!("UpgradeCode={upgrade_code}")])
         .args(["-o", &output.to_string_lossy()])
-        .status()?;
+        .status()
+        .map_err(|error| format!("无法执行 {}: {error}", wix.display()))?;
     if !status.success() {
-        return Err(format!("WiX 构建 {arch} 失败").into());
+        return Err(format!("WiX 构建 {arch} 失败（{}）", wix.display()).into());
     }
     Ok(())
 }
 
-/// 查找 wix 可执行文件：`LITWAY_WIX`/`WIX` > dotnet global tool > PATH。
+/// 查找 wix 可执行文件。
+///
+/// 注意：Windows 上 WiX v3 的安装程序会设置 `WIX` 环境变量为**安装目录**
+/// （例如 `C:\Program Files (x86)\WiX Toolset v3.11\`），直接把它当程序
+/// 路径会得到 “program path has no file name”。因此：
+/// 优先 `LITWAY_WIX`（显式文件）和 dotnet global tool，最后才看 `WIX`，
+/// 且目录形式只接受其中的 `wix.exe`。
 fn wix_binary() -> PathBuf {
-    for key in ["LITWAY_WIX", "WIX"] {
-        if let Ok(path) = env::var(key)
-            && !path.is_empty()
-        {
-            return PathBuf::from(path);
-        }
-    }
-    if let Ok(home) = env::var("USERPROFILE") {
-        let candidate = Path::new(&home)
+    let explicit = env::var_os("LITWAY_WIX")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    let home_tool = env::var_os("USERPROFILE").map(|home| {
+        Path::new(&home)
             .join(".dotnet")
             .join("tools")
-            .join("wix.exe");
-        if candidate.exists() {
+            .join("wix.exe")
+    });
+    let wix_env = env::var_os("WIX")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    pick_wix(explicit, home_tool, wix_env)
+}
+
+fn pick_wix(
+    explicit: Option<PathBuf>,
+    home_tool: Option<PathBuf>,
+    wix_env: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    if let Some(path) = home_tool
+        && path.is_file()
+    {
+        return path;
+    }
+    if let Some(path) = wix_env {
+        if path.is_file() {
+            return path;
+        }
+        let candidate = path.join("wix.exe");
+        if candidate.is_file() {
             return candidate;
         }
     }
     PathBuf::from("wix")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir() -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "wix-package-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn explicit_wix_wins() {
+        let path = PathBuf::from("/opt/wix");
+        assert_eq!(
+            pick_wix(Some(path.clone()), Some(PathBuf::from("/home/x/wix.exe")), None),
+            path
+        );
+    }
+
+    #[test]
+    fn dotnet_tool_preferred_over_wix_env() {
+        let dir = temp_dir();
+        let tool = dir.join("wix.exe");
+        std::fs::write(&tool, b"").unwrap();
+        let env_dir = dir.join("v3");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        assert_eq!(pick_wix(None, Some(tool.clone()), Some(env_dir)), tool);
+    }
+
+    #[test]
+    fn wix_env_directory_resolves_wix_exe() {
+        let dir = temp_dir();
+        let candidate = dir.join("wix.exe");
+        std::fs::write(&candidate, b"").unwrap();
+        assert_eq!(pick_wix(None, None, Some(dir.clone())), candidate);
+    }
+
+    #[test]
+    fn wix_env_directory_without_exe_falls_back_to_path() {
+        let dir = temp_dir();
+        assert_eq!(
+            pick_wix(None, None, Some(dir)),
+            PathBuf::from("wix"),
+            "目录里没有 wix.exe 时不应把目录当程序"
+        );
+    }
+
+    #[test]
+    fn wix_env_file_is_used() {
+        let dir = temp_dir();
+        let file = dir.join("wix.exe");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(pick_wix(None, None, Some(file.clone())), file);
+    }
 }

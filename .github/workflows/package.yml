@@ -86,7 +86,12 @@ jobs:
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 6.0.2
-          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.dotnet\tools"
+          $tools = Join-Path $env:USERPROFILE ".dotnet\tools"
+          Add-Content -Path $env:GITHUB_PATH -Value $tools
+          # runner 镜像的 WIX 指向 WiX v3 安装目录，不能让 wix-package 误用。
+          Add-Content -Path $env:GITHUB_ENV -Value "LITWAY_WIX=$(Join-Path $tools 'wix.exe')"
+          Write-Host "WIX=$env:WIX"
+          Write-Host "LITWAY_WIX=$tools\wix.exe"
 
       - name: Build MSI packages
         shell: pwsh

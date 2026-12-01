@@ -29,11 +29,15 @@
    dotnet tool install -g wix
    ```
 
-   `wix` 不在 PATH 时可用环境变量指定：
+   `wix` 不在 PATH 时可用环境变量指定（必须是 `wix.exe` 文件路径）：
 
    ```sh
    set LITWAY_WIX=%USERPROFILE%\.dotnet\tools\wix.exe
    ```
+
+   查找顺序：`LITWAY_WIX` → `%USERPROFILE%\.dotnet\tools\wix.exe` →
+   `WIX`（仅文件，或包含 `wix.exe` 的目录）→ PATH 中的 `wix`。
+   Windows 上 WiX v3 会把 `WIX` 设为**安装目录**，不能直接当程序路径使用。
 
 ## 构建
 

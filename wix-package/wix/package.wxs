@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Package
+        Name="litway"
+        Manufacturer="$(var.Manufacturer)"
+        Version="$(var.AppVersion)"
+        UpgradeCode="$(var.UpgradeCode)"
+        Scope="perMachine"
+        Compressed="yes">
+
+        <MajorUpgrade DowngradeErrorMessage="已安装更高版本的 litway，请先卸载。" />
+        <MediaTemplate EmbedCab="yes" />
+
+        <Feature Id="Main" Title="litway" Level="1">
+            <ComponentGroupRef Id="Binaries" />
+            <ComponentGroupRef Id="Environment" />
+        </Feature>
+    </Package>
+</Wix>

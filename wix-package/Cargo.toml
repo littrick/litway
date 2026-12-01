@@ -1,0 +1,9 @@
+[package]
+name = "wix-package"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+uuid = { version = "1", features = ["v5"] }

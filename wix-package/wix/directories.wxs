@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Fragment>
+        <StandardDirectory Id="ProgramFiles6432Folder">
+            <Directory Id="INSTALLFOLDER" Name="litway">
+                <!-- 唯一的环境集成：安装目录追加到系统 PATH；卸载时移除。 -->
+                <Component Id="PathEnv" Guid="{6F2B6F5C-3E1B-4F7A-9E4D-2C8B1A7D9E31}" KeyPath="yes">
+                    <Environment
+                        Id="PATH"
+                        Name="PATH"
+                        Value="[INSTALLFOLDER]"
+                        Permanent="no"
+                        Part="last"
+                        Action="set"
+                        System="yes" />
+                </Component>
+
+                <Component Id="ClientExe" Guid="*">
+                    <File
+                        Id="LitwayExe"
+                        Source="$(var.BinDir)\litway.exe"
+                        KeyPath="yes" />
+                </Component>
+
+                <Component Id="CtlExe" Guid="*">
+                    <File
+                        Id="LitwayCtlExe"
+                        Source="$(var.BinDir)\litway-ctl.exe"
+                        KeyPath="yes" />
+                </Component>
+
+                <Component Id="License" Guid="*">
+                    <File
+                        Id="LicenseFile"
+                        Name="LICENSE"
+                        Source="$(var.LicenseFile)"
+                        KeyPath="yes" />
+                </Component>
+            </Directory>
+        </StandardDirectory>
+    </Fragment>
+
+    <Fragment>
+        <ComponentGroup Id="Binaries">
+            <ComponentRef Id="ClientExe" />
+            <ComponentRef Id="CtlExe" />
+            <ComponentRef Id="License" />
+        </ComponentGroup>
+
+        <ComponentGroup Id="Environment">
+            <ComponentRef Id="PathEnv" />
+        </ComponentGroup>
+    </Fragment>
+</Wix>

@@ -2,8 +2,39 @@
 name = "litway-server"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+description = "litway 无头 Wayland 合成器与帧服务端"
 # 构建期检查 target_os：仅 Linux（见 build.rs）。
 build = "build.rs"
+
+# cargo-deb：生成服务端 deb（包名 litwayd）。
+[package.metadata.deb]
+name = "litwayd"
+maintainer = "littrick <littrick@163.com>"
+copyright = "2026, littrick <littrick@163.com>"
+# 相对 crate 目录（server/），LICENSE 在 workspace 根目录。
+license-file = ["../LICENSE", "0"]
+section = "utils"
+priority = "optional"
+# 硬依赖：$auto 覆盖直接链接的库（libc6/libstdc++6/libva2/libva-drm2，
+# 其余由这些包传递）；部署模型是 ssh stdio，openssh-server 随包安装。
+depends = "$auto, openssh-server"
+# 运行时 dlopen / 外部命令，缺失时均可降级，因此放 Recommends
+# （apt 默认安装）：
+# - libegl1 + libegl-mesa0：dmabuf 导入；
+# - libvulkan1 + mesa-vulkan-drivers：Vulkan 编码与 APP 的 Lavapipe 回退；
+# - mesa-va-drivers：VA-API 驱动（Intel 见 Suggests）；
+# - pw-record/parec/pacat：音频采集。
+recommends = "libegl1, libegl-mesa0, libvulkan1, mesa-vulkan-drivers, mesa-va-drivers, pipewire-bin | pulseaudio-utils"
+# Intel 核显的 VA-API 驱动单独提供，按硬件选择安装。
+suggests = "intel-media-va-driver"
+extended-description = """\
+litwayd 是无头 Wayland 合成器与帧服务端：在沙盒内启动应用，
+把窗口帧编码后发给 litway 客户端。支持 TCP/unix socket 监听，
+以及 ssh stdio 单连接模式（litwayd --stdio）。"""
+assets = [
+    ["target/release/litwayd", "usr/bin/", "755"],
+]
 
 [features]
 # 默认启用 VA-API 硬件编码；构建机需要 libva-dev（pkg-config），

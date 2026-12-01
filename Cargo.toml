@@ -10,6 +10,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 # 发布构建：去掉符号并启用 thin LTO，明显缩小静态 musl server 和
 # 带 GPUI 的 client 体积。

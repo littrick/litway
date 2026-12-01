@@ -1,11 +1,21 @@
 name: package
 
-# 手动触发，或推送 v* tag 时构建并上传安装包。
+# 可被 release.yml 作为 reusable workflow 调用；也可手动只构建安装包。
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "checkout 的 commit/tag；留空使用当前 ref"
+        type: string
+        required: false
+        default: ""
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
+    inputs:
+      ref:
+        description: "checkout 的 commit/tag；留空使用当前 ref"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -16,6 +26,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
         run: |
@@ -59,6 +71,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
         run: |
@@ -111,6 +125,8 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
         shell: pwsh
@@ -157,28 +173,3 @@ jobs:
           name: litway-msi-windows
           path: target/litway-*.msi
           if-no-files-found: error
-
-  release:
-    name: GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-deb, linux-deb-arm64-musl, windows-msi]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Create or update release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          ls -l dist
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
-          fi

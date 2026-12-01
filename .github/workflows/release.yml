@@ -1,0 +1,176 @@
+name: release
+
+# 手动发版（可自动升版本、打 tag），或推送 v* tag 时发版。
+# 构建工作全部复用 package.yml（reusable workflow），这里只负责版本/tag/Release。
+on:
+  workflow_dispatch:
+    inputs:
+      update_version:
+        type: choice
+        description: "版本升级方式"
+        options:
+          - patch
+          - minor
+          - major
+          - specify
+        default: patch
+      is_prerelease:
+        type: boolean
+        description: "是否为预发布（tag 加 -pre 后缀）"
+        default: false
+      specify_version:
+        type: string
+        description: "指定版本 X.Y.Z（update_version=specify 时使用）"
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Prepare version and tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Resolve version and tag
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_UPDATE: ${{ inputs.update_version }}
+          INPUT_SPECIFY: ${{ inputs.specify_version }}
+          INPUT_PRERELEASE: ${{ inputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          current_version() {
+            grep -m1 '^version = "' Cargo.toml | cut -d'"' -f2
+          }
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            # tag 已由用户/其他流程创建：校验 tag 与 Cargo.toml 版本一致后直接使用。
+            TAG="$GITHUB_REF_NAME"
+            VERSION="${TAG#v}"
+            BASE="${VERSION%-pre}"
+            CURRENT="$(current_version)"
+            if [ "$BASE" != "$CURRENT" ]; then
+              echo "::error::tag $TAG 与 Cargo.toml 版本 $CURRENT 不一致"
+              exit 1
+            fi
+            if [ "$VERSION" != "$BASE" ]; then
+              PRERELEASE=true
+            else
+              PRERELEASE=false
+            fi
+          else
+            if [ "${GITHUB_REF_TYPE}" != "branch" ]; then
+              echo "::error::手动发版请从分支运行（当前 ref type=${GITHUB_REF_TYPE}）"
+              exit 1
+            fi
+
+            CURRENT="$(current_version)"
+            IFS=. read -r MAJOR MINOR PATCH <<<"$CURRENT"
+            case "$INPUT_UPDATE" in
+              patch)
+                PATCH=$((PATCH + 1))
+                ;;
+              minor)
+                MINOR=$((MINOR + 1))
+                PATCH=0
+                ;;
+              major)
+                MAJOR=$((MAJOR + 1))
+                MINOR=0
+                PATCH=0
+                ;;
+              specify)
+                VERSION="${INPUT_SPECIFY%-pre}"
+                if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                  echo "::error::指定版本必须为 X.Y.Z（收到 ${INPUT_SPECIFY}）"
+                  exit 1
+                fi
+                IFS=. read -r MAJOR MINOR PATCH <<<"$VERSION"
+                ;;
+              *)
+                echo "::error::未知的 update_version=${INPUT_UPDATE}"
+                exit 1
+                ;;
+            esac
+            VERSION="$MAJOR.$MINOR.$PATCH"
+
+            if [ "$INPUT_PRERELEASE" = "true" ]; then
+              TAG="v$VERSION-pre"
+              PRERELEASE=true
+            else
+              TAG="v$VERSION"
+              PRERELEASE=false
+            fi
+
+            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+              echo "::error::tag $TAG 已存在"
+              exit 1
+            fi
+
+            # 只改 [workspace.package] 的版本行（Cargo.toml 中第一个 version =）
+            sed -i "0,/^version = \"[0-9.]*\"/s//version = \"$VERSION\"/" Cargo.toml
+            cargo update -w
+
+            git add Cargo.toml Cargo.lock
+            git commit -m "chore: bump version to $TAG"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            git tag "$TAG"
+            git push origin "$TAG"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "发版 $TAG（version=$VERSION, prerelease=$PRERELEASE）"
+
+  package:
+    name: Build packages
+    needs: prepare
+    uses: ./.github/workflows/package.yml
+    with:
+      ref: ${{ needs.prepare.outputs.tag }}
+
+  release:
+    name: Create GitHub Release
+    needs: [prepare, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -l dist
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Release ${{ needs.prepare.outputs.tag }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: dist/*
+          fail_on_unmatched_files: true
+          overwrite_files: true

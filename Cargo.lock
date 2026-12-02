@@ -3313,7 +3313,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litway-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3337,7 +3337,7 @@ dependencies = [
 
 [[package]]
 name = "litway-demo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gpui",
  "tracing",
@@ -3346,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "litway-e2e"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "litway-client",
  "litway-protocol",
@@ -3359,7 +3359,7 @@ dependencies = [
 
 [[package]]
 name = "litway-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libloading",
  "postcard",
@@ -3370,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "litway-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3392,7 +3392,7 @@ dependencies = [
 
 [[package]]
 name = "litway-trace"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -3400,7 +3400,7 @@ dependencies = [
 
 [[package]]
 name = "litway-video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "litway-protocol",
@@ -7551,7 +7551,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wix-package"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "uuid",
 ]

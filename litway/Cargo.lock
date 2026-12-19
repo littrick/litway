@@ -3313,7 +3313,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litway-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3337,7 +3337,7 @@ dependencies = [
 
 [[package]]
 name = "litway-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libloading",
  "postcard",
@@ -3348,7 +3348,7 @@ dependencies = [
 
 [[package]]
 name = "litway-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3370,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "litway-trace"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -3378,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "litway-video"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "litway-protocol",

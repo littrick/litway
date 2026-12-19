@@ -153,6 +153,13 @@ fn build() -> AnyResult<()> {
         run_checked(&mut command, "docker volume create")?;
     }
 
+    // 先以当前用户创建 workspace/target 与输出目录：Docker 嵌套挂载
+    // volume 时若宿主机上 target 不存在，会由 daemon 以 root 创建，
+    // 导致后续在 GitHub Actions 等非 root 环境写 deb 目录报 Permission denied。
+    fs::create_dir_all(workspace.join("target"))?;
+    fs::create_dir_all(&deb_out)?;
+    let deb_out = fs::canonicalize(&deb_out)?;
+
     println!("== build litway / litwayd in ubuntu:18.04 ==");
     let repo_mount = format!("{}:/repo", repo_root.display());
     let cargo_mount = format!("{cargo_volume}:/usr/local/cargo/registry");
@@ -186,8 +193,6 @@ ls -l target/debian/litway_*_amd64.deb target/debian/litwayd_*_amd64.deb
     ]);
     run_checked(&mut command, "ubuntu 18.04 容器内构建")?;
 
-    fs::create_dir_all(&deb_out)?;
-    let deb_out = fs::canonicalize(&deb_out)?;
     println!("== collect debs to {} ==", deb_out.display());
     let (uid, gid) = (output_trimmed("id", "-u")?, output_trimmed("id", "-g")?);
     let user = format!("{uid}:{gid}");

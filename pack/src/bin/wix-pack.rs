@@ -3,23 +3,21 @@
 //! 流程参考 `litSinkNexus/wix-package`：先用 cargo 构建 `litway` 与
 //! `litway-ctl`，再调用 WiX 把 `wix/` 下的 `.wxs` 编成 MSI。
 //!
-//! 安装内容只有两个可执行文件与 LICENSE；不创建任何快捷方式，唯一的环境
-//! 集成是把安装目录追加到系统 PATH。
-//!
-//! 用法：
+//! 用法（在仓库根目录执行）：
 //!
 //! ```text
-//! cargo run -p wix-package             # 构建 x64 + arm64 两个 MSI
-//! cargo run -p wix-package -- x64      # 只构建 x64
-//! cargo run -p wix-package -- arm64    # 只构建 arm64
+//! cargo run --manifest-path pack/Cargo.toml --bin wix-pack             # 构建 x64 + arm64 两个 MSI
+//! cargo run --manifest-path pack/Cargo.toml --bin wix-pack -- x64      # 只构建 x64
+//! cargo run --manifest-path pack/Cargo.toml --bin wix-pack -- arm64    # 只构建 arm64
 //! ```
 //!
 //! 前置条件：安装对应 Rust target、ARM64 MSVC 工具链，以及 WiX（默认取
 //! `LITWAY_WIX`/`WIX`、`%USERPROFILE%\.dotnet\tools\wix.exe` 或 PATH 中的
-//! `wix`）。输出在 workspace 的 `target/litway-<version>-<arch>.msi`。
+//! `wix`）。输出在 `litway/` workspace 的 `target/litway-<version>-<arch>.msi`。
 
 use std::env;
 use std::error::Error;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -33,14 +31,13 @@ const TARGETS: &[(&str, &str)] = &[
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    let workspace = manifest_dir
-        .parent()
-        .ok_or("wix-package 必须位于 cargo workspace 内")?
-        .to_path_buf();
+    let manifest_dir = pack::manifest_dir();
+    let repo_root = pack::repo_root();
+    // litway 的 cargo workspace 位于仓库根目录的 litway/ 子目录。
+    let workspace = pack::workspace_dir();
     let wix_dir = manifest_dir.join("wix");
-    let license = workspace.join("LICENSE");
-    let version = env!("CARGO_PKG_VERSION");
+    let license = repo_root.join("LICENSE");
+    let version = workspace_version(&workspace.join("Cargo.toml"))?;
 
     let selected: Vec<(&str, &str)> = match env::args().nth(1).as_deref() {
         None | Some("all") => TARGETS.to_vec(),
@@ -82,7 +79,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             arch,
             &bin_dir,
             &license,
-            version,
+            &version,
             &upgrade_code,
             &output,
         )?;
@@ -90,6 +87,36 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+/// 从 litway workspace 的 Cargo.toml 读取 `[workspace.package]` 版本号。
+fn workspace_version(manifest: &Path) -> Result<String, Box<dyn Error>> {
+    let text = fs::read_to_string(manifest)?;
+    let mut in_workspace_package = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "[workspace.package]" {
+            in_workspace_package = true;
+            continue;
+        }
+        if !in_workspace_package {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("version = ") {
+            let version = rest.trim().trim_matches('"');
+            if !version.is_empty() {
+                return Ok(version.to_string());
+            }
+        }
+    }
+    Err(format!(
+        "{} 中缺少 [workspace.package] version",
+        manifest.display()
+    )
+    .into())
 }
 
 fn build_client(workspace: &Path, triple: &str) -> Result<(), Box<dyn Error>> {
@@ -206,7 +233,7 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         let dir = env::temp_dir().join(format!(
-            "wix-package-test-{}-{}",
+            "wix-pack-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -257,5 +284,31 @@ mod tests {
         let file = dir.join("wix.exe");
         std::fs::write(&file, b"").unwrap();
         assert_eq!(pick_wix(None, None, Some(file.clone())), file);
+    }
+
+    #[test]
+    fn workspace_version_parsed() {
+        let dir = temp_dir();
+        let manifest = dir.join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            r#"[workspace]
+members = ["client"]
+
+[workspace.package]
+version = "1.2.3"
+edition = "2024"
+"#,
+        )
+        .unwrap();
+        assert_eq!(workspace_version(&manifest).unwrap(), "1.2.3");
+    }
+
+    #[test]
+    fn workspace_version_missing_errors() {
+        let dir = temp_dir();
+        let manifest = dir.join("Cargo.toml");
+        std::fs::write(&manifest, "[workspace]\nmembers = []\n").unwrap();
+        assert!(workspace_version(&manifest).is_err());
     }
 }

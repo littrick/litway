@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   linux-deb:
-    name: Linux x64 deb
+    name: Linux x64 deb (Ubuntu 18.04 baseline)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -35,40 +35,26 @@ jobs:
           rustup default stable
           rustc -V
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
-            libva-dev libdrm-dev \
-            libwayland-dev \
-            libxcb1-dev libxcb-xkb-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev
+      # 在 Ubuntu 18.04 容器内构建（glibc 2.27 基线），产物兼容 Ubuntu 18.04–26.04。
+      - name: Build debs in Ubuntu 18.04 container
+        run: cargo run --manifest-path pack/Cargo.toml --bin deb-pack -- build
 
-      - name: Install cargo-deb
-        run: cargo install cargo-deb --locked --version 3.8.0
-
-      - name: Build release binaries
-        run: |
-          cargo build --release --locked -p litway-client --bins
-          cargo build --release --locked -p litway-server
-
-      - name: Build deb packages
-        run: |
-          cargo deb --no-build -p litway-client
-          cargo deb --no-build -p litway-server
-          ls -l target/debian/*.deb
+      - name: Verify debs on Ubuntu 18.04–26.04
+        run: cargo run --manifest-path pack/Cargo.toml --bin deb-pack -- verify litway/target/debian
 
       - name: Upload debs
         uses: actions/upload-artifact@v4
         with:
           name: litway-deb-linux-x64
-          path: target/debian/*.deb
+          path: litway/target/debian/*.deb
           if-no-files-found: error
 
   linux-deb-arm64-musl:
     name: Linux arm64 deb (musl static)
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: litway
     steps:
       - uses: actions/checkout@v4
         with:
@@ -109,6 +95,8 @@ jobs:
 
       - name: Smoke test (qemu)
         run: |
+          # runner 预装的 apt 索引可能过期，先更新再安装，避免旧版本 deb 404。
+          sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user-static
           qemu-aarch64-static \
             target/aarch64-unknown-linux-musl/release/litwayd --version
@@ -117,7 +105,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: litway-deb-linux-arm64-musl
-          path: target/debian/*arm64.deb
+          path: litway/target/debian/*arm64.deb
           if-no-files-found: error
 
   windows-msi:
@@ -156,7 +144,7 @@ jobs:
           dotnet tool install --global wix --version 6.0.2
           $tools = Join-Path $env:USERPROFILE ".dotnet\tools"
           Add-Content -Path $env:GITHUB_PATH -Value $tools
-          # runner 镜像的 WIX 指向 WiX v3 安装目录，不能让 wix-package 误用。
+          # runner 镜像的 WIX 指向 WiX v3 安装目录，不能让 wix-pack 误用。
           Add-Content -Path $env:GITHUB_ENV -Value "LITWAY_WIX=$(Join-Path $tools 'wix.exe')"
           Write-Host "WIX=$env:WIX"
           Write-Host "LITWAY_WIX=$tools\wix.exe"
@@ -164,12 +152,12 @@ jobs:
       - name: Build MSI packages
         shell: pwsh
         run: |
-          cargo run -p wix-package
-          Get-ChildItem target/*.msi | Format-Table Name, Length
+          cargo run --manifest-path pack/Cargo.toml --bin wix-pack
+          Get-ChildItem litway/target/*.msi | Format-Table Name, Length
 
       - name: Upload MSIs
         uses: actions/upload-artifact@v4
         with:
           name: litway-msi-windows
-          path: target/litway-*.msi
+          path: litway/target/litway-*.msi
           if-no-files-found: error

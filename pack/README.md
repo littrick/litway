@@ -1,6 +1,10 @@
-# wix-package
+# pack（wix-pack / deb-pack）
 
-生成 litway 的 Windows MSI 安装包（x64 / arm64）。
+同一个 crate 提供两个打包工具（不同 bin）：
+
+- `wix-pack`：生成 litway 的 Windows MSI 安装包（x64 / arm64）
+- `deb-pack`：在 Ubuntu 18.04 容器内构建 `litway`/`litwayd` 的 deb，
+  并在 Ubuntu 18.04–26.04 容器内验证安装与启动
 
 ## 安装内容
 
@@ -39,17 +43,17 @@
    `WIX`（仅文件，或包含 `wix.exe` 的目录）→ PATH 中的 `wix`。
    Windows 上 WiX v3 会把 `WIX` 设为**安装目录**，不能直接当程序路径使用。
 
-## 构建
+## Windows MSI 构建
 
 在仓库根目录执行：
 
 ```sh
 # 两个架构
-cargo run --manifest-path wix-package/Cargo.toml
+cargo run --manifest-path pack/Cargo.toml --bin wix-pack
 
 # 只构建其中一个
-cargo run --manifest-path wix-package/Cargo.toml -- x64
-cargo run --manifest-path wix-package/Cargo.toml -- arm64
+cargo run --manifest-path pack/Cargo.toml --bin wix-pack -- x64
+cargo run --manifest-path pack/Cargo.toml --bin wix-pack -- arm64
 ```
 
 输出（`litway/` workspace 的 target 目录，版本号取 litway workspace 版本）：
@@ -73,6 +77,26 @@ wix msi validate litway/target/litway-0.1.0-x64.msi
 - MSI 内 `litway.exe` / `litway-ctl.exe` 分别为 PE x86-64 / Aarch64
 - `Environment` 表：`PATH`，`Action=set`，`Part=last`，`System=yes`
 - 没有 `Shortcut` 表/快捷方式组件
+
+## Ubuntu deb 构建与验证
+
+需要本机有 Docker。构建镜像的 Dockerfile 位于
+`pack/deb/ubuntu18/Dockerfile`。
+
+```sh
+# 在 Ubuntu 18.04 容器内构建，产出到 litway/target/debian/
+cargo run --manifest-path pack/Cargo.toml --bin deb-pack -- build
+
+# 在 Ubuntu 18.04–26.04 容器内安装并验证
+cargo run --manifest-path pack/Cargo.toml --bin deb-pack -- verify
+```
+
+`build` 可选环境变量：`IMAGE`、`CARGO_VOLUME`、`TARGET_VOLUME`、
+`DEB_OUT`、`REBUILD_IMAGE=1`，以及镜像源
+`RUSTUP_DIST_SERVER`、`RUSTUP_UPDATE_ROOT`、`CARGO_MIRROR`、
+`UBUNTU_MIRROR`、`LIBVA_HEADERS_VERSION`。
+`verify` 可用 `VERSIONS="18.04 24.04"` 覆盖测试版本列表，或传入
+`verify <deb目录>`。
 
 ## 说明
 

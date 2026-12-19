@@ -29,12 +29,18 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
 
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -V
+
       # 在 Ubuntu 18.04 容器内构建（glibc 2.27 基线），产物兼容 Ubuntu 18.04–26.04。
       - name: Build debs in Ubuntu 18.04 container
-        run: deb-package/build-deb-ubuntu18.sh
+        run: cargo run --manifest-path pack/Cargo.toml --bin deb-pack -- build
 
       - name: Verify debs on Ubuntu 18.04–26.04
-        run: deb-package/verify-deb-matrix.sh litway/target/debian
+        run: cargo run --manifest-path pack/Cargo.toml --bin deb-pack -- verify litway/target/debian
 
       - name: Upload debs
         uses: actions/upload-artifact@v4
@@ -136,7 +142,7 @@ jobs:
           dotnet tool install --global wix --version 6.0.2
           $tools = Join-Path $env:USERPROFILE ".dotnet\tools"
           Add-Content -Path $env:GITHUB_PATH -Value $tools
-          # runner 镜像的 WIX 指向 WiX v3 安装目录，不能让 wix-package 误用。
+          # runner 镜像的 WIX 指向 WiX v3 安装目录，不能让 wix-pack 误用。
           Add-Content -Path $env:GITHUB_ENV -Value "LITWAY_WIX=$(Join-Path $tools 'wix.exe')"
           Write-Host "WIX=$env:WIX"
           Write-Host "LITWAY_WIX=$tools\wix.exe"
@@ -144,7 +150,7 @@ jobs:
       - name: Build MSI packages
         shell: pwsh
         run: |
-          cargo run --manifest-path wix-package/Cargo.toml
+          cargo run --manifest-path pack/Cargo.toml --bin wix-pack
           Get-ChildItem litway/target/*.msi | Format-Table Name, Length
 
       - name: Upload MSIs

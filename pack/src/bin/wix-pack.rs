@@ -3,15 +3,12 @@
 //! 流程参考 `litSinkNexus/wix-package`：先用 cargo 构建 `litway` 与
 //! `litway-ctl`，再调用 WiX 把 `wix/` 下的 `.wxs` 编成 MSI。
 //!
-//! 安装内容只有两个可执行文件与 LICENSE；不创建任何快捷方式，唯一的环境
-//! 集成是把安装目录追加到系统 PATH。
-//!
 //! 用法（在仓库根目录执行）：
 //!
 //! ```text
-//! cargo run --manifest-path wix-package/Cargo.toml             # 构建 x64 + arm64 两个 MSI
-//! cargo run --manifest-path wix-package/Cargo.toml -- x64      # 只构建 x64
-//! cargo run --manifest-path wix-package/Cargo.toml -- arm64    # 只构建 arm64
+//! cargo run --manifest-path pack/Cargo.toml --bin wix-pack             # 构建 x64 + arm64 两个 MSI
+//! cargo run --manifest-path pack/Cargo.toml --bin wix-pack -- x64      # 只构建 x64
+//! cargo run --manifest-path pack/Cargo.toml --bin wix-pack -- arm64    # 只构建 arm64
 //! ```
 //!
 //! 前置条件：安装对应 Rust target、ARM64 MSVC 工具链，以及 WiX（默认取
@@ -34,13 +31,10 @@ const TARGETS: &[(&str, &str)] = &[
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    let repo_root = manifest_dir
-        .parent()
-        .ok_or("wix-package 必须位于 litway 仓库内")?
-        .to_path_buf();
+    let manifest_dir = pack::manifest_dir();
+    let repo_root = pack::repo_root();
     // litway 的 cargo workspace 位于仓库根目录的 litway/ 子目录。
-    let workspace = repo_root.join("litway");
+    let workspace = pack::workspace_dir();
     let wix_dir = manifest_dir.join("wix");
     let license = repo_root.join("LICENSE");
     let version = workspace_version(&workspace.join("Cargo.toml"))?;
@@ -239,7 +233,7 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         let dir = env::temp_dir().join(format!(
-            "wix-package-test-{}-{}",
+            "wix-pack-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

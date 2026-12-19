@@ -22,42 +22,19 @@ permissions:
 
 jobs:
   linux-deb:
-    name: Linux x64 deb
+    name: Linux x64 deb (Ubuntu 18.04 baseline)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustc -V
+      # 在 Ubuntu 18.04 容器内构建（glibc 2.27 基线），产物兼容 Ubuntu 18.04–26.04。
+      - name: Build debs in Ubuntu 18.04 container
+        run: packaging/build-deb-ubuntu18.sh
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
-            libva-dev libdrm-dev \
-            libwayland-dev \
-            libxcb1-dev libxcb-xkb-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev
-
-      - name: Install cargo-deb
-        run: cargo install cargo-deb --locked --version 3.8.0
-
-      - name: Build release binaries
-        run: |
-          cargo build --release --locked -p litway-client --bins
-          cargo build --release --locked -p litway-server
-
-      - name: Build deb packages
-        run: |
-          cargo deb --no-build -p litway-client
-          cargo deb --no-build -p litway-server
-          ls -l target/debian/*.deb
+      - name: Verify debs on Ubuntu 18.04–26.04
+        run: packaging/verify-deb-matrix.sh target/debian
 
       - name: Upload debs
         uses: actions/upload-artifact@v4

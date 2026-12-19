@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
 
           current_version() {
-            grep -m1 '^version = "' Cargo.toml | cut -d'"' -f2
+            grep -m1 '^version = "' litway/Cargo.toml | cut -d'"' -f2
           }
 
           if [ "$EVENT_NAME" = "push" ]; then
@@ -125,11 +125,11 @@ jobs:
               exit 1
             fi
 
-            # 只改 [workspace.package] 的版本行（Cargo.toml 中第一个 version =）
-            sed -i "0,/^version = \"[0-9.]*\"/s//version = \"$VERSION\"/" Cargo.toml
-            cargo update -w
+            # 只改 litway workspace 的 [workspace.package] 版本行（Cargo.toml 中第一个 version =）
+            sed -i "0,/^version = \"[0-9.]*\"/s//version = \"$VERSION\"/" litway/Cargo.toml
+            cargo update --workspace --manifest-path litway/Cargo.toml
 
-            git add Cargo.toml Cargo.lock
+            git add litway/Cargo.toml litway/Cargo.lock
             git commit -m "chore: bump version to $TAG"
             git push origin "HEAD:${GITHUB_REF_NAME}"
             git tag "$TAG"

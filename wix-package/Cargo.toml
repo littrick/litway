@@ -1,9 +1,12 @@
 [package]
 name = "wix-package"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
 publish = false
 
 [dependencies]
 uuid = { version = "1", features = ["v5"] }
+
+# 独立 Cargo 项目：不加入上层 litway/ workspace。
+[workspace]

@@ -12,8 +12,8 @@ build = "build.rs"
 name = "litwayd"
 maintainer = "littrick <littrick@163.com>"
 copyright = "2026, littrick <littrick@163.com>"
-# 相对 crate 目录（server/），LICENSE 在 workspace 根目录。
-license-file = ["../LICENSE", "0"]
+# 相对 crate 目录（litway/server/），LICENSE 在仓库根目录。
+license-file = ["../../LICENSE", "0"]
 section = "utils"
 priority = "optional"
 # 硬依赖：$auto 覆盖直接链接的库（libc6/libstdc++6/libva2/libva-drm2，

@@ -41,28 +41,30 @@
 
 ## 构建
 
+在仓库根目录执行：
+
 ```sh
 # 两个架构
-cargo run -p wix-package
+cargo run --manifest-path wix-package/Cargo.toml
 
 # 只构建其中一个
-cargo run -p wix-package -- x64
-cargo run -p wix-package -- arm64
+cargo run --manifest-path wix-package/Cargo.toml -- x64
+cargo run --manifest-path wix-package/Cargo.toml -- arm64
 ```
 
-输出：
+输出（`litway/` workspace 的 target 目录，版本号取 litway workspace 版本）：
 
 ```text
-target/litway-0.1.0-x64.msi
-target/litway-0.1.0-arm64.msi
+litway/target/litway-0.1.0-x64.msi
+litway/target/litway-0.1.0-arm64.msi
 ```
 
 ## 验证
 
 ```sh
 # 解包检查文件与表
-wix msi decompile -x out -o out/out.wxs target/litway-0.1.0-x64.msi
-wix msi validate target/litway-0.1.0-x64.msi
+wix msi decompile -x out -o out/out.wxs litway/target/litway-0.1.0-x64.msi
+wix msi validate litway/target/litway-0.1.0-x64.msi
 ```
 
 已确认：

@@ -1,8 +1,8 @@
 [package]
 name = "litway-demo"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
 
 [[bin]]
 name = "gpui_demo"
@@ -12,3 +12,10 @@ path = "src/main.rs"
 gpui = "0.2.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+# GPUI 传递依赖 xattr 0.2.3 在 Linux 上引用 libc::ENOATTR；使用本地 patch。
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+
+# 独立 Cargo 项目：不加入上层 litway/ workspace。
+[workspace]

@@ -31,21 +31,24 @@ jobs:
 
       # 在 Ubuntu 18.04 容器内构建（glibc 2.27 基线），产物兼容 Ubuntu 18.04–26.04。
       - name: Build debs in Ubuntu 18.04 container
-        run: packaging/build-deb-ubuntu18.sh
+        run: deb-package/build-deb-ubuntu18.sh
 
       - name: Verify debs on Ubuntu 18.04–26.04
-        run: packaging/verify-deb-matrix.sh target/debian
+        run: deb-package/verify-deb-matrix.sh litway/target/debian
 
       - name: Upload debs
         uses: actions/upload-artifact@v4
         with:
           name: litway-deb-linux-x64
-          path: target/debian/*.deb
+          path: litway/target/debian/*.deb
           if-no-files-found: error
 
   linux-deb-arm64-musl:
     name: Linux arm64 deb (musl static)
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: litway
     steps:
       - uses: actions/checkout@v4
         with:
@@ -94,7 +97,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: litway-deb-linux-arm64-musl
-          path: target/debian/*arm64.deb
+          path: litway/target/debian/*arm64.deb
           if-no-files-found: error
 
   windows-msi:
@@ -141,12 +144,12 @@ jobs:
       - name: Build MSI packages
         shell: pwsh
         run: |
-          cargo run -p wix-package
-          Get-ChildItem target/*.msi | Format-Table Name, Length
+          cargo run --manifest-path wix-package/Cargo.toml
+          Get-ChildItem litway/target/*.msi | Format-Table Name, Length
 
       - name: Upload MSIs
         uses: actions/upload-artifact@v4
         with:
           name: litway-msi-windows
-          path: target/litway-*.msi
+          path: litway/target/litway-*.msi
           if-no-files-found: error

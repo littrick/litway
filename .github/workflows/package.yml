@@ -95,6 +95,8 @@ jobs:
 
       - name: Smoke test (qemu)
         run: |
+          # runner 预装的 apt 索引可能过期，先更新再安装，避免旧版本 deb 404。
+          sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user-static
           qemu-aarch64-static \
             target/aarch64-unknown-linux-musl/release/litwayd --version
